@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Bridge between the Sunrise native mod API and the Sunrise plugin SDK.
 
 pub mod commands;
@@ -62,6 +64,14 @@ impl BridgeMod {
         Self::default()
     }
 
+    pub fn with_data_dir(data_dir: impl Into<std::path::PathBuf>) -> Self {
+        let mut state = BridgeState::default();
+        state.aux = state.aux.with_data_dir(data_dir);
+        Self {
+            state: Arc::new(Mutex::new(state)),
+        }
+    }
+
     pub fn state(&self) -> std::sync::MutexGuard<'_, BridgeState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -98,6 +108,30 @@ impl<'a> ActiveBridgeContext<'a> {
     }
 }
 
+/// Restores the SDK plugin manager into bridge state even if a hook panics.
+pub(crate) struct PluginManagerGuard<'a, 'b> {
+    pub(crate) ctx: &'a mut ActiveBridgeContext<'b>,
+    pub(crate) plugins: Option<PluginManager>,
+}
+
+impl<'a, 'b> PluginManagerGuard<'a, 'b> {
+    pub(crate) fn take(ctx: &'a mut ActiveBridgeContext<'b>) -> Self {
+        let plugins = std::mem::replace(&mut ctx.state.plugins, PluginManager::new());
+        Self {
+            ctx,
+            plugins: Some(plugins),
+        }
+    }
+}
+
+impl Drop for PluginManagerGuard<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(plugins) = self.plugins.take() {
+            self.ctx.state.plugins = plugins;
+        }
+    }
+}
+
 #[mod_api::sunrise_mod]
 impl Hooks for BridgeMod {
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut mod_api::ServerTickEvent<'_>) {
@@ -113,7 +147,7 @@ impl Hooks for BridgeMod {
     ) {
         let mut state = self.state();
         let mut ctx = ActiveBridgeContext::new(host, &mut state);
-        commands::register_commands(&mut ctx, event);
+        let _ = ctx.run_scoped("bridge", |ctx| commands::register_commands(ctx, event));
     }
 
     fn player_logged_in(

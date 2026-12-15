@@ -29,9 +29,14 @@ pub fn on_player_logged_in(
 pub fn on_server_tick(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::ServerTickEvent<'_>) {
     if !ctx.state.booted {
         ctx.state.booted = true;
-        let mut plugins = std::mem::take(&mut ctx.state.plugins);
-        let _ = plugins.enable_all(ctx);
-        ctx.state.plugins = plugins;
+        let mut guard = crate::PluginManagerGuard::take(ctx);
+        let crate::PluginManagerGuard {
+            ctx: inner_ctx,
+            plugins,
+        } = &mut guard;
+        if let Some(plugins) = plugins.as_mut() {
+            let _ = plugins.enable_all(&mut **inner_ctx);
+        }
     }
     if matches!(&event.phase, mod_api::ServerTickPhase::ServerTickEnd { .. }) {
         ctx.state.scheduler.tick();
@@ -49,17 +54,22 @@ pub fn on_server_stopping(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let mut plugins = std::mem::take(&mut ctx.state.plugins);
+    let mut guard = crate::PluginManagerGuard::take(ctx);
+    let crate::PluginManagerGuard {
+        ctx: inner_ctx,
+        plugins,
+    } = &mut guard;
     for name in names {
         let mut event = PluginDisableEvent::new(name.clone());
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _ = dispatch_event_observe(ctx, &mut event);
+            let _ = dispatch_event_observe(&mut **inner_ctx, &mut event);
         }));
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _ = plugins.disable_plugin(&name, ctx);
+            if let Some(plugins) = plugins.as_mut() {
+                let _ = plugins.disable_plugin(&name, &mut **inner_ctx);
+            }
         }));
     }
-    ctx.state.plugins = plugins;
 }
 
 #[cfg(test)]

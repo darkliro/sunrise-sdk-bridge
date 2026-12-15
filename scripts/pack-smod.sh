@@ -5,6 +5,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 src_dir="${1:-$repo_root/templates/plugin-starter}"
 out="${2:-}"
 manifest="$src_dir/sunrise-mod.toml"
+src_dir="$(cd "$src_dir" && pwd)"
 
 if [[ ! -f "$manifest" ]]; then
   echo "pack-smod: missing $manifest" >&2
@@ -18,37 +19,70 @@ fi
 cd "$repo_root"
 cargo run --quiet --example validate_manifest -- "$manifest"
 
-python3 - "$src_dir" "$out" "$repo_root/dist" <<'PY'
+export CARGO_BUILD_JOBS=2
+cargo build --manifest-path "$src_dir/Cargo.toml"
+
+target_dir="${CARGO_TARGET_DIR:-$src_dir/target}"
+if [[ "$target_dir" != /* ]]; then
+  target_dir="$repo_root/$target_dir"
+fi
+profile_dir="$target_dir/debug"
+
+artifact=""
+for candidate in "$profile_dir"/lib*.so "$profile_dir"/*.dylib "$profile_dir"/*.dll; do
+  if [[ -f "$candidate" ]]; then
+    artifact="$candidate"
+    break
+  fi
+done
+if [[ -z "$artifact" ]]; then
+  echo "pack-smod: no compiled library found in $profile_dir" >&2
+  exit 1
+fi
+
+stage_dir="$(mktemp -d)"
+cleanup() {
+  rm -rf "$stage_dir"
+}
+trap cleanup EXIT
+
+cp "$artifact" "$stage_dir/"
+cp "$src_dir/sunrise-mod.toml" "$src_dir/Cargo.toml" "$stage_dir/"
+cp -R "$src_dir/src" "$stage_dir/src"
+
+python3 - "$manifest" "$out" "$repo_root/dist" "$stage_dir" <<'PY'
 import os
 import sys
 import tomllib
 import zipfile
 
-src, out, dist = sys.argv[1:4]
-src = os.path.abspath(src)
+manifest_path, out, dist, stage = sys.argv[1:5]
+with open(manifest_path, "rb") as handle:
+    manifest = tomllib.load(handle)
 if not out:
-    with open(os.path.join(src, "sunrise-mod.toml"), "rb") as handle:
-        manifest = tomllib.load(handle)
     out = os.path.join(dist, f"{manifest['id']}-{manifest['version']}.smod")
 out = os.path.abspath(out)
 os.makedirs(os.path.dirname(out), exist_ok=True)
 
-skip_dirs = {".git", "target", ".sunrise", ".cargo", "dist"}
 files = []
-for root, dirs, names in os.walk(src):
-    dirs[:] = sorted(name for name in dirs if name not in skip_dirs)
+for root, dirs, names in os.walk(stage):
+    dirs[:] = sorted(dirs)
     for name in sorted(names):
         path = os.path.join(root, name)
-        if os.path.islink(path) or not os.path.isfile(path):
+        rel = os.path.relpath(path, stage).replace(os.sep, "/")
+        if rel.endswith(".smod"):
             continue
-        if os.path.abspath(path) == out or name.endswith(".smod"):
-            continue
-        files.append((path, os.path.relpath(path, src).replace(os.sep, "/")))
+        files.append((path, rel))
 
 names = {rel for _, rel in files}
 for required in ("sunrise-mod.toml", "Cargo.toml", "src/lib.rs"):
     if required not in names:
         raise SystemExit(f"pack-smod: missing required package file {required}")
+if not any(
+    rel.startswith("lib") and rel.endswith((".so", ".dylib", ".dll"))
+    for _, rel in files
+):
+    raise SystemExit("pack-smod: missing compiled native library")
 
 tmp = out + ".tmp"
 with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as archive:

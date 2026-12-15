@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use mod_api::testing::FakeHost;
@@ -15,10 +17,33 @@ const ESSENTIALS_NAME: &str = "sunrise-essentials";
 const ESSENTIALS_COMMAND_COUNT: usize = 58;
 const BOTH_PLUGINS_COMMAND_COUNT: usize = ESSENTIALS_COMMAND_COUNT + 1;
 
-fn cleanup_plugin_data() {
-    let _ = std::fs::remove_dir_all("plugins/sunrise-vault");
-    let _ = std::fs::remove_dir_all("plugins/sunrise-essentials");
-    let _ = std::fs::remove_dir("plugins");
+static NEXT_TEMP_DATA_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TempDataDir {
+    path: PathBuf,
+}
+
+impl TempDataDir {
+    fn new(tag: &str) -> Self {
+        let unique = NEXT_TEMP_DATA_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "sunrise-sdk-bridge-{tag}-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp data dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDataDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 fn host_lifecycle() -> mod_api::LifecycleContext {
@@ -68,9 +93,8 @@ fn assert_fork_only_capabilities_are_none(bridge: &BridgeMod, host: &mut FakeHos
 
 #[test]
 fn vault_and_essentials_plugins_share_registry_and_tear_down_cleanly() {
-    cleanup_plugin_data();
-
-    let bridge = BridgeMod::new();
+    let data_dir = TempDataDir::new("vault-and-essentials");
+    let bridge = BridgeMod::with_data_dir(data_dir.path());
     let handle = bridge.clone();
     let vault = VaultPlugin::new();
     let registry = vault.registry();
@@ -177,14 +201,12 @@ fn vault_and_essentials_plugins_share_registry_and_tear_down_cleanly() {
 
     assert!(registry.permission().is_none());
     assert!(registry.chat().is_none());
-    cleanup_plugin_data();
 }
 
 #[test]
 fn essentials_falls_back_cleanly_when_vault_registry_service_is_absent() {
-    cleanup_plugin_data();
-
-    let bridge = BridgeMod::new();
+    let data_dir = TempDataDir::new("essentials-fallback");
+    let bridge = BridgeMod::with_data_dir(data_dir.path());
     let handle = bridge.clone();
     let essentials = EssentialsPlugin::new();
     let service = essentials.service();
@@ -260,6 +282,4 @@ fn essentials_falls_back_cleanly_when_vault_registry_service_is_absent() {
             assert_eq!(state.commands.command_count(), 0);
         }
     });
-
-    cleanup_plugin_data();
 }

@@ -63,6 +63,11 @@ impl AuxState {
             dispatch_depth: 0,
         }
     }
+
+    pub(crate) fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
+        self.data_dir = data_dir.into();
+        self
+    }
 }
 
 fn unsupported_schedule<T>() -> SdkResult<T> {
@@ -224,10 +229,15 @@ pub fn on_server_tick(
 }
 
 pub fn disable_all_plugins(ctx: &mut ActiveBridgeContext<'_>) -> SdkResult<()> {
-    let mut plugins = std::mem::take(&mut ctx.state.plugins);
-    let result = plugins.disable_all(ctx);
-    ctx.state.plugins = plugins;
-    result
+    let mut guard = crate::PluginManagerGuard::take(ctx);
+    let crate::PluginManagerGuard {
+        ctx: inner_ctx,
+        plugins,
+    } = &mut guard;
+    match plugins.as_mut() {
+        Some(plugins) => plugins.disable_all(&mut **inner_ctx),
+        None => Ok(()),
+    }
 }
 
 pub fn cleanup_plugin(ctx: &mut ActiveBridgeContext<'_>, name: &str) {

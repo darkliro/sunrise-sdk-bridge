@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use mod_api::{
-    BlockState as ModBlockState, BlockUpdateFlags, DimensionKey, EntityRef as ModEntityRef,
+    BlockState as ModBlockState, BlockUpdateFlags, EntityRef as ModEntityRef,
     GameMode as ModGameMode, GameRuleValue as ModGameRuleValue, Heightmap, Host, LevelRef,
     LivingRef, PlayerAbilities as ModPlayerAbilities, PlayerRef as ModPlayerRef, RemovalReason,
-    ServerHost, Text, WorldEpoch,
+    ServerHost, Text,
 };
 use sunrise_plugin_sdk::admin::ResourcePackRequest;
 use sunrise_plugin_sdk::attribute::{Attribute, AttributeInstance};
@@ -446,7 +446,6 @@ pub struct EntityView<'a> {
     kind: NamespacedKey,
     custom_name: Option<Component>,
     pdc: PersistentDataContainer,
-    ai_enabled: bool,
 }
 
 impl<'a> EntityView<'a> {
@@ -457,7 +456,6 @@ impl<'a> EntityView<'a> {
             kind: NamespacedKey::minecraft_static("unknown"),
             custom_name: None,
             pdc: PersistentDataContainer::new(),
-            ai_enabled: true,
         }
     }
 
@@ -500,8 +498,9 @@ impl Entity for EntityView<'_> {
     }
 
     fn set_velocity(&mut self, velocity: Vec3) -> SdkResult<()> {
-        let _ = velocity;
-        Ok(())
+        self.entity
+            .set_delta_movement(&mut *self.host, [velocity.x, velocity.y, velocity.z])
+            .map_err(|_| SdkError::Unsupported("entity velocity write was refused".to_owned()))
     }
 
     fn teleport(&mut self, dest: Location) -> SdkResult<()> {
@@ -624,11 +623,18 @@ impl LivingEntity for EntityView<'_> {
     }
 
     fn ai_enabled(&self) -> bool {
-        self.ai_enabled
+        let host = self.host_ref();
+        host.mob(self.entity)
+            .and_then(|mob| mob.no_ai(host))
+            .map(|no_ai| !no_ai)
+            .unwrap_or(false)
     }
 
     fn set_ai_enabled(&mut self, enabled: bool) {
-        self.ai_enabled = enabled;
+        let Some(mob) = self.host_ref().mob(self.entity) else {
+            return;
+        };
+        let _ = mob.set_no_ai(&mut *self.host, !enabled);
     }
 }
 
@@ -944,7 +950,10 @@ impl Player for PlayerView<'_> {
     }
 
     fn set_player_list_name(&mut self, name: Option<Component>) {
-        self.list_name = name;
+        let plain = name.as_ref().map(Component::to_plain_text);
+        if self.player.set_nickname(&mut *self.host, plain.as_deref()) {
+            self.list_name = name;
+        }
     }
 
     fn ping_ms(&self) -> u32 {
@@ -1046,7 +1055,9 @@ impl Player for PlayerView<'_> {
     }
 
     fn set_velocity(&mut self, v: Vec3) {
-        let _ = v;
+        let entity = self.player.entity();
+        let _ = entity.set_delta_movement(&mut *self.host, [v.x, v.y, v.z]);
+        let _ = entity.sync_velocity(&mut *self.host);
     }
 
     fn is_sneaking(&self) -> bool {
@@ -1113,7 +1124,10 @@ mod tests {
         EntitiesBackend, EntityIdentityBackend, EntityPositionBackend, LevelRulesBackend,
         LevelTimeBackend,
     };
-    use mod_api::{Backend, BackendRef, GameRuleValue as ModRuleValue, Host, LevelReadError};
+    use mod_api::{
+        Backend, BackendRef, DimensionKey, GameRuleValue as ModRuleValue, Host, LevelReadError,
+        WorldEpoch,
+    };
 
     use super::*;
 
