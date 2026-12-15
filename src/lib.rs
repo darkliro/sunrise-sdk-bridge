@@ -25,6 +25,7 @@ pub struct BridgeState {
     pub scheduler: TestScheduler,
     pub plugins: PluginManager,
     pub booted: bool,
+    pub(crate) aux: host::AuxState,
 }
 
 impl Default for BridgeState {
@@ -37,6 +38,7 @@ impl Default for BridgeState {
             scheduler: TestScheduler::new(),
             plugins: PluginManager::new(),
             booted: false,
+            aux: host::AuxState::new(),
         }
     }
 }

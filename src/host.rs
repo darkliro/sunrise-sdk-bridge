@@ -1,8 +1,6 @@
 //! Host and player lifecycle bridge hooks.
 
-use std::cell::UnsafeCell;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use sunrise_plugin_sdk::admin::{BanList, BanType, OperatorList, Whitelist};
@@ -35,7 +33,7 @@ use sunrise_plugin_sdk::world::{ContainerWorld, World};
 
 use crate::ActiveBridgeContext;
 
-struct AuxState {
+pub(crate) struct AuxState {
     config: MemoryConfigStore,
     logger: RecordingLogger,
     data_dir: PathBuf,
@@ -50,7 +48,7 @@ struct AuxState {
 }
 
 impl AuxState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             config: MemoryConfigStore::new(),
             logger: RecordingLogger::new(),
@@ -65,25 +63,6 @@ impl AuxState {
             dispatch_depth: 0,
         }
     }
-}
-
-struct HostAux(UnsafeCell<AuxState>);
-
-// The bridge mutates host support only from the synchronous server thread.
-unsafe impl Sync for HostAux {}
-
-fn aux_cell() -> &'static UnsafeCell<AuxState> {
-    static AUX: OnceLock<HostAux> = OnceLock::new();
-    &AUX.get_or_init(|| HostAux(UnsafeCell::new(AuxState::new())))
-        .0
-}
-
-fn aux() -> &'static AuxState {
-    unsafe { &*aux_cell().get() }
-}
-
-fn aux_mut() -> &'static mut AuxState {
-    unsafe { &mut *aux_cell().get() }
 }
 
 fn unsupported_schedule<T>() -> SdkResult<T> {
@@ -356,27 +335,27 @@ impl ServerContext for ActiveBridgeContext<'_> {
     fn broadcast(&mut self, _msg: &Component) {}
 
     fn feedback_mut(&mut self) -> &mut dyn FeedbackSink {
-        &mut aux_mut().feedback
+        &mut self.state.aux.feedback
     }
 
     fn permissions(&self) -> &dyn PermissionProvider {
-        &aux().permissions
+        &self.state.aux.permissions
     }
 
     fn permissions_mut(&mut self) -> &mut dyn PermissionProvider {
-        &mut aux_mut().permissions
+        &mut self.state.aux.permissions
     }
 
     fn config(&self) -> &dyn ConfigStore {
-        &aux().config
+        &self.state.aux.config
     }
 
     fn logger(&self) -> &dyn PluginLogger {
-        &aux().logger
+        &self.state.aux.logger
     }
 
     fn data_dir(&self) -> &Path {
-        &aux().data_dir
+        &self.state.aux.data_dir
     }
 
     fn folia_handle(&self) -> FoliaSchedulerHandle {
@@ -404,15 +383,15 @@ impl ServerContext for ActiveBridgeContext<'_> {
     }
 
     fn ban_list_mut(&mut self) -> &mut BanList {
-        &mut aux_mut().bans
+        &mut self.state.aux.bans
     }
 
     fn whitelist_mut(&mut self) -> &mut Whitelist {
-        &mut aux_mut().whitelist
+        &mut self.state.aux.whitelist
     }
 
     fn operators_mut(&mut self) -> &mut OperatorList {
-        &mut aux_mut().operators
+        &mut self.state.aux.operators
     }
 
     fn register_command(
@@ -437,7 +416,7 @@ impl ServerContext for ActiveBridgeContext<'_> {
     }
 
     fn recipes_mut(&mut self) -> &mut RecipeRegistry {
-        &mut aux_mut().recipes
+        &mut self.state.aux.recipes
     }
 
     fn event_bus(&self) -> &EventBus {
@@ -449,27 +428,27 @@ impl ServerContext for ActiveBridgeContext<'_> {
     }
 
     fn global_scheduler_mut(&mut self) -> &mut dyn GlobalRegionScheduler {
-        &mut aux_mut().folia
+        &mut self.state.aux.folia
     }
 
     fn region_scheduler_mut(&mut self) -> &mut dyn RegionScheduler {
-        &mut aux_mut().folia
+        &mut self.state.aux.folia
     }
 
     fn entity_scheduler_mut(&mut self) -> &mut dyn EntityScheduler {
-        &mut aux_mut().folia
+        &mut self.state.aux.folia
     }
 
     fn async_scheduler_mut(&mut self) -> &mut dyn AsyncScheduler {
-        &mut aux_mut().folia
+        &mut self.state.aux.folia
     }
 
     fn dispatch_depth(&self) -> usize {
-        aux().dispatch_depth
+        self.state.aux.dispatch_depth
     }
 
     fn enter_dispatch(&mut self) -> SdkResult<()> {
-        let state = aux_mut();
+        let state = &mut self.state.aux;
         if state.dispatch_depth >= sunrise_plugin_sdk::server::MAX_DISPATCH_DEPTH {
             return Err(SdkError::PluginError(
                 "maximum event dispatch depth exceeded".to_owned(),
@@ -480,7 +459,7 @@ impl ServerContext for ActiveBridgeContext<'_> {
     }
 
     fn exit_dispatch(&mut self) {
-        let state = aux_mut();
+        let state = &mut self.state.aux;
         state.dispatch_depth = state.dispatch_depth.saturating_sub(1);
     }
 }
@@ -529,15 +508,15 @@ mod tests {
 
     #[test]
     fn host_support_exposes_default_config_logger_and_data_dir() {
-        assert_eq!(aux().data_dir, PathBuf::from("plugins"));
+        let aux = AuxState::new();
+        assert_eq!(aux.data_dir, PathBuf::from("plugins"));
         assert_eq!(
-            aux()
-                .config
+            aux.config
                 .load_raw("sleeping.toml")
                 .expect("memory config read"),
             None
         );
-        aux().logger.info("host-test", "bridge host ready");
-        assert!(!aux().logger.entries().is_empty());
+        aux.logger.info("host-test", "bridge host ready");
+        assert!(!aux.logger.entries().is_empty());
     }
 }
