@@ -1,0 +1,265 @@
+use std::sync::Arc;
+
+use mod_api::testing::FakeHost;
+use sunrise_essentials::{EssentialsPlugin, EssentialsService};
+use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
+use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::manager::PluginState;
+use sunrise_plugin_sdk::plugin::CommandResult;
+use sunrise_plugin_sdk::server::ServerContext;
+use sunrise_vault::{VaultPlugin, VaultRegistry};
+
+use sunrise_sdk_bridge::{ActiveBridgeContext, BridgeMod};
+
+const ESSENTIALS_NAME: &str = "sunrise-essentials";
+const ESSENTIALS_COMMAND_COUNT: usize = 58;
+const BOTH_PLUGINS_COMMAND_COUNT: usize = ESSENTIALS_COMMAND_COUNT + 1;
+
+fn cleanup_plugin_data() {
+    let _ = std::fs::remove_dir_all("plugins/sunrise-vault");
+    let _ = std::fs::remove_dir_all("plugins/sunrise-essentials");
+    let _ = std::fs::remove_dir("plugins");
+}
+
+fn host_lifecycle() -> mod_api::LifecycleContext {
+    mod_api::__private::built::LifecycleContext {
+        authority: mod_api::Authority::IntegratedServer,
+        epoch: mod_api::WorldEpoch::new(1),
+        tick: mod_api::TickId::new(1),
+    }
+    .into()
+}
+
+fn dispatch_through_bridge(
+    bridge: &BridgeMod,
+    host: &mut FakeHost,
+    actor: &CommandActor,
+    line: &str,
+) -> (SdkResult<CommandResult>, Vec<String>) {
+    let dispatcher = {
+        let mut state = bridge.state();
+        std::mem::take(&mut state.commands)
+    };
+    let mut sink = VecMessageSink::new();
+    let result = {
+        let mut state = bridge.state();
+        let mut ctx = ActiveBridgeContext::new(host, &mut state);
+        dispatcher.dispatch(actor, &mut ctx, line, &mut sink)
+    };
+    {
+        let mut state = bridge.state();
+        state.commands = dispatcher;
+    }
+    (result, sink.0)
+}
+
+fn assert_fork_only_capabilities_are_none(bridge: &BridgeMod, host: &mut FakeHost) {
+    let mut state = bridge.state();
+    let mut ctx = ActiveBridgeContext::new(host, &mut state);
+    assert!(ctx.batch_host().is_none());
+    assert!(ctx.chunk_world_host().is_none());
+    assert!(ctx.display_host().is_none());
+    assert!(ctx.inventory_tx_host().is_none());
+    assert!(ctx.network_host().is_none());
+    assert!(ctx.custom_entity_host().is_none());
+    assert!(ctx.effect_host().is_none());
+    assert!(ctx.hologram_host().is_none());
+}
+
+#[test]
+fn vault_and_essentials_plugins_share_registry_and_tear_down_cleanly() {
+    cleanup_plugin_data();
+
+    let bridge = BridgeMod::new();
+    let handle = bridge.clone();
+    let vault = VaultPlugin::new();
+    let registry = vault.registry();
+    let essentials = EssentialsPlugin::new();
+    let service = essentials.service();
+    {
+        let mut state = handle.state();
+        state.plugins.register(Box::new(vault)).unwrap();
+        state.plugins.register(Box::new(essentials)).unwrap();
+    }
+
+    let lifecycle = host_lifecycle();
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "sunrise-sdk-bridge",
+        Box::new(bridge),
+    )]
+    .into();
+
+    mod_api::testing::with_mods(mods, || {
+        let mut host = FakeHost::new();
+
+        mod_api::dispatch_server_tick(
+            &mut host,
+            &lifecycle,
+            mod_api::ServerTickPhase::ServerTickEnd {
+                world_running: true,
+            },
+        );
+
+        {
+            let state = handle.state();
+            assert_eq!(
+                state.plugins.state(VaultPlugin::NAME),
+                Some(&PluginState::Enabled)
+            );
+            assert_eq!(
+                state.plugins.state(ESSENTIALS_NAME),
+                Some(&PluginState::Enabled)
+            );
+            assert!(state.booted);
+
+            let registered = state
+                .services
+                .get::<VaultRegistry>()
+                .expect("vault registry service is registered");
+            assert!(Arc::ptr_eq(&registered, &registry));
+            assert!(state.services.get::<EssentialsService>().is_some());
+
+            let economy = registry
+                .economy()
+                .expect("essentials registers its vault economy provider");
+            assert_eq!(economy.name(), "SunriseEssentials");
+
+            assert_eq!(state.commands.command_count(), BOTH_PLUGINS_COMMAND_COUNT);
+        }
+
+        let mut native_commands: Vec<mod_api::Answered<mod_api::CommandRegistration>> = Vec::new();
+        mod_api::dispatch_register_commands(&mut host, &mut native_commands);
+        mod_api::dispatch_player_logged_in(&mut host, 42, "Alex");
+        assert_eq!(service.join_count(), 1);
+        assert!(service.deposit(42u128, 5000).is_ok());
+        assert_eq!(service.balance(42u128), 5000);
+
+        let (result, messages) = dispatch_through_bridge(
+            &handle,
+            &mut host,
+            &CommandActor::console(),
+            "/motd set Welcome to Sunrise",
+        );
+        assert!(
+            matches!(result, Ok(CommandResult::Ok(Some(_)))),
+            "result={result:?} messages={messages:?}"
+        );
+
+        let (result, _) =
+            dispatch_through_bridge(&handle, &mut host, &CommandActor::console(), "/vault");
+        let status = match result {
+            Ok(CommandResult::Ok(Some(status))) => status,
+            other => panic!("unexpected /vault result: {other:?}"),
+        };
+        assert!(
+            status.contains("economy=SunriseEssentials"),
+            "unexpected /vault output: {status}"
+        );
+
+        assert_fork_only_capabilities_are_none(&handle, &mut host);
+
+        mod_api::dispatch_server_stopping(&mut host, true);
+
+        {
+            let state = handle.state();
+            assert_eq!(
+                state.plugins.state(VaultPlugin::NAME),
+                Some(&PluginState::Disabled)
+            );
+            assert_eq!(
+                state.plugins.state(ESSENTIALS_NAME),
+                Some(&PluginState::Disabled)
+            );
+            assert!(state.services.is_empty());
+            assert_eq!(state.commands.command_count(), 0);
+        }
+    });
+
+    assert!(registry.permission().is_none());
+    assert!(registry.chat().is_none());
+    cleanup_plugin_data();
+}
+
+#[test]
+fn essentials_falls_back_cleanly_when_vault_registry_service_is_absent() {
+    cleanup_plugin_data();
+
+    let bridge = BridgeMod::new();
+    let handle = bridge.clone();
+    let essentials = EssentialsPlugin::new();
+    let service = essentials.service();
+    {
+        let mut state = handle.state();
+        state.plugins.register(Box::new(essentials)).unwrap();
+    }
+
+    let lifecycle = host_lifecycle();
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "sunrise-sdk-bridge",
+        Box::new(bridge),
+    )]
+    .into();
+
+    mod_api::testing::with_mods(mods, || {
+        let mut host = FakeHost::new();
+
+        mod_api::dispatch_server_tick(
+            &mut host,
+            &lifecycle,
+            mod_api::ServerTickPhase::ServerTickEnd {
+                world_running: true,
+            },
+        );
+
+        {
+            let state = handle.state();
+            assert_eq!(
+                state.plugins.state(ESSENTIALS_NAME),
+                Some(&PluginState::Enabled)
+            );
+            assert!(state.booted);
+            assert!(state.services.get::<VaultRegistry>().is_none());
+            assert!(state.services.get::<EssentialsService>().is_some());
+            assert_eq!(state.commands.command_count(), ESSENTIALS_COMMAND_COUNT);
+        }
+
+        let mut native_commands: Vec<mod_api::Answered<mod_api::CommandRegistration>> = Vec::new();
+        mod_api::dispatch_register_commands(&mut host, &mut native_commands);
+        mod_api::dispatch_player_logged_in(&mut host, 42, "Alex");
+        assert_eq!(service.join_count(), 1);
+
+        let (result, messages) = dispatch_through_bridge(
+            &handle,
+            &mut host,
+            &CommandActor::console(),
+            "/motd set Welcome to Sunrise",
+        );
+        assert!(
+            matches!(result, Ok(CommandResult::Ok(Some(_)))),
+            "result={result:?} messages={messages:?}"
+        );
+
+        assert!(service.deposit(42u128, 9000).is_ok());
+        assert_eq!(service.balance(42u128), 9000);
+
+        let (result, _) =
+            dispatch_through_bridge(&handle, &mut host, &CommandActor::console(), "/vault");
+        assert!(result.is_err());
+
+        assert_fork_only_capabilities_are_none(&handle, &mut host);
+
+        mod_api::dispatch_server_stopping(&mut host, true);
+
+        {
+            let state = handle.state();
+            assert_eq!(
+                state.plugins.state(ESSENTIALS_NAME),
+                Some(&PluginState::Disabled)
+            );
+            assert!(state.services.is_empty());
+            assert_eq!(state.commands.command_count(), 0);
+        }
+    });
+
+    cleanup_plugin_data();
+}

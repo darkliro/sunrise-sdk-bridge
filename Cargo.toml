@@ -12,5 +12,6 @@ sunrise-mod-api = { path = "../sunrise-integration/crates/sunrise-mod-api" }
 
 [dev-dependencies]
 sunrise-vault = { path = "../sunrise-vault" }
+sunrise-essentials = { path = "../sunrise-essentials" }
 sunrise-mod-api = { path = "../sunrise-integration/crates/sunrise-mod-api", features = ["testing"] }
 sunrise-mod-package = { path = "../sunrise-integration/crates/sunrise-mod-package", default-features = false }
