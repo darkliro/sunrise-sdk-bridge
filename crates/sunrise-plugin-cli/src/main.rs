@@ -5,6 +5,7 @@ mod check;
 mod mcp;
 mod pack;
 mod scaffold;
+mod sim;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -36,6 +37,7 @@ fn run() -> Result<ExitCode, String> {
         "lookup" => cmd_lookup(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
+        "sim" => cmd_sim(&args[1..]),
         "mcp" => {
             if args.len() > 1 {
                 return Err("mcp takes no arguments".to_owned());
@@ -167,6 +169,59 @@ fn cmd_pack(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn cmd_sim(args: &[String]) -> Result<ExitCode, String> {
+    let mut plugin_dir: Option<String> = None;
+    let mut plugin_type: Option<String> = None;
+    let mut actions: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--plugin-type" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--plugin-type requires a struct name".to_owned());
+            };
+            plugin_type = Some(value.clone());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--plugin-type=") {
+            plugin_type = Some(value.to_owned());
+            index += 1;
+        } else if arg == "--actions" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--actions requires an action script".to_owned());
+            };
+            actions = Some(value.clone());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--actions=") {
+            actions = Some(value.to_owned());
+            index += 1;
+        } else if arg == "-h" || arg == "--help" {
+            print_usage();
+            return Ok(ExitCode::SUCCESS);
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option '{arg}'"));
+        } else if plugin_dir.is_none() {
+            plugin_dir = Some(arg.clone());
+            index += 1;
+        } else {
+            return Err(format!("unexpected argument '{arg}'"));
+        }
+    }
+    let plugin_dir = plugin_dir.ok_or_else(|| "sim requires <plugin_dir>".to_owned())?;
+    let result = sim::sim_plugin(
+        Path::new(&plugin_dir),
+        plugin_type.as_deref(),
+        actions.as_deref(),
+    )?;
+    print_json(&result)?;
+    if result.errors.is_empty() {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value)
         .map_err(|err| format!("failed to serialize output: {err}"))?;
@@ -183,6 +238,7 @@ USAGE:\n\
     sunrise-plugin lookup <capability|list>\n\
     sunrise-plugin check <path> [--cargo]\n\
     sunrise-plugin pack <plugin_dir> <out.smod>\n\
+    sunrise-plugin sim <plugin_dir> [--plugin-type <StructName>] [--actions \"<script>\"]\n\
     sunrise-plugin mcp\n\
 \n\
 COMMANDS:\n\
@@ -190,6 +246,7 @@ COMMANDS:\n\
     lookup      Print SDK metadata and a snippet for one capability, or list all\n\
     check       Statically inspect src/; --cargo also runs cargo test and clippy\n\
     pack        Build the cdylib and write a .smod zip archive\n\
+    sim         Boot a plugin in a temporary harness and run scripted actions\n\
     mcp         Run the line-delimited JSON-RPC 2.0 MCP server over stdio\n\
 \n\
 CAPABILITIES:\n\

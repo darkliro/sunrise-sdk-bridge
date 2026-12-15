@@ -27,6 +27,7 @@ MCP client config:
 - `scaffold_plugin` — create a Sunrise SDK 8.x plugin crate with the requested capabilities.
 - `lookup_capability` — return the host accessor, owner method, and API contract for one capability.
 - `check_plugin` — compile and validate a plugin crate and its `sunrise-mod.toml` manifest.
+- `sim_plugin` — boot a plugin in a temporary in-process harness with scripted join/command/tick/quit actions and return a JSON summary (`path`, optional `plugin_type`, optional `actions`).
 - `pack_smod` — package a checked plugin as a `.smod` artifact for the bridge.
 
 ## CLI quickstart
@@ -34,6 +35,7 @@ MCP client config:
 ```sh
 sunrise-plugin scaffold my-plugin --capabilities display,effect
 sunrise-plugin check my-plugin
+sunrise-plugin sim my-plugin
 sunrise-plugin pack my-plugin my-plugin.smod
 ```
 

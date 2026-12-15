@@ -491,8 +491,7 @@ mod tests {
             assert_eq!(
                 capability.snippet.lines().count(),
                 15,
-                "{} snippet must be 15 lines",
-                id
+                "{id} snippet must be 15 lines"
             );
             assert!(capability.snippet.contains(host_trait));
             assert!(capability.snippet.contains(accessor));

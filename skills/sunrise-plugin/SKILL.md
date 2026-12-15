@@ -141,6 +141,7 @@ Use the `sunrise-plugin` CLI or its MCP server (`sunrise-plugin mcp`). Both expo
 2. **Look up** — read the exact API contract for a capability before implementing it. CLI: `sunrise-plugin lookup <capability|list>` (for example `sunrise-plugin lookup display`). MCP: `lookup_capability` with `{"capability":"display"}` (or `{"capability":"list"}`).
 3. **Implement** — edit `src/lib.rs` using only SDK 8.1.2 APIs and the golden rules above.
 4. **Check** — compile and validate the plugin and manifest: `sunrise-plugin check my-plugin` (MCP: `check_plugin`). Fix every diagnostic before continuing.
-5. **Pack** — build the native package: `sunrise-plugin pack my-plugin my-plugin.smod` (MCP: `pack_smod`).
+5. **Simulate** — boot the plugin in a temporary in-process harness and run scripted actions: `sunrise-plugin sim my-plugin` (MCP: `sim_plugin` with `{"path":"my-plugin"}`). Optional `--plugin-type <StructName>` and `--actions "join TestPlayer; cmd TestPlayer /hello; tick 5; quit TestPlayer"`. It prints a JSON summary with `enabled`, `disabled`, `actions_executed`, `ticks_advanced`, `command_results`, and `errors`.
+6. **Pack** — build the native package: `sunrise-plugin pack my-plugin my-plugin.smod` (MCP: `pack_smod`).
 
 Never skip `check_plugin` before `pack_smod`. The bridge runs plugins via compile-time registration in the `.smod`; there is no dynamic runtime plugin loader.

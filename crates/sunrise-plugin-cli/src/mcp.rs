@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::{capabilities, check, pack, scaffold};
+use crate::{capabilities, check, pack, scaffold, sim};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -168,6 +168,29 @@ fn tool_definitions() -> Value {
                 "required": ["plugin_dir", "out"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "sim_plugin",
+            "description": "Boot a plugin in a temporary in-process harness, run scripted join/command/tick/quit actions, disable it cleanly, and return a JSON summary.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the plugin crate directory."
+                    },
+                    "plugin_type": {
+                        "type": "string",
+                        "description": "Plugin struct name (for example FooPlugin); auto-detected from src/lib.rs when omitted."
+                    },
+                    "actions": {
+                        "type": "string",
+                        "description": "Semicolon-separated action script using join <player>, cmd <player> <command>, tick <count>, quit <player> (default: \"join TestPlayer; tick 5; quit TestPlayer\")."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -243,6 +266,14 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
             let plugin_dir = require_str(args, "plugin_dir")?;
             let out = require_str(args, "out")?;
             let result = pack::pack_plugin(Path::new(plugin_dir), Path::new(out))
+                .map_err(ToolError::Execution)?;
+            serde_json::to_value(result).map_err(|err| ToolError::Execution(err.to_string()))
+        }
+        "sim_plugin" => {
+            let path = require_str(args, "path")?;
+            let plugin_type = optional_str(args, "plugin_type")?;
+            let actions = optional_str(args, "actions")?;
+            let result = sim::sim_plugin(Path::new(path), plugin_type, actions)
                 .map_err(ToolError::Execution)?;
             serde_json::to_value(result).map_err(|err| ToolError::Execution(err.to_string()))
         }
@@ -385,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_all_four_tools_with_object_schemas() {
+    fn tools_list_exposes_all_five_tools_with_object_schemas() {
         let response = request(json!({
             "jsonrpc": "2.0",
             "id": "list-1",
@@ -397,7 +428,7 @@ mod tests {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 5);
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -407,6 +438,7 @@ mod tests {
             "lookup_capability",
             "check_plugin",
             "pack_smod",
+            "sim_plugin",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
@@ -414,6 +446,59 @@ mod tests {
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert!(tool["description"].as_str().is_some());
         }
+        let sim_tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "sim_plugin")
+            .cloned()
+            .unwrap_or_else(|| panic!("sim_plugin tool must exist"));
+        let properties = &sim_tool["inputSchema"]["properties"];
+        assert!(properties["path"].is_object());
+        assert!(properties["plugin_type"].is_object());
+        assert!(properties["actions"].is_object());
+        assert_eq!(sim_tool["inputSchema"]["required"], json!(["path"]));
+    }
+
+    #[test]
+    fn tools_call_sim_plugin_validates_and_reports_execution_errors() {
+        let missing_path = request(json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "sim_plugin",
+                "arguments": {}
+            }
+        }))
+        .unwrap_or_else(|| panic!("invalid params response"));
+        assert_eq!(missing_path["error"]["code"], -32602);
+
+        let bad_type = request(json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "sim_plugin",
+                "arguments": {"path": "/definitely/missing", "plugin_type": 42}
+            }
+        }))
+        .unwrap_or_else(|| panic!("invalid params response"));
+        assert_eq!(bad_type["error"]["code"], -32602);
+
+        let execution = request(json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "sim_plugin",
+                "arguments": {"path": "/definitely/missing"}
+            }
+        }))
+        .unwrap_or_else(|| panic!("execution error response"));
+        assert_eq!(execution["result"]["isError"], true);
+        let text = execution["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("does not exist"), "unexpected error: {text}");
     }
 
     #[test]
