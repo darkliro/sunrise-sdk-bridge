@@ -1,4 +1,4 @@
-id = "sunrise-sdk-bridge"
+id = "sunrise_sdk_bridge"
 name = "Sunrise SDK Bridge"
 version = "0.1.0"
 api = "0.2"

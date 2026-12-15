@@ -1,6 +1,6 @@
 //! Server tick bridge hooks.
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use sunrise_plugin_sdk::event::dispatch_event_observe;
 use sunrise_plugin_sdk::events::player::PlayerJoinEvent;
@@ -64,8 +64,8 @@ pub fn on_server_stopping(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use sunrise_plugin_sdk::event::EventPriority;
     use sunrise_plugin_sdk::live_host::LiveServerHost;

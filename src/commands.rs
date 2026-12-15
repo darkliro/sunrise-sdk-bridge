@@ -1,14 +1,14 @@
 //! Command registration bridge hooks.
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use mod_api::__private::{CommandExecutor, split_command_registration};
+use mod_api::DimensionKey;
 use sunrise_plugin_sdk::actor::MessageSink;
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandHandler, CommandSpec};
 use sunrise_plugin_sdk::live_host::LiveServerHost;
 use sunrise_plugin_sdk::plugin::CommandResult;
-use mod_api::__private::{CommandExecutor, split_command_registration};
-use mod_api::DimensionKey;
 use sunrise_plugin_sdk::server::{CommandHost, ServerContext};
 
 use crate::ActiveBridgeContext;
@@ -109,16 +109,19 @@ pub fn register_commands(
     for entry in entries {
         let (descriptor, executor) = split_command_registration(entry);
         let executor_for_native = Arc::clone(&executor);
-        let rebuilt = descriptor.clone().executes(move |host, source, invocation| {
-            match catch_unwind(AssertUnwindSafe(|| {
-                executor_for_native(host, source, invocation)
-            })) {
-                Ok(result) => result,
-                Err(_) => Err(Box::new(mod_api::Text::literal(format!(
-                    "plugin {BRIDGE_MOD_ID} panicked in command"
-                )))),
-            }
-        });
+        let rebuilt =
+            descriptor
+                .clone()
+                .executes(move |host, source, invocation| {
+                    match catch_unwind(AssertUnwindSafe(|| {
+                        executor_for_native(host, source, invocation)
+                    })) {
+                        Ok(result) => result,
+                        Err(_) => Err(Box::new(mod_api::Text::literal(format!(
+                            "plugin {BRIDGE_MOD_ID} panicked in command"
+                        )))),
+                    }
+                });
         if adapt_command(ctx, BRIDGE_MOD_ID, descriptor, executor).is_ok() {
             event.commands.push(rebuilt);
         }
