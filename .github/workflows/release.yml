@@ -3,15 +3,19 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  CARGO_TARGET_DIR: target
 
 jobs:
-  release:
+  build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -54,9 +58,27 @@ jobs:
           else
             tar czf "../sunrise-plugin-${{ matrix.target }}.tar.gz" "${bin}"
           fi
-      - name: Upload to GitHub Release
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sunrise-plugin-${{ matrix.target }}
+          path: sunrise-plugin-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, refs/tags/) && github.ref_name || v0.1.0 }}
-          files: sunrise-plugin-${{ matrix.target }}.${{ matrix.archive }}
+          files: dist/**/*
           fail_on_unmatched_files: true

@@ -171,15 +171,25 @@ fn run_cargo_build_lib(plugin_dir: &Path) -> Result<PathBuf, String> {
         ));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    find_cdylib_in_messages(&stdout).ok_or_else(|| {
-        format!(
-            "cargo build --lib emitted no cdylib artifact for {}; ensure [lib] crate-type = [\"cdylib\"]",
-            plugin_dir.display()
-        )
-    })
+    find_cdylib_in_messages(&stdout, plugin_dir)
 }
 
-fn find_cdylib_in_messages(stdout: &str) -> Option<PathBuf> {
+fn cdylib_extension() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "dll"
+    } else if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    }
+}
+
+fn find_cdylib_in_messages(stdout: &str, plugin_dir: &Path) -> Result<PathBuf, String> {
+    let manifest_path = plugin_dir.join("Cargo.toml");
+    let expected_manifest = fs::canonicalize(&manifest_path)
+        .map_err(|err| format!("failed to resolve {}: {err}", manifest_path.display()))?;
+    let extension = cdylib_extension();
+    let mut matches = Vec::new();
     for line in stdout.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -191,6 +201,14 @@ fn find_cdylib_in_messages(stdout: &str) -> Option<PathBuf> {
         if message.get("reason").and_then(|value| value.as_str()) != Some("compiler-artifact") {
             continue;
         }
+        let matches_manifest = message
+            .get("manifest_path")
+            .and_then(|value| value.as_str())
+            .and_then(|path| fs::canonicalize(path).ok())
+            .is_some_and(|path| path == expected_manifest);
+        if !matches_manifest {
+            continue;
+        }
         let is_cdylib = message
             .get("target")
             .and_then(|target| target.get("crate_types"))
@@ -199,15 +217,35 @@ fn find_cdylib_in_messages(stdout: &str) -> Option<PathBuf> {
         if !is_cdylib {
             continue;
         }
-        if let Some(filename) = message
-            .get("filenames")
-            .and_then(|files| files.as_array())
-            .and_then(|files| files.iter().find_map(|file| file.as_str()))
-        {
-            return Some(PathBuf::from(filename));
+        let Some(filenames) = message.get("filenames").and_then(|files| files.as_array()) else {
+            continue;
+        };
+        for filename in filenames.iter().filter_map(|file| file.as_str()) {
+            if Path::new(filename)
+                .extension()
+                .and_then(|value| value.to_str())
+                == Some(extension)
+            {
+                matches.push(PathBuf::from(filename));
+            }
         }
     }
-    None
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err(format!(
+            "cargo build --lib emitted no cdylib artifact for {}; ensure [lib] crate-type = [\"cdylib\"]",
+            plugin_dir.display()
+        )),
+        count => Err(format!(
+            "cargo build --lib emitted {count} cdylib artifacts for {}: {}",
+            plugin_dir.display(),
+            matches
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 fn pack_with_artifact(
@@ -538,16 +576,52 @@ mod tests {
 
     #[test]
     fn find_cdylib_in_messages_selects_cdylib_artifact_and_fails_closed() {
+        let temp = TempDir::new("cdylib-select");
+        let root = temp.path().join("plugin");
+        fs::create_dir_all(&root).unwrap_or_default();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap_or_default();
+        let manifest_path = root.join("Cargo.toml");
         let warning = r#"{"reason":"compiler-message","message":{"message":"warn"}}"#;
-        let rlib = r#"{"reason":"compiler-artifact","target":{"crate_types":["rlib"]},"filenames":["/tmp/libdemo.rlib"]}"#;
-        let cdylib = r#"{"reason":"compiler-artifact","target":{"crate_types":["cdylib"]},"filenames":["/tmp/libdemo.so","/tmp/libdemo.d"]}"#;
+        let rlib = serde_json::json!({
+            "reason": "compiler-artifact",
+            "manifest_path": manifest_path,
+            "target": {"crate_types": ["rlib"]},
+            "filenames": ["/tmp/libdemo.rlib"],
+        })
+        .to_string();
+        let cdylib = serde_json::json!({
+            "reason": "compiler-artifact",
+            "manifest_path": manifest_path,
+            "target": {"crate_types": ["cdylib", "rlib"]},
+            "filenames": ["/tmp/libdemo.rlib", "/tmp/libdemo.so", "/tmp/libdemo.d"],
+        })
+        .to_string();
         let stdout = format!("{warning}\n{rlib}\n{cdylib}\n");
-        let found =
-            find_cdylib_in_messages(&stdout).unwrap_or_else(|| panic!("cdylib artifact missing"));
+        let found = find_cdylib_in_messages(&stdout, &root).unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(found, PathBuf::from("/tmp/libdemo.so"));
 
-        assert!(find_cdylib_in_messages(rlib).is_none());
-        assert!(find_cdylib_in_messages("not json").is_none());
+        assert!(find_cdylib_in_messages(&rlib, &root).is_err());
+        assert!(find_cdylib_in_messages("not json", &root).is_err());
+    }
+
+    #[test]
+    fn find_cdylib_in_messages_filters_rlib_from_filenames() {
+        let temp = TempDir::new("cdylib-filter");
+        fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname = \"foo\"\n",
+        )
+        .unwrap_or_default();
+        let artifact = serde_json::json!({
+            "reason": "compiler-artifact",
+            "manifest_path": temp.path().join("Cargo.toml"),
+            "target": {"crate_types": ["cdylib"]},
+            "filenames": ["/tmp/libfoo.rlib", "/tmp/libfoo.so"],
+        })
+        .to_string();
+        let found =
+            find_cdylib_in_messages(&artifact, temp.path()).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(found, PathBuf::from("/tmp/libfoo.so"));
     }
 
     #[test]
