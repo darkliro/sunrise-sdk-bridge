@@ -6,24 +6,16 @@ use sunrise_plugin_sdk::event::dispatch_event_observe;
 use sunrise_plugin_sdk::events::player::PlayerJoinEvent;
 use sunrise_plugin_sdk::events::server::PluginDisableEvent;
 use sunrise_plugin_sdk::identity::PlayerId;
-use sunrise_plugin_sdk::live_host::LiveServerHost;
 
 use crate::ActiveBridgeContext;
 
-fn sdk_host(ctx: &ActiveBridgeContext<'_>) -> LiveServerHost {
-    let mut host = LiveServerHost::new();
-    *host.event_bus_mut() = ctx.state.event_bus.clone();
-    host
-}
-
 pub fn on_player_login(ctx: &mut ActiveBridgeContext<'_>, player: PlayerId) {
-    let mut host = sdk_host(ctx);
     let mut event = PlayerJoinEvent {
         player,
         join_message: None,
     };
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let _ = dispatch_event_observe(&mut host, &mut event);
+        let _ = dispatch_event_observe(ctx, &mut event);
     }));
 }
 
@@ -35,6 +27,12 @@ pub fn on_player_logged_in(
 }
 
 pub fn on_server_tick(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::ServerTickEvent<'_>) {
+    if !ctx.state.booted {
+        ctx.state.booted = true;
+        let mut plugins = std::mem::take(&mut ctx.state.plugins);
+        let _ = plugins.enable_all(ctx);
+        ctx.state.plugins = plugins;
+    }
     if matches!(&event.phase, mod_api::ServerTickPhase::ServerTickEnd { .. }) {
         ctx.state.scheduler.tick();
     }
@@ -51,17 +49,17 @@ pub fn on_server_stopping(
         .into_iter()
         .map(str::to_owned)
         .collect();
+    let mut plugins = std::mem::take(&mut ctx.state.plugins);
     for name in names {
-        let mut host = sdk_host(ctx);
         let mut event = PluginDisableEvent::new(name.clone());
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _ = dispatch_event_observe(&mut host, &mut event);
+            let _ = dispatch_event_observe(ctx, &mut event);
         }));
-        let mut host = sdk_host(ctx);
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _ = ctx.state.plugins.disable_plugin(&name, &mut host);
+            let _ = plugins.disable_plugin(&name, ctx);
         }));
     }
+    ctx.state.plugins = plugins;
 }
 
 #[cfg(test)]
@@ -81,10 +79,13 @@ mod tests {
 
     impl mod_api::ServerHost for TestHost {}
 
+    mod_api::impl_host_areas!(TestHost);
+    mod_api::impl_server_host_areas!(TestHost);
+
     #[test]
     fn player_login_dispatches_join_event() {
         let mut state = BridgeState::default();
-        let mut owner_host = LiveServerHost::new();
+        let owner_host = LiveServerHost::new();
         let hits = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&hits);
         let owner = owner_host.event_owner("demo");
@@ -106,7 +107,7 @@ mod tests {
     #[test]
     fn panicking_plugin_does_not_stop_siblings() {
         let mut state = BridgeState::default();
-        let mut owner_host = LiveServerHost::new();
+        let owner_host = LiveServerHost::new();
         let hits = Arc::new(AtomicUsize::new(0));
         let bad_owner = owner_host.event_owner("bad");
         let _bad = state.event_bus.subscribe(

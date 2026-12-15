@@ -27,7 +27,7 @@ use sunrise_plugin_sdk::permission::{DenyAll, PermissionProvider};
 use sunrise_plugin_sdk::player::{OfflinePlayer, Player};
 use sunrise_plugin_sdk::plugin::ServiceRegistry;
 use sunrise_plugin_sdk::recipe::RecipeRegistry;
-use sunrise_plugin_sdk::scheduler::TestScheduler;
+use sunrise_plugin_sdk::scheduler::{Scheduler, TestScheduler};
 use sunrise_plugin_sdk::scoreboard::Scoreboard;
 use sunrise_plugin_sdk::server::{CommandHost, DynScheduler, PluginHost, ServerContext, TickPhase};
 use sunrise_plugin_sdk::spatial::ChunkPos;
@@ -234,7 +234,7 @@ pub fn tick_base_scheduler(ctx: &mut ActiveBridgeContext<'_>) -> usize {
 
 fn tick_scheduler(scheduler: &mut TestScheduler) -> usize {
     scheduler.tick();
-    scheduler.current_tick() as usize
+    Scheduler::current_tick(scheduler) as usize
 }
 
 pub fn on_server_tick(
@@ -257,9 +257,9 @@ pub fn cleanup_plugin(ctx: &mut ActiveBridgeContext<'_>, name: &str) {
 
 pub fn on_player_logged_in(
     ctx: &mut ActiveBridgeContext<'_>,
-    _event: &mut mod_api::PlayerLoggedInEvent<'_>,
+    event: &mut mod_api::PlayerLoggedInEvent<'_>,
 ) {
-    let _ = ctx.host();
+    crate::events::on_player_logged_in(ctx, event);
 }
 
 impl ServerContext for ActiveBridgeContext<'_> {
@@ -421,9 +421,7 @@ impl ServerContext for ActiveBridgeContext<'_> {
         spec: CommandSpec,
         handler: CommandHandler,
     ) -> SdkResult<()> {
-        self.state
-            .commands
-            .register_for(owner.plugin(), spec, handler)
+        self.state.commands.register(owner, spec, handler)
     }
 
     fn register_command_with_completer(
@@ -435,7 +433,7 @@ impl ServerContext for ActiveBridgeContext<'_> {
     ) -> SdkResult<()> {
         self.state
             .commands
-            .register_for_with_completer(owner.plugin(), spec, handler, completer)
+            .register_with_completer(owner, spec, handler, completer)
     }
 
     fn recipes_mut(&mut self) -> &mut RecipeRegistry {
@@ -512,13 +510,12 @@ impl PluginHost for ActiveBridgeContext<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sunrise_plugin_sdk::scheduler::Scheduler;
 
     #[test]
     fn scheduler_drive_advances_base_scheduler() {
         let mut scheduler = TestScheduler::new();
         assert_eq!(tick_scheduler(&mut scheduler), 1);
-        assert_eq!(scheduler.current_tick(), 1);
+        assert_eq!(Scheduler::current_tick(&scheduler), 1);
     }
 
     #[test]

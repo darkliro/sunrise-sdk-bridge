@@ -6,7 +6,7 @@ pub mod host;
 pub mod world;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use mod_api::{Hooks, ServerHost};
 use sunrise_plugin_sdk::command::CommandDispatcher;
@@ -24,6 +24,7 @@ pub struct BridgeState {
     pub scoreboard: Scoreboard,
     pub scheduler: TestScheduler,
     pub plugins: PluginManager,
+    pub booted: bool,
 }
 
 impl Default for BridgeState {
@@ -35,19 +36,21 @@ impl Default for BridgeState {
             scoreboard: Scoreboard::new(),
             scheduler: TestScheduler::new(),
             plugins: PluginManager::new(),
+            booted: false,
         }
     }
 }
 
-/// The bridge mod root: owns the persistent SDK state behind a mutex.
+/// The bridge mod root: owns the persistent SDK state behind a shared mutex.
+#[derive(Clone)]
 pub struct BridgeMod {
-    state: Mutex<BridgeState>,
+    state: Arc<Mutex<BridgeState>>,
 }
 
 impl Default for BridgeMod {
     fn default() -> Self {
         Self {
-            state: Mutex::new(BridgeState::default()),
+            state: Arc::new(Mutex::new(BridgeState::default())),
         }
     }
 }
@@ -118,12 +121,12 @@ impl Hooks for BridgeMod {
     ) {
         let mut state = self.state();
         let mut ctx = ActiveBridgeContext::new(host, &mut state);
-        let _ = ctx.run_scoped("bridge", |ctx| host::on_player_logged_in(ctx, event));
+        let _ = ctx.run_scoped("bridge", |ctx| events::on_player_logged_in(ctx, event));
     }
 
     fn server_stopping(&self, host: &mut dyn ServerHost, event: &mut mod_api::ServerStoppingEvent) {
         let mut state = self.state();
         let mut ctx = ActiveBridgeContext::new(host, &mut state);
-        let _ = ctx.run_scoped("bridge", |ctx| world::on_server_stopping(ctx, event));
+        let _ = ctx.run_scoped("bridge", |ctx| events::on_server_stopping(ctx, event));
     }
 }

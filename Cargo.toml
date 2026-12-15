@@ -12,3 +12,4 @@ sunrise-mod-api = { path = "../sunrise-integration/crates/sunrise-mod-api" }
 
 [dev-dependencies]
 sunrise-vault = { path = "../sunrise-vault" }
+sunrise-mod-api = { path = "../sunrise-integration/crates/sunrise-mod-api", features = ["testing"] }

@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
-use mod_api::prelude::{BlockStatesHost, EntitiesHost, LivingHost, PlayersHost};
 use mod_api::{
     BlockState as ModBlockState, BlockUpdateFlags, DimensionKey, EntityRef as ModEntityRef,
     GameMode as ModGameMode, GameRuleValue as ModGameRuleValue, Heightmap, Host, LevelRef,
@@ -19,11 +18,11 @@ use sunrise_plugin_sdk::environment::{
 };
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::feedback::Title;
-use sunrise_plugin_sdk::identity::{InventoryId, PlayerId, WorldId};
+use sunrise_plugin_sdk::identity::{InventoryId, PlayerId, PlayerRef as SdkPlayerRef, WorldId};
 use sunrise_plugin_sdk::inventory::{Inventory, InventoryKind, InventoryView};
 use sunrise_plugin_sdk::item::MaterialId;
 use sunrise_plugin_sdk::pdc::{NamespacedKey, PersistentDataContainer};
-use sunrise_plugin_sdk::player::{Player, PlayerRef as SdkPlayerRef};
+use sunrise_plugin_sdk::player::Player;
 use sunrise_plugin_sdk::potion::{PotionEffect, PotionEffectType};
 use sunrise_plugin_sdk::spatial::{BlockPos, ChunkPos, Location, Vec3};
 use sunrise_plugin_sdk::world::{BlockState, EntitySnapshot, RayTraceHit, World};
@@ -33,9 +32,9 @@ use crate::ActiveBridgeContext;
 
 pub fn on_server_stopping(
     ctx: &mut ActiveBridgeContext<'_>,
-    _event: &mut mod_api::ServerStoppingEvent,
+    event: &mut mod_api::ServerStoppingEvent,
 ) {
-    let _ = ctx.host();
+    crate::events::on_server_stopping(ctx, event);
 }
 
 fn world_id_for(dimension: &str) -> WorldId {
@@ -123,12 +122,11 @@ fn mod_game_mode_to_sdk(mode: ModGameMode) -> GameMode {
         ModGameMode::Creative => GameMode::Creative,
         ModGameMode::Adventure => GameMode::Adventure,
         ModGameMode::Spectator => GameMode::Spectator,
-        _ => GameMode::Survival,
     }
 }
 
 fn default_abilities() -> ModPlayerAbilities {
-    ModPlayerAbilities {
+    mod_api::__private::built::PlayerAbilities {
         invulnerable: false,
         flying: false,
         may_fly: false,
@@ -137,6 +135,7 @@ fn default_abilities() -> ModPlayerAbilities {
         fly_speed: 0.05,
         walk_speed: 0.1,
     }
+    .into()
 }
 
 /// SDK `World` view over a scoped bridge host borrow and a live level handle.
