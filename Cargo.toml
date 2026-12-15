@@ -1,0 +1,14 @@
+[package]
+name = "sunrise-sdk-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "PolyForm-Shield-1.0.0"
+publish = false
+
+[dependencies]
+sunrise-plugin-sdk = { path = "../sunrise-plugin-sdk", version = "8.0.0" }
+sunrise-mod-api = { path = "../sunrise-integration/crates/sunrise-mod-api" }
+
+[dev-dependencies]
+sunrise-vault = { path = "../sunrise-vault" }

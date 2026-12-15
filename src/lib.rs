@@ -1,0 +1,129 @@
+//! Bridge between the Sunrise native mod API and the Sunrise plugin SDK.
+
+pub mod commands;
+pub mod events;
+pub mod host;
+pub mod world;
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
+
+use mod_api::{Hooks, ServerHost};
+use sunrise_plugin_sdk::command::CommandDispatcher;
+use sunrise_plugin_sdk::event::EventBus;
+use sunrise_plugin_sdk::manager::PluginManager;
+use sunrise_plugin_sdk::plugin::ServiceRegistry;
+use sunrise_plugin_sdk::scheduler::TestScheduler;
+use sunrise_plugin_sdk::scoreboard::Scoreboard;
+
+/// Persistent bridge state shared across every native hook callback.
+pub struct BridgeState {
+    pub event_bus: EventBus,
+    pub services: ServiceRegistry,
+    pub commands: CommandDispatcher,
+    pub scoreboard: Scoreboard,
+    pub scheduler: TestScheduler,
+    pub plugins: PluginManager,
+}
+
+impl Default for BridgeState {
+    fn default() -> Self {
+        Self {
+            event_bus: EventBus::new(),
+            services: ServiceRegistry::new(),
+            commands: CommandDispatcher::new(),
+            scoreboard: Scoreboard::new(),
+            scheduler: TestScheduler::new(),
+            plugins: PluginManager::new(),
+        }
+    }
+}
+
+/// The bridge mod root: owns the persistent SDK state behind a mutex.
+pub struct BridgeMod {
+    state: Mutex<BridgeState>,
+}
+
+impl Default for BridgeMod {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(BridgeState::default()),
+        }
+    }
+}
+
+impl BridgeMod {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn state(&self) -> std::sync::MutexGuard<'_, BridgeState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Scoped borrow of the server host for one callback, plus per-plugin panic isolation.
+pub struct ActiveBridgeContext<'a> {
+    host: &'a mut dyn ServerHost,
+    pub state: &'a mut BridgeState,
+}
+
+impl<'a> ActiveBridgeContext<'a> {
+    pub fn new(host: &'a mut dyn ServerHost, state: &'a mut BridgeState) -> Self {
+        Self { host, state }
+    }
+
+    pub fn host(&mut self) -> &mut dyn ServerHost {
+        self.host
+    }
+
+    pub fn run_scoped<R>(
+        &mut self,
+        plugin: &str,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, String> {
+        catch_unwind(AssertUnwindSafe(|| f(self))).map_err(|payload| {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            format!("plugin {plugin} panicked: {message}")
+        })
+    }
+}
+
+#[mod_api::sunrise_mod]
+impl Hooks for BridgeMod {
+    fn server_tick(&self, host: &mut dyn ServerHost, event: &mut mod_api::ServerTickEvent<'_>) {
+        let mut state = self.state();
+        let mut ctx = ActiveBridgeContext::new(host, &mut state);
+        let _ = ctx.run_scoped("bridge", |ctx| events::on_server_tick(ctx, event));
+    }
+
+    fn register_commands(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::RegisterCommandsEvent<'_>,
+    ) {
+        let mut state = self.state();
+        let mut ctx = ActiveBridgeContext::new(host, &mut state);
+        commands::register_commands(&mut ctx, event);
+    }
+
+    fn player_logged_in(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerLoggedInEvent<'_>,
+    ) {
+        let mut state = self.state();
+        let mut ctx = ActiveBridgeContext::new(host, &mut state);
+        let _ = ctx.run_scoped("bridge", |ctx| host::on_player_logged_in(ctx, event));
+    }
+
+    fn server_stopping(&self, host: &mut dyn ServerHost, event: &mut mod_api::ServerStoppingEvent) {
+        let mut state = self.state();
+        let mut ctx = ActiveBridgeContext::new(host, &mut state);
+        let _ = ctx.run_scoped("bridge", |ctx| world::on_server_stopping(ctx, event));
+    }
+}
