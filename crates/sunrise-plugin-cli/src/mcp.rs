@@ -176,10 +176,17 @@ fn handle_tools_call(id: Value, params: &Value) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return error_response(id, -32602, "Invalid params: missing tool name");
     };
-    let arguments = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let arguments = match params.get("arguments") {
+        None => json!({}),
+        Some(value) if value.is_object() => value.clone(),
+        Some(_) => {
+            return error_response(
+                id,
+                -32602,
+                "Invalid params: `arguments` must be a JSON object",
+            );
+        }
+    };
     match call_tool(name, &arguments) {
         Ok(value) => ok_response(id, tool_success(value)),
         Err(ToolError::InvalidParams(message)) => error_response(id, -32602, &message),
@@ -492,5 +499,23 @@ mod tests {
         }))
         .unwrap_or_else(|| panic!("invalid params response"));
         assert_eq!(bad_lookup["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn tools_call_rejects_non_object_arguments() {
+        for bad in [json!([]), json!(42), json!("str"), json!(true), json!(null)] {
+            let response = request(json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "lookup_capability",
+                    "arguments": bad
+                }
+            }))
+            .unwrap_or_else(|| panic!("invalid params response"));
+            assert_eq!(response["error"]["code"], -32602);
+            assert_eq!(response["id"], 9);
+        }
     }
 }

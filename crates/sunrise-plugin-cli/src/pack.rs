@@ -1,11 +1,11 @@
 //! Builds a plugin library and packages it as a `.smod` zip archive in pure Rust.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
@@ -35,9 +35,7 @@ pub fn pack_plugin(plugin_dir: &Path, out_path: &Path) -> Result<PackResult, Str
         ));
     }
     let manifest = read_manifest(plugin_dir)?;
-    run_cargo_build_lib(plugin_dir)?;
-    let profile_dir = profile_dir(plugin_dir);
-    let artifact = find_cdylib(plugin_dir, &profile_dir)?;
+    let artifact = run_cargo_build_lib(plugin_dir)?;
     pack_with_artifact(plugin_dir, out_path, manifest, &artifact)
 }
 
@@ -158,23 +156,9 @@ fn strip_inline_comment(raw: &str) -> &str {
     raw
 }
 
-fn profile_dir(plugin_dir: &Path) -> PathBuf {
-    match std::env::var_os("CARGO_TARGET_DIR") {
-        Some(dir) => {
-            let path = PathBuf::from(dir);
-            if path.is_absolute() {
-                path.join("debug")
-            } else {
-                plugin_dir.join(path).join("debug")
-            }
-        }
-        None => plugin_dir.join("target").join("debug"),
-    }
-}
-
-fn run_cargo_build_lib(plugin_dir: &Path) -> Result<(), String> {
+fn run_cargo_build_lib(plugin_dir: &Path) -> Result<PathBuf, String> {
     let output = Command::new("cargo")
-        .args(["build", "--lib"])
+        .args(["build", "--lib", "--message-format=json-render-diagnostics"])
         .current_dir(plugin_dir)
         .output()
         .map_err(|err| format!("failed to run cargo build --lib: {err}"))?;
@@ -186,71 +170,44 @@ fn run_cargo_build_lib(plugin_dir: &Path) -> Result<(), String> {
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    Ok(())
-}
-
-fn read_package_name(plugin_dir: &Path) -> Option<String> {
-    let content = fs::read_to_string(plugin_dir.join("Cargo.toml")).ok()?;
-    let entries = parse_toml_entries(&content);
-    entries
-        .get(&("package".to_owned(), "name".to_owned()))
-        .cloned()
-}
-
-fn find_cdylib(plugin_dir: &Path, profile_dir: &Path) -> Result<PathBuf, String> {
-    let read_dir = fs::read_dir(profile_dir).map_err(|err| {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    find_cdylib_in_messages(&stdout).ok_or_else(|| {
         format!(
-            "failed to read target profile directory {}: {err}",
-            profile_dir.display()
-        )
-    })?;
-    let mut candidates = Vec::new();
-    for entry in read_dir {
-        let entry = entry.map_err(|err| {
-            format!(
-                "failed to read target profile directory {}: {err}",
-                profile_dir.display()
-            )
-        })?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let is_cdylib = (name.starts_with("lib")
-            && (name.ends_with(".so") || name.ends_with(".dylib")))
-            || name.ends_with(".dll");
-        if is_cdylib {
-            candidates.push(path);
-        }
-    }
-    candidates.sort();
-
-    if let Some(package_name) = read_package_name(plugin_dir) {
-        let underscored = package_name.replace('-', "_");
-        let expected = [
-            format!("lib{underscored}.so"),
-            format!("lib{underscored}.dylib"),
-            format!("{underscored}.dll"),
-        ];
-        for expected_name in expected {
-            if let Some(found) = candidates.iter().find(|path| {
-                path.file_name().and_then(|name| name.to_str()) == Some(expected_name.as_str())
-            }) {
-                return Ok(found.clone());
-            }
-        }
-    }
-
-    candidates.into_iter().next().ok_or_else(|| {
-        format!(
-            "no compiled cdylib found in {}; run `cargo build --lib` in {}",
-            profile_dir.display(),
+            "cargo build --lib emitted no cdylib artifact for {}; ensure [lib] crate-type = [\"cdylib\"]",
             plugin_dir.display()
         )
     })
+}
+
+fn find_cdylib_in_messages(stdout: &str) -> Option<PathBuf> {
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if message.get("reason").and_then(|value| value.as_str()) != Some("compiler-artifact") {
+            continue;
+        }
+        let is_cdylib = message
+            .get("target")
+            .and_then(|target| target.get("crate_types"))
+            .and_then(|types| types.as_array())
+            .is_some_and(|types| types.iter().any(|kind| kind.as_str() == Some("cdylib")));
+        if !is_cdylib {
+            continue;
+        }
+        if let Some(filename) = message
+            .get("filenames")
+            .and_then(|files| files.as_array())
+            .and_then(|files| files.iter().find_map(|file| file.as_str()))
+        {
+            return Some(PathBuf::from(filename));
+        }
+    }
+    None
 }
 
 fn pack_with_artifact(
@@ -329,18 +286,14 @@ fn pack_with_artifact(
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
     }
-    let tmp_path = temp_output_path(out_path);
-    let write_result = write_zip_archive(&tmp_path, &entries);
-    if let Err(err) = write_result {
+    let (tmp_path, tmp_file) = create_temp_output(out_path)?;
+    if let Err(err) = write_zip_archive(tmp_file, &tmp_path, &entries) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    if let Err(err) = fs::rename(&tmp_path, out_path) {
+    if let Err(err) = replace_output(&tmp_path, out_path) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to move archive to {}: {err}",
-            out_path.display()
-        ));
+        return Err(err);
     }
 
     let files: Vec<String> = entries.iter().map(|(name, _)| name.clone()).collect();
@@ -397,15 +350,49 @@ fn collect_dir_files(
     Ok(())
 }
 
-fn temp_output_path(out_path: &Path) -> PathBuf {
-    let mut name: OsString = out_path.as_os_str().to_owned();
-    name.push(".tmp");
-    PathBuf::from(name)
+static TEMP_OUTPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn create_temp_output(out_path: &Path) -> Result<(PathBuf, File), String> {
+    let parent = out_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = out_path
+        .file_name()
+        .ok_or_else(|| format!("invalid output path {}", out_path.display()))?
+        .to_string_lossy();
+    loop {
+        let counter = TEMP_OUTPUT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{file_name}.{}.{}.tmp",
+            std::process::id(),
+            counter
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("failed to create {}: {err}", candidate.display()));
+            }
+        }
+    }
 }
 
-fn write_zip_archive(path: &Path, entries: &[(String, Vec<u8>)]) -> Result<(), String> {
-    let file =
-        File::create(path).map_err(|err| format!("failed to create {}: {err}", path.display()))?;
+fn replace_output(tmp_path: &Path, out_path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    if out_path.exists() {
+        fs::remove_file(out_path)
+            .map_err(|err| format!("failed to remove existing {}: {err}", out_path.display()))?;
+    }
+    fs::rename(tmp_path, out_path)
+        .map_err(|err| format!("failed to move archive to {}: {err}", out_path.display()))
+}
+
+fn write_zip_archive(file: File, path: &Path, entries: &[(String, Vec<u8>)]) -> Result<(), String> {
     let mut zip = ZipWriter::new(file);
     for (name, data) in entries {
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -506,7 +493,12 @@ mod tests {
             .unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(result.artifact, "libdemo_plugin.so");
         assert!(out.is_file());
-        assert!(!temp_output_path(&out).exists());
+        let dist_entries: Vec<_> = fs::read_dir(out.parent().unwrap_or(temp.path()))
+            .unwrap_or_else(|err| panic!("{err}"))
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dist_entries, vec!["demo.smod"]);
 
         let file = File::open(&out).unwrap_or_else(|err| panic!("{err}"));
         let mut archive = zip::ZipArchive::new(file).unwrap_or_else(|err| panic!("{err}"));
@@ -545,29 +537,34 @@ mod tests {
     }
 
     #[test]
-    fn find_cdylib_prefers_the_package_artifact() {
-        let temp = TempDir::new("cdylib");
-        let plugin = temp.path().join("demo-plugin");
-        let profile = plugin.join("target/debug");
-        fs::create_dir_all(&profile).unwrap_or_default();
-        fs::write(
-            plugin.join("Cargo.toml"),
-            "[package]\nname = \"demo-plugin\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap_or_default();
-        fs::write(profile.join("libother.so"), b"other").unwrap_or_default();
-        fs::write(profile.join("libdemo_plugin.so"), b"demo").unwrap_or_default();
-        let found = find_cdylib(&plugin, &profile).unwrap_or_else(|err| panic!("{err}"));
-        assert_eq!(
-            found.file_name().and_then(|name| name.to_str()),
-            Some("libdemo_plugin.so")
-        );
+    fn find_cdylib_in_messages_selects_cdylib_artifact_and_fails_closed() {
+        let warning = r#"{"reason":"compiler-message","message":{"message":"warn"}}"#;
+        let rlib = r#"{"reason":"compiler-artifact","target":{"crate_types":["rlib"]},"filenames":["/tmp/libdemo.rlib"]}"#;
+        let cdylib = r#"{"reason":"compiler-artifact","target":{"crate_types":["cdylib"]},"filenames":["/tmp/libdemo.so","/tmp/libdemo.d"]}"#;
+        let stdout = format!("{warning}\n{rlib}\n{cdylib}\n");
+        let found =
+            find_cdylib_in_messages(&stdout).unwrap_or_else(|| panic!("cdylib artifact missing"));
+        assert_eq!(found, PathBuf::from("/tmp/libdemo.so"));
 
-        let empty = TempDir::new("cdylib-empty");
-        let error = find_cdylib(&empty.path().join("missing"), empty.path())
-            .err()
-            .unwrap_or_default();
-        assert!(error.contains("no compiled cdylib found"));
+        assert!(find_cdylib_in_messages(rlib).is_none());
+        assert!(find_cdylib_in_messages("not json").is_none());
+    }
+
+    #[test]
+    fn create_temp_output_uses_unique_files_in_destination_directory() {
+        let temp = TempDir::new("temp-output");
+        let out = temp.path().join("plugin.smod");
+        let (first_path, first_file) =
+            create_temp_output(&out).unwrap_or_else(|err| panic!("{err}"));
+        let (second_path, second_file) =
+            create_temp_output(&out).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(first_path.parent(), out.parent());
+        assert_eq!(second_path.parent(), out.parent());
+        assert_ne!(first_path, second_path);
+        assert!(first_path.is_file());
+        assert!(second_path.is_file());
+        drop(first_file);
+        drop(second_file);
     }
 
     #[test]

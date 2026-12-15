@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: "1.88.0"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -24,6 +25,6 @@ jobs:
       - name: Format check
         run: cargo fmt --manifest-path crates/sunrise-plugin-cli/Cargo.toml --check
       - name: Tests
-        run: cargo test --manifest-path crates/sunrise-plugin-cli/Cargo.toml --all-targets
+        run: cargo test --locked --manifest-path crates/sunrise-plugin-cli/Cargo.toml --all-targets
       - name: Clippy
-        run: cargo clippy --manifest-path crates/sunrise-plugin-cli/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path crates/sunrise-plugin-cli/Cargo.toml --all-targets -- -D warnings
