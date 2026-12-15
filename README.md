@@ -16,6 +16,8 @@ sunrise-plugin scaffold my-plugin --capabilities display,effect
 sunrise-plugin check my-plugin && sunrise-plugin pack my-plugin my-plugin.smod
 ```
 
+Precompiled `sunrise-plugin` binaries for Linux, macOS (Intel and Apple Silicon), and Windows are published on [GitHub Releases](https://github.com/darkliro/sunrise-sdk-bridge/releases). Alternatively, install from source with `cargo install --git https://github.com/darkliro/sunrise-sdk-bridge sunrise-plugin-cli`.
+
 ## AI coding agent setup
 
 Add the `sunrise-plugin` MCP server to your agent's MCP config:
