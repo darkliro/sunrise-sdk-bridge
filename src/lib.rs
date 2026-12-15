@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 use mod_api::{Hooks, ServerHost};
-use sunrise_plugin_sdk::command::CommandDispatcher;
+use sunrise_plugin_sdk::command::{CommandDispatcher, CommandSpec};
 use sunrise_plugin_sdk::event::EventBus;
 use sunrise_plugin_sdk::manager::PluginManager;
 use sunrise_plugin_sdk::plugin::ServiceRegistry;
@@ -27,6 +27,8 @@ pub struct BridgeState {
     pub scheduler: TestScheduler,
     pub plugins: PluginManager,
     pub booted: bool,
+    pub(crate) sdk_commands: Vec<CommandSpec>,
+    pub(crate) sdk_commands_snapshotted: bool,
     pub(crate) aux: host::AuxState,
 }
 
@@ -40,6 +42,8 @@ impl Default for BridgeState {
             scheduler: TestScheduler::new(),
             plugins: PluginManager::new(),
             booted: false,
+            sdk_commands: Vec::new(),
+            sdk_commands_snapshotted: false,
             aux: host::AuxState::new(),
         }
     }
@@ -81,11 +85,21 @@ impl BridgeMod {
 pub struct ActiveBridgeContext<'a> {
     host: &'a mut dyn ServerHost,
     pub state: &'a mut BridgeState,
+    pub(crate) bridge_state: Option<Arc<Mutex<BridgeState>>>,
 }
 
 impl<'a> ActiveBridgeContext<'a> {
     pub fn new(host: &'a mut dyn ServerHost, state: &'a mut BridgeState) -> Self {
-        Self { host, state }
+        Self {
+            host,
+            state,
+            bridge_state: None,
+        }
+    }
+
+    pub(crate) fn with_bridge_state(mut self, state: Arc<Mutex<BridgeState>>) -> Self {
+        self.bridge_state = Some(state);
+        self
     }
 
     pub fn host(&mut self) -> &mut dyn ServerHost {
@@ -145,8 +159,9 @@ impl Hooks for BridgeMod {
         host: &mut dyn ServerHost,
         event: &mut mod_api::RegisterCommandsEvent<'_>,
     ) {
+        let handle = Arc::clone(&self.state);
         let mut state = self.state();
-        let mut ctx = ActiveBridgeContext::new(host, &mut state);
+        let mut ctx = ActiveBridgeContext::new(host, &mut state).with_bridge_state(handle);
         let _ = ctx.run_scoped("bridge", |ctx| commands::register_commands(ctx, event));
     }
 

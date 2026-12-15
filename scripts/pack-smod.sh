@@ -22,6 +22,11 @@ cargo run --quiet --example validate_manifest -- "$manifest"
 export CARGO_BUILD_JOBS=2
 cargo build --manifest-path "$src_dir/Cargo.toml"
 
+if [[ ! -f "$src_dir/Cargo.lock" ]]; then
+  echo "pack-smod: missing $src_dir/Cargo.lock after cargo build" >&2
+  exit 1
+fi
+
 target_dir="${CARGO_TARGET_DIR:-$src_dir/target}"
 if [[ "$target_dir" != /* ]]; then
   target_dir="$repo_root/$target_dir"
@@ -47,7 +52,7 @@ cleanup() {
 trap cleanup EXIT
 
 cp "$artifact" "$stage_dir/"
-cp "$src_dir/sunrise-mod.toml" "$src_dir/Cargo.toml" "$stage_dir/"
+cp "$src_dir/sunrise-mod.toml" "$src_dir/Cargo.toml" "$src_dir/Cargo.lock" "$stage_dir/"
 cp -R "$src_dir/src" "$stage_dir/src"
 
 python3 - "$manifest" "$out" "$repo_root/dist" "$stage_dir" <<'PY'
@@ -75,7 +80,7 @@ for root, dirs, names in os.walk(stage):
         files.append((path, rel))
 
 names = {rel for _, rel in files}
-for required in ("sunrise-mod.toml", "Cargo.toml", "src/lib.rs"):
+for required in ("sunrise-mod.toml", "Cargo.toml", "Cargo.lock", "src/lib.rs"):
     if required not in names:
         raise SystemExit(f"pack-smod: missing required package file {required}")
 if not any(

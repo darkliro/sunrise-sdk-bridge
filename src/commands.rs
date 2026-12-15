@@ -1,19 +1,20 @@
 //! Command registration bridge hooks.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use mod_api::__private::{CommandExecutor, game::player_ref, split_command_registration};
 use mod_api::DimensionKey;
-use sunrise_plugin_sdk::actor::{CommandActor, MessageSink};
+use sunrise_plugin_sdk::actor::{CommandActor, MessageSink, VecMessageSink};
 use sunrise_plugin_sdk::command::{
     ArgSpec, CommandContext, CommandDispatcher, CommandHandler, CommandSpec,
 };
+use sunrise_plugin_sdk::identity::{PlayerId, PlayerRef};
 use sunrise_plugin_sdk::live_host::LiveServerHost;
 use sunrise_plugin_sdk::plugin::CommandResult;
 use sunrise_plugin_sdk::server::{CommandHost, ServerContext};
 
-use crate::ActiveBridgeContext;
+use crate::{ActiveBridgeContext, BridgeState, PluginManagerGuard};
 
 struct BridgeHost;
 
@@ -88,6 +89,112 @@ fn spec_from_command(command: &mod_api::Command) -> CommandSpec {
 }
 
 const BRIDGE_MOD_ID: &str = "sunrise-sdk-bridge";
+
+fn arg_usage(name: &str, required: bool) -> String {
+    if required {
+        format!("<{name}>")
+    } else {
+        format!("[{name}]")
+    }
+}
+
+fn spec_args_usage(spec: &CommandSpec, base: String) -> String {
+    let mut usage = base;
+    for arg in &spec.args {
+        usage.push(' ');
+        usage.push_str(&arg_usage(&arg.name, arg.required));
+    }
+    usage
+}
+
+fn usages_from_spec(spec: &CommandSpec, prefix: &str) -> Vec<String> {
+    let base = if prefix.is_empty() {
+        spec.name.clone()
+    } else {
+        format!("{prefix} {}", spec.name)
+    };
+    if prefix.is_empty() && !spec.usage.is_empty() {
+        return vec![spec.usage.trim_start_matches('/').to_owned()];
+    }
+    if spec.subcommands.is_empty() {
+        return vec![spec_args_usage(spec, base)];
+    }
+    let mut usages = Vec::new();
+    if !spec.args.is_empty() {
+        usages.push(spec_args_usage(spec, base.clone()));
+    }
+    for sub in &spec.subcommands {
+        usages.extend(usages_from_spec(sub, &base));
+    }
+    usages
+}
+
+fn argument_text(argument: &mod_api::CommandArgument) -> String {
+    use mod_api::CommandArgumentValue as Value;
+    match &argument.value {
+        Value::String(value) => {
+            if value.is_empty() || value.chars().any(char::is_whitespace) {
+                format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                value.clone()
+            }
+        }
+        Value::Integer(value) => value.to_string(),
+        Value::Long(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::Boolean(value) => value.to_string(),
+        Value::Custom { value, .. } => value.clone(),
+        _ => format!("{:?}", argument.value),
+    }
+}
+
+fn export_sdk_command(
+    weak: Weak<Mutex<BridgeState>>,
+    usage: String,
+) -> mod_api::CommandRegistration {
+    let registration = mod_api::Command::new(&usage).executes(move |host, source, invocation| {
+        let actor = match source {
+            mod_api::CommandSource::Console { .. } => CommandActor::console(),
+            mod_api::CommandSource::Player { player, .. } => {
+                let id = PlayerId(player.uuid());
+                CommandActor::player(PlayerRef::new(id, ""), None)
+            }
+            _ => {
+                return Err(Box::new(mod_api::Text::literal(
+                    "unsupported command source",
+                )));
+            }
+        };
+        let mut line = invocation.literals.join(" ");
+        for argument in &invocation.arguments {
+            let text = argument_text(argument);
+            if !text.is_empty() {
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(&text);
+            }
+        }
+        let state_arc = match weak.upgrade() {
+            Some(state) => state,
+            None => return Err(Box::new(mod_api::Text::literal("bridge unavailable"))),
+        };
+        let mut state = state_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ctx = ActiveBridgeContext::new(host, &mut *state);
+        let dispatcher = std::mem::take(&mut ctx.state.commands);
+        let mut sink = VecMessageSink::new();
+        let outcome = dispatcher.dispatch(&actor, &mut ctx, &line, &mut sink);
+        ctx.state.commands = dispatcher;
+        match outcome {
+            Ok(CommandResult::Ok(Some(code))) => Ok(code.parse::<i32>().unwrap_or(0)),
+            Ok(CommandResult::Ok(None)) => Ok(0),
+            Ok(CommandResult::Error(message)) => Err(Box::new(mod_api::Text::literal(message))),
+            Ok(other) => Err(Box::new(mod_api::Text::literal(format!("{other:?}")))),
+            Err(err) => Err(Box::new(mod_api::Text::literal(err.to_string()))),
+        }
+    });
+    registration
+}
 
 pub(crate) fn adapt_command(
     ctx: &mut ActiveBridgeContext<'_>,
@@ -198,6 +305,26 @@ pub fn register_commands(
     ctx: &mut ActiveBridgeContext<'_>,
     event: &mut mod_api::RegisterCommandsEvent<'_>,
 ) {
+    if !ctx.state.booted {
+        ctx.state.booted = true;
+        let mut guard = PluginManagerGuard::take(ctx);
+        let PluginManagerGuard {
+            ctx: inner_ctx,
+            plugins,
+        } = &mut guard;
+        if let Some(plugins) = plugins.as_mut() {
+            let _ = plugins.enable_all(&mut **inner_ctx);
+        }
+    }
+    let sdk_specs = if ctx.state.sdk_commands_snapshotted {
+        ctx.state.sdk_commands.clone()
+    } else {
+        ctx.state.sdk_commands_snapshotted = true;
+        let specs = ctx.state.commands.registered_specs();
+        ctx.state.sdk_commands = specs.clone();
+        specs
+    };
+    let state_weak = ctx.bridge_state.as_ref().map(Arc::downgrade);
     let entries = std::mem::replace(&mut *event.commands, Vec::new());
     let mut guard = CommandRestoreGuard {
         slot: &mut *event.commands,
@@ -221,6 +348,13 @@ pub fn register_commands(
                 });
         if adapt_command(ctx, BRIDGE_MOD_ID, descriptor, executor).is_ok() {
             guard.slot.push(rebuilt);
+        }
+    }
+    if let Some(weak) = state_weak {
+        for spec in &sdk_specs {
+            for usage in usages_from_spec(spec, "") {
+                guard.slot.push(export_sdk_command(weak.clone(), usage));
+            }
         }
     }
 }
@@ -249,5 +383,80 @@ mod tests {
         let (command, executor) = split_command_registration(registration);
         adapt_command(&mut ctx, "demo", command, executor).unwrap();
         assert_eq!(ctx.state.commands.command_count(), 1);
+    }
+
+    #[test]
+    fn sdk_command_exports_and_executes_without_duplicating_native_commands() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use mod_api::testing::FakeHost;
+
+        let bridge = crate::BridgeMod::new();
+        let handle = bridge.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        {
+            let mut state = handle.state();
+            let live = LiveServerHost::new();
+            let mut guard = CommandHostGuard::new(live, &mut state.commands);
+            let mut plugin_ctx = guard.host.plugin_context("demo");
+            let hits_for_handler = Arc::clone(&hits);
+            plugin_ctx
+                .register_command(
+                    CommandSpec::new("sdkcmd")
+                        .usage("sdkcmd <value>")
+                        .arg(ArgSpec::required("value")),
+                    Box::new(move |_ctx, _server, _sink| {
+                        hits_for_handler.fetch_add(1, Ordering::SeqCst);
+                        CommandResult::Ok(Some("7".to_owned()))
+                    }),
+                )
+                .unwrap();
+        }
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "sunrise-sdk-bridge",
+            Box::new(bridge),
+        )]
+        .into();
+        mod_api::testing::with_mods(mods, || {
+            let mut host = FakeHost::new();
+            let mut commands: Vec<mod_api::Answered<mod_api::CommandRegistration>> = Vec::new();
+            mod_api::dispatch_register_commands(&mut host, &mut commands);
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0].mod_id, BRIDGE_MOD_ID);
+            let (command, executor) = split_command_registration(commands.remove(0).answer);
+            assert_eq!(command.usage, "sdkcmd <value>");
+            let invocation = mod_api::CommandInvocation::new(
+                vec!["sdkcmd".to_owned()],
+                vec![mod_api::CommandArgument::new(
+                    "value".to_owned(),
+                    mod_api::CommandArgumentValue::String("hi".to_owned()),
+                )],
+                DimensionKey::OVERWORLD,
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0],
+            );
+            let source = mod_api::CommandSource::Console {
+                permission: mod_api::PermissionLevel::Owners,
+            };
+            assert_eq!(executor(&mut host, &source, &invocation).unwrap(), 7);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+            {
+                let mut state = handle.state();
+                let mut fake = FakeHost::new();
+                let mut ctx = ActiveBridgeContext::new(&mut fake, &mut state);
+                let native = mod_api::Command::new("nativecmd")
+                    .executes(|_, _, _| Ok::<i32, Box<mod_api::Text>>(0));
+                let (descriptor, native_executor) = split_command_registration(native);
+                adapt_command(&mut ctx, BRIDGE_MOD_ID, descriptor, native_executor).unwrap();
+            }
+
+            let mut commands: Vec<mod_api::Answered<mod_api::CommandRegistration>> = Vec::new();
+            mod_api::dispatch_register_commands(&mut host, &mut commands);
+            assert_eq!(commands.len(), 1);
+            let (command, _) = split_command_registration(commands.remove(0).answer);
+            assert_eq!(command.usage, "sdkcmd <value>");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        });
     }
 }

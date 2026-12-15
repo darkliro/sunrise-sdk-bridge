@@ -1,4 +1,6 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::manager::{Plugin, PluginContext, PluginState};
@@ -6,6 +8,35 @@ use sunrise_plugin_sdk::plugin::{ApiVersion, PluginMeta};
 use sunrise_vault::{VaultPlugin, VaultRegistry};
 
 use sunrise_sdk_bridge::BridgeMod;
+
+static NEXT_TEMP_DATA_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TempDataDir {
+    path: PathBuf,
+}
+
+impl TempDataDir {
+    fn new(tag: &str) -> Self {
+        let unique = NEXT_TEMP_DATA_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "sunrise-sdk-bridge-{tag}-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp data dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDataDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 struct PanicMarker;
 
@@ -37,7 +68,8 @@ impl Plugin for PanickingPlugin {
 
 #[test]
 fn vault_plugin_runs_and_tears_down_under_bridge_hooks() {
-    let bridge = BridgeMod::new();
+    let data_dir = TempDataDir::new("vault-lifecycle");
+    let bridge = BridgeMod::with_data_dir(data_dir.path());
     let handle = bridge.clone();
 
     let vault = VaultPlugin::new();
@@ -120,7 +152,4 @@ fn vault_plugin_runs_and_tears_down_under_bridge_hooks() {
     assert!(registry.economy().is_none());
     assert!(registry.permission().is_none());
     assert!(registry.chat().is_none());
-
-    let _ = std::fs::remove_file("plugins/vault_balances.json");
-    let _ = std::fs::remove_dir("plugins");
 }
