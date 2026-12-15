@@ -1,0 +1,20 @@
+[package]
+name = "sunrise-plugin-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "CLI and MCP server for scaffolding, checking, and packing Sunrise SDK 8.x plugins"
+repository = "https://github.com/darkliro/sunrise-sdk-bridge"
+publish = false
+
+[[bin]]
+name = "sunrise-plugin"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[workspace]

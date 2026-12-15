@@ -1,0 +1,199 @@
+#![forbid(unsafe_code)]
+
+mod capabilities;
+mod check;
+mod mcp;
+mod pack;
+mod scaffold;
+
+use std::path::Path;
+use std::process::ExitCode;
+
+use serde_json::{Value, json};
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("sunrise-plugin: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run() -> Result<ExitCode, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(command) = args.first().map(String::as_str) else {
+        print_usage();
+        return Ok(ExitCode::from(2));
+    };
+    match command {
+        "-h" | "--help" | "help" => {
+            print_usage();
+            Ok(ExitCode::SUCCESS)
+        }
+        "scaffold" => cmd_scaffold(&args[1..]),
+        "lookup" => cmd_lookup(&args[1..]),
+        "check" => cmd_check(&args[1..]),
+        "pack" => cmd_pack(&args[1..]),
+        "mcp" => {
+            if args.len() > 1 {
+                return Err("mcp takes no arguments".to_owned());
+            }
+            mcp::serve_stdio()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        other => Err(format!(
+            "unknown command '{other}'; run `sunrise-plugin --help`"
+        )),
+    }
+}
+
+fn cmd_scaffold(args: &[String]) -> Result<ExitCode, String> {
+    let mut name: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut capabilities_csv: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--out" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--out requires a directory".to_owned());
+            };
+            out = Some(value.clone());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--out=") {
+            out = Some(value.to_owned());
+            index += 1;
+        } else if arg == "--capabilities" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--capabilities requires a comma-separated list".to_owned());
+            };
+            capabilities_csv = Some(value.clone());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--capabilities=") {
+            capabilities_csv = Some(value.to_owned());
+            index += 1;
+        } else if arg == "-h" || arg == "--help" {
+            print_usage();
+            return Ok(ExitCode::SUCCESS);
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option '{arg}'"));
+        } else if name.is_none() {
+            name = Some(arg.clone());
+            index += 1;
+        } else {
+            return Err(format!("unexpected argument '{arg}'"));
+        }
+    }
+    let name = name.ok_or_else(|| "scaffold requires <name>".to_owned())?;
+    let selected = match capabilities_csv {
+        Some(csv) => scaffold::parse_capability_csv(&csv)?,
+        None => Vec::new(),
+    };
+    let result = scaffold::scaffold_plugin(&name, out.as_deref().map(Path::new), &selected)?;
+    print_json(&result)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_lookup(args: &[String]) -> Result<ExitCode, String> {
+    if args.len() != 1 {
+        return Err("lookup requires exactly one argument: <capability|list>".to_owned());
+    }
+    if args[0] == "list" {
+        let summaries: Vec<Value> = capabilities::all()
+            .iter()
+            .map(|capability| {
+                json!({
+                    "id": capability.id,
+                    "title": capability.title,
+                    "description": capability.description,
+                    "api_stability": capability.api_stability,
+                    "host_trait": capability.host_trait,
+                    "server_accessor": capability.server_accessor,
+                    "owner_method": capability.owner_method
+                })
+            })
+            .collect();
+        print_json(&json!({ "capabilities": summaries }))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let id = args[0].as_str();
+    let Some(capability) = capabilities::find(id) else {
+        return Err(format!(
+            "unknown capability '{id}'; valid capabilities: {}",
+            capabilities::ids().join(", ")
+        ));
+    };
+    print_json(capability)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
+    let mut path: Option<&str> = None;
+    let mut run_cargo = false;
+    for arg in args {
+        match arg.as_str() {
+            "--cargo" | "--run-cargo" => run_cargo = true,
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other if path.is_none() => path = Some(other),
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+    }
+    let path = path.ok_or_else(|| "check requires <path>".to_owned())?;
+    let report = check::check_plugin(Path::new(path), run_cargo)?;
+    print_json(&report)?;
+    if report.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn cmd_pack(args: &[String]) -> Result<ExitCode, String> {
+    if args.len() != 2 {
+        return Err("pack requires <plugin_dir> <out.smod>".to_owned());
+    }
+    let result = pack::pack_plugin(Path::new(&args[0]), Path::new(&args[1]))?;
+    print_json(&result)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|err| format!("failed to serialize output: {err}"))?;
+    println!("{text}");
+    Ok(())
+}
+
+fn print_usage() {
+    println!(
+        "sunrise-plugin - Sunrise SDK 8.1.2 plugin toolkit\n\
+\n\
+USAGE:\n\
+    sunrise-plugin scaffold <name> [--out <dir>] [--capabilities <csv>]\n\
+    sunrise-plugin lookup <capability|list>\n\
+    sunrise-plugin check <path> [--cargo]\n\
+    sunrise-plugin pack <plugin_dir> <out.smod>\n\
+    sunrise-plugin mcp\n\
+\n\
+COMMANDS:\n\
+    scaffold    Create a standalone SDK 8.1.2 plugin crate\n\
+    lookup      Print SDK metadata and a snippet for one capability, or list all\n\
+    check       Statically inspect src/; --cargo also runs cargo test and clippy\n\
+    pack        Build the cdylib and write a .smod zip archive\n\
+    mcp         Run the line-delimited JSON-RPC 2.0 MCP server over stdio\n\
+\n\
+CAPABILITIES:\n\
+    batch, chunk_world, display, inventory_tx, network, hologram,\n\
+    effect, custom_entity, advancement, loot, enchantment"
+    );
+}

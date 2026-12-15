@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# The root bridge crate depends on a local upstream `sunrise` checkout, so CI validates the standalone CLI crate.
+jobs:
+  cli:
+    name: CLI checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/sunrise-plugin-cli
+      - name: Format check
+        run: cargo fmt --manifest-path crates/sunrise-plugin-cli/Cargo.toml --check
+      - name: Tests
+        run: cargo test --manifest-path crates/sunrise-plugin-cli/Cargo.toml --all-targets
+      - name: Clippy
+        run: cargo clippy --manifest-path crates/sunrise-plugin-cli/Cargo.toml --all-targets -- -D warnings

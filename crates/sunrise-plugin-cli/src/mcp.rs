@@ -1,0 +1,496 @@
+//! Line-delimited JSON-RPC 2.0 MCP server exposing the plugin toolkit tools.
+
+use std::io::{self, BufRead, BufWriter, Write};
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::{capabilities, check, pack, scaffold};
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+
+enum ToolError {
+    InvalidParams(String),
+    Execution(String),
+}
+
+pub fn serve_stdio() -> Result<(), String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|err| format!("failed to read stdin: {err}"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(response) = handle_line(&line) {
+            writeln!(writer, "{response}")
+                .map_err(|err| format!("failed to write stdout: {err}"))?;
+            writer
+                .flush()
+                .map_err(|err| format!("failed to flush stdout: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn handle_line(line: &str) -> Option<Value> {
+    let request: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(err) => {
+            return Some(error_response(
+                Value::Null,
+                -32700,
+                &format!("Parse error: {err}"),
+            ));
+        }
+    };
+    handle_request(&request)
+}
+
+fn handle_request(request: &Value) -> Option<Value> {
+    let id = request.get("id").cloned();
+    let Some(method) = request.get("method").and_then(Value::as_str) else {
+        return Some(error_response(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: missing method",
+        ));
+    };
+    let id = id?;
+    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+    match method {
+        "initialize" => Some(ok_response(id, initialize_result())),
+        "notifications/initialized" | "notifications/cancelled" => Some(ok_response(id, json!({}))),
+        "ping" => Some(ok_response(id, json!({}))),
+        "tools/list" => Some(ok_response(id, json!({"tools": tool_definitions()}))),
+        "tools/call" => Some(handle_tools_call(id, &params)),
+        _ => Some(error_response(
+            id,
+            -32601,
+            &format!("Method not found: {method}"),
+        )),
+    }
+}
+
+fn initialize_result() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {
+            "tools": {}
+        },
+        "serverInfo": {
+            "name": "sunrise-plugin",
+            "version": env!("CARGO_PKG_VERSION")
+        }
+    })
+}
+
+fn tool_definitions() -> Value {
+    let capability_ids = capabilities::ids();
+    json!([
+        {
+            "name": "scaffold_plugin",
+            "description": "Create a standalone Sunrise SDK 8.1.2 plugin crate with selected capability owner tokens wired into the lifecycle hooks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Plugin/crate name using ASCII letters, digits, '-' or '_' (for example my-plugin)."
+                    },
+                    "out": {
+                        "type": "string",
+                        "description": "Exact output directory for the crate (defaults to ./<name>). Must be absent or empty."
+                    },
+                    "capabilities": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": capability_ids
+                        },
+                        "description": "Optional capability ids to wire into PluginContext owner minting and on_disable teardown."
+                    }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "lookup_capability",
+            "description": "Return exact SDK 8.1.2 host trait, ServerContext accessor, PluginContext owner method, cleanup contract, and a 15-line snippet for one capability, or list all capabilities.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "capability": {
+                        "type": "string",
+                        "description": "Capability id such as batch, display, or effect; use \"list\" or omit to list all."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "check_plugin",
+            "description": "Statically inspect a plugin's src/ for ApiVersion::new(8, 0), on_disable, and absence of unsafe, optionally running cargo test and clippy -D warnings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the plugin crate root (or its src directory)."
+                    },
+                    "run_cargo": {
+                        "type": "boolean",
+                        "description": "Run cargo test and cargo clippy --all-targets -- -D warnings in the plugin directory.",
+                        "default": false
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pack_smod",
+            "description": "Validate sunrise-mod.toml, run cargo build --lib, locate the compiled cdylib, and write a .smod zip containing the manifest, Cargo files, src/**, and cdylib.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "plugin_dir": {
+                        "type": "string",
+                        "description": "Path to the plugin crate directory."
+                    },
+                    "out": {
+                        "type": "string",
+                        "description": "Output path for the .smod archive (for example my-plugin.smod)."
+                    }
+                },
+                "required": ["plugin_dir", "out"],
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
+fn handle_tools_call(id: Value, params: &Value) -> Value {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return error_response(id, -32602, "Invalid params: missing tool name");
+    };
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    match call_tool(name, &arguments) {
+        Ok(value) => ok_response(id, tool_success(value)),
+        Err(ToolError::InvalidParams(message)) => error_response(id, -32602, &message),
+        Err(ToolError::Execution(message)) => ok_response(id, tool_error(&message)),
+    }
+}
+
+fn call_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
+    match name {
+        "scaffold_plugin" => {
+            let plugin_name = require_str(args, "name")?;
+            let out = optional_str(args, "out")?;
+            let selected = parse_capabilities_arg(args)?;
+            let result = scaffold::scaffold_plugin(plugin_name, out.map(Path::new), &selected)
+                .map_err(ToolError::Execution)?;
+            serde_json::to_value(result).map_err(|err| ToolError::Execution(err.to_string()))
+        }
+        "lookup_capability" => {
+            let requested = optional_str(args, "capability")?.unwrap_or("list");
+            if requested == "list" {
+                let summaries: Vec<Value> = capabilities::all()
+                    .iter()
+                    .map(|capability| {
+                        json!({
+                            "id": capability.id,
+                            "title": capability.title,
+                            "description": capability.description,
+                            "api_stability": capability.api_stability,
+                            "host_trait": capability.host_trait,
+                            "server_accessor": capability.server_accessor,
+                            "owner_method": capability.owner_method
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "capabilities": summaries }))
+            } else if let Some(capability) = capabilities::find(requested) {
+                serde_json::to_value(capability)
+                    .map_err(|err| ToolError::Execution(err.to_string()))
+            } else {
+                Err(ToolError::InvalidParams(format!(
+                    "unknown capability '{requested}'; valid capabilities: {}",
+                    capabilities::ids().join(", ")
+                )))
+            }
+        }
+        "check_plugin" => {
+            let path = require_str(args, "path")?;
+            let run_cargo = optional_bool(args, "run_cargo")?.unwrap_or(false);
+            let report =
+                check::check_plugin(Path::new(path), run_cargo).map_err(ToolError::Execution)?;
+            serde_json::to_value(report).map_err(|err| ToolError::Execution(err.to_string()))
+        }
+        "pack_smod" => {
+            let plugin_dir = require_str(args, "plugin_dir")?;
+            let out = require_str(args, "out")?;
+            let result = pack::pack_plugin(Path::new(plugin_dir), Path::new(out))
+                .map_err(ToolError::Execution)?;
+            serde_json::to_value(result).map_err(|err| ToolError::Execution(err.to_string()))
+        }
+        _ => Err(ToolError::InvalidParams(format!("unknown tool '{name}'"))),
+    }
+}
+
+fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
+    let value = optional_str(args, key)?
+        .ok_or_else(|| ToolError::InvalidParams(format!("missing required argument `{key}`")))?;
+    if value.trim().is_empty() {
+        return Err(ToolError::InvalidParams(format!(
+            "argument `{key}` must not be empty"
+        )));
+    }
+    Ok(value)
+}
+
+fn optional_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(ToolError::InvalidParams(format!(
+            "argument `{key}` must be a string"
+        ))),
+    }
+}
+
+fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(ToolError::InvalidParams(format!(
+            "argument `{key}` must be a boolean"
+        ))),
+    }
+}
+
+fn parse_capabilities_arg(args: &Value) -> Result<Vec<String>, ToolError> {
+    match args.get("capabilities") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut selected = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(value) = item.as_str() else {
+                    return Err(ToolError::InvalidParams(
+                        "argument `capabilities` must contain only strings".to_owned(),
+                    ));
+                };
+                selected.push(value.to_owned());
+            }
+            Ok(selected)
+        }
+        Some(Value::String(raw)) => capabilities::parse_csv(raw).map_err(ToolError::InvalidParams),
+        Some(_) => Err(ToolError::InvalidParams(
+            "argument `capabilities` must be an array of strings or a CSV string".to_owned(),
+        )),
+    }
+}
+
+fn ok_response(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
+}
+
+fn error_response(id: Value, code: i32, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    })
+}
+
+fn tool_success(value: Value) -> Value {
+    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": text
+            }
+        ],
+        "isError": false
+    })
+}
+
+fn tool_error(message: &str) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": message
+            }
+        ],
+        "isError": true
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(value: Value) -> Option<Value> {
+        handle_line(&value.to_string())
+    }
+
+    #[test]
+    fn initialize_returns_protocol_and_server_info() {
+        let response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1.0.0"}
+            }
+        }))
+        .unwrap_or_else(|| panic!("initialize must respond"));
+        assert_eq!(response["jsonrpc"], "2.0");
+        assert_eq!(response["id"], 1);
+        assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(response["result"]["serverInfo"]["name"], "sunrise-plugin");
+        assert!(response["result"]["capabilities"]["tools"].is_object());
+    }
+
+    #[test]
+    fn initialized_notification_produces_no_response() {
+        let response = request(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }));
+        assert!(response.is_none());
+    }
+
+    #[test]
+    fn tools_list_exposes_all_four_tools_with_object_schemas() {
+        let response = request(json!({
+            "jsonrpc": "2.0",
+            "id": "list-1",
+            "method": "tools/list"
+        }))
+        .unwrap_or_else(|| panic!("tools/list must respond"));
+        assert_eq!(response["id"], "list-1");
+        let tools = response["result"]["tools"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(tools.len(), 4);
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        for expected in [
+            "scaffold_plugin",
+            "lookup_capability",
+            "check_plugin",
+            "pack_smod",
+        ] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+        for tool in &tools {
+            assert_eq!(tool["inputSchema"]["type"], "object");
+            assert!(tool["description"].as_str().is_some());
+        }
+    }
+
+    #[test]
+    fn tools_call_lookup_capability_returns_exact_contract() {
+        let response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "lookup_capability",
+                "arguments": {"capability": "batch"}
+            }
+        }))
+        .unwrap_or_else(|| panic!("tools/call must respond"));
+        assert_eq!(response["id"], 7);
+        assert_eq!(response["result"]["isError"], false);
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        let capability: Value =
+            serde_json::from_str(text).unwrap_or_else(|err| panic!("invalid tool text: {err}"));
+        assert_eq!(capability["id"], "batch");
+        assert_eq!(capability["host_trait"], "BatchHost");
+        assert_eq!(capability["server_accessor"], "batch_host()");
+        assert_eq!(capability["owner_method"], "batch_owner()");
+        assert_eq!(
+            capability["snippet"]
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            15
+        );
+    }
+
+    #[test]
+    fn tools_call_lookup_capability_lists_all_capabilities() {
+        let response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "lookup_capability",
+                "arguments": {}
+            }
+        }))
+        .unwrap_or_else(|| panic!("tools/call must respond"));
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        let value: Value =
+            serde_json::from_str(text).unwrap_or_else(|err| panic!("invalid tool text: {err}"));
+        let listed = value["capabilities"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(listed.len(), 11);
+    }
+
+    #[test]
+    fn invalid_json_and_unknown_methods_return_jsonrpc_errors() {
+        let parse_error =
+            handle_line("{not json").unwrap_or_else(|| panic!("parse error response"));
+        assert_eq!(parse_error["error"]["code"], -32700);
+        assert!(parse_error["id"].is_null());
+
+        let unknown = request(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "does/not/exist"
+        }))
+        .unwrap_or_else(|| panic!("unknown method response"));
+        assert_eq!(unknown["error"]["code"], -32601);
+
+        let bad_lookup = request(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "lookup_capability",
+                "arguments": {"capability": "nope"}
+            }
+        }))
+        .unwrap_or_else(|| panic!("invalid params response"));
+        assert_eq!(bad_lookup["error"]["code"], -32602);
+    }
+}

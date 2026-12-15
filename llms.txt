@@ -1,0 +1,46 @@
+# Sunrise Plugin SDK Bridge
+
+> Native `side = "server"` mod bridge for running Sunrise SDK 8.x plugins on vanilla Sunrise, plus the `sunrise-plugin` CLI/MCP agent toolkit for scaffolding and packaging `.smod` plugins.
+
+## Canonical resources
+
+- SDK: sunrise-plugin-sdk v8.1.2 — https://github.com/darkliro/sunrise-plugin-sdk (tag `v8.1.2`)
+- Bridge and toolkit: https://github.com/darkliro/sunrise-sdk-bridge
+- Agent skill: https://github.com/darkliro/sunrise-sdk-bridge/blob/main/skills/sunrise-plugin/SKILL.md
+- Machine index: https://github.com/darkliro/sunrise-sdk-bridge/blob/main/llms.txt
+
+## Install CLI and MCP server
+
+```sh
+cargo install --git https://github.com/darkliro/sunrise-sdk-bridge sunrise-plugin-cli
+sunrise-plugin mcp
+```
+
+MCP client config:
+
+```json
+{"mcpServers":{"sunrise-plugin":{"command":"sunrise-plugin","args":["mcp"]}}}
+```
+
+## MCP tools
+
+- `scaffold_plugin` — create a Sunrise SDK 8.x plugin crate with the requested capabilities.
+- `lookup_capability` — return the host accessor, owner method, and API contract for one capability.
+- `check_plugin` — compile and validate a plugin crate and its `sunrise-mod.toml` manifest.
+- `pack_smod` — package a checked plugin as a `.smod` artifact for the bridge.
+
+## CLI quickstart
+
+```sh
+sunrise-plugin scaffold my-plugin --capabilities display,effect
+sunrise-plugin check my-plugin
+sunrise-plugin pack my-plugin my-plugin.smod
+```
+
+## Non-negotiables
+
+- `sunrise-plugin-sdk` = `v8.1.2`; `ApiVersion::new(8, 0)`; `#![forbid(unsafe_code)]`.
+- Use `PluginContext::<cap>_owner()` only after `ServerContext::<cap>_host()` returns `Some`; handle `None` gracefully.
+- Clean up plugin-owned resources in `on_disable`; never invent Spigot/Paper APIs.
+- Capabilities: `batch`, `chunk_world`, `display`, `inventory_tx`, `network`, `hologram`, `effect`, `custom_entity`, `advancement`, `loot`, `enchantment`.
+- Bridge plugin registration is compile-time; no dynamic plugin drop-in loader.
