@@ -6,9 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 use mod_api::__private::{CommandExecutor, game::player_ref, split_command_registration};
 use mod_api::DimensionKey;
 use sunrise_plugin_sdk::actor::{CommandActor, MessageSink, VecMessageSink};
-use sunrise_plugin_sdk::command::{
-    ArgSpec, CommandContext, CommandDispatcher, CommandHandler, CommandSpec,
-};
+use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandHandler, CommandSpec};
 use sunrise_plugin_sdk::identity::{PlayerId, PlayerRef};
 use sunrise_plugin_sdk::live_host::LiveServerHost;
 use sunrise_plugin_sdk::plugin::CommandResult;
@@ -35,19 +33,22 @@ fn dimension_for(world: &str) -> DimensionKey {
 
 struct CommandHostGuard<'a> {
     host: LiveServerHost,
-    commands: &'a mut CommandDispatcher,
+    state: &'a mut BridgeState,
 }
 
 impl<'a> CommandHostGuard<'a> {
-    fn new(mut host: LiveServerHost, commands: &'a mut CommandDispatcher) -> Self {
-        std::mem::swap(CommandHost::commands_mut(&mut host), commands);
-        Self { host, commands }
+    fn new(mut host: LiveServerHost, state: &'a mut BridgeState) -> Self {
+        std::mem::swap(CommandHost::commands_mut(&mut host), &mut state.commands);
+        Self { host, state }
     }
 }
 
 impl Drop for CommandHostGuard<'_> {
     fn drop(&mut self) {
-        std::mem::swap(CommandHost::commands_mut(&mut self.host), self.commands);
+        std::mem::swap(
+            CommandHost::commands_mut(&mut self.host),
+            &mut self.state.commands,
+        );
     }
 }
 
@@ -180,11 +181,12 @@ fn export_sdk_command(
             None => return Err(Box::new(mod_api::Text::literal("bridge unavailable"))),
         };
         let mut state = state_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ctx = ActiveBridgeContext::new(host, &mut *state);
-        let dispatcher = std::mem::take(&mut ctx.state.commands);
+        let mut guard = CommandHostGuard::new(LiveServerHost::new(), &mut *state);
+        let CommandHostGuard { host: live, state } = &mut guard;
+        let dispatcher = live.commands();
+        let mut ctx = ActiveBridgeContext::new(host, &mut **state);
         let mut sink = VecMessageSink::new();
         let outcome = dispatcher.dispatch(&actor, &mut ctx, &line, &mut sink);
-        ctx.state.commands = dispatcher;
         match outcome {
             Ok(CommandResult::Ok(Some(code))) => Ok(code.parse::<i32>().unwrap_or(0)),
             Ok(CommandResult::Ok(None)) => Ok(0),
@@ -292,7 +294,7 @@ pub(crate) fn adapt_command(
         },
     );
 
-    let mut guard = CommandHostGuard::new(LiveServerHost::new(), &mut ctx.state.commands);
+    let mut guard = CommandHostGuard::new(LiveServerHost::new(), &mut *ctx.state);
     let outcome = {
         let mut plugin_ctx = guard.host.plugin_context(mod_id);
         plugin_ctx.register_command(spec, handler)
@@ -397,7 +399,7 @@ mod tests {
         {
             let mut state = handle.state();
             let live = LiveServerHost::new();
-            let mut guard = CommandHostGuard::new(live, &mut state.commands);
+            let mut guard = CommandHostGuard::new(live, &mut *state);
             let mut plugin_ctx = guard.host.plugin_context("demo");
             let hits_for_handler = Arc::clone(&hits);
             plugin_ctx

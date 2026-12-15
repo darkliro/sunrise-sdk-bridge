@@ -18,7 +18,8 @@ pub struct StarterPlugin {
 impl StarterPlugin {
     pub fn new() -> Self {
         Self {
-            meta: PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION")),
+            meta: PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION"))
+                .with_api_version(sunrise_plugin_sdk::plugin::ApiVersion::new(8, 0)),
         }
     }
 }
