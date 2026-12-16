@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::contracts::{JavaAuditReport, ScaffoldVariant, StructuredDiagnostic};
+use crate::contracts::{BenchOptions, JavaAuditReport, ScaffoldVariant, StructuredDiagnostic};
 use crate::mcp_budget::{TruncationInfo, bound_json};
 use crate::mcp_schema::{ToolName, tool_specs};
 use crate::sim::{SimHostMode, run_sim_scenario, sim_plugin, sim_plugin_with_host};
-use crate::{capabilities, check, doctor, java_audit, pack, scaffold, verify};
+use crate::{bench, capabilities, check, doctor, java_audit, pack, port_slice, scaffold, verify};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2024-11-05"];
@@ -201,7 +201,7 @@ fn resource_definitions() -> Value {
         json!({
             "uri": "sunrise://compat",
             "name": "sunrise-compat",
-            "description": "JSON compatibility matrix for the 11 host capabilities and 3 production recipes.",
+            "description": "JSON compatibility matrix for the 11 host capabilities and 7 production recipes.",
             "mimeType": "application/json"
         }),
     ];
@@ -318,6 +318,22 @@ fn prompt_definitions() -> Value {
                     "required": false
                 }
             ]
+        },
+        {
+            "name": "port-business-logic",
+            "description": "Guided slice-by-slice workflow for porting Java business logic: extract port slices, implement each slice, run sim_plugin oracle cases, benchmark against the 20 TPS SLO, and verify.",
+            "arguments": [
+                {
+                    "name": "java_dir",
+                    "description": "Path to the Java plugin directory to slice (defaults to .).",
+                    "required": false
+                },
+                {
+                    "name": "plugin_dir",
+                    "description": "Path to the target Sunrise plugin crate directory (defaults to .).",
+                    "required": false
+                }
+            ]
         }
     ])
 }
@@ -409,6 +425,36 @@ fn handle_prompts_get(id: Value, params: &Value) -> Value {
                 }
             }
         }
+        "port-business-logic" => {
+            let outcome = (|| -> Result<(String, String), ToolError> {
+                reject_unknown_args(
+                    "port-business-logic",
+                    &arguments,
+                    &["java_dir", "plugin_dir"],
+                )?;
+                let java_dir = prompt_arg(&arguments, "java_dir", ".")?;
+                let plugin_dir = prompt_arg(&arguments, "plugin_dir", ".")?;
+                let prompt = port_business_logic_prompt(&java_dir, &plugin_dir);
+                Ok((
+                    prompt,
+                    format!(
+                        "Guided slice-by-slice porting workflow for {java_dir} into {plugin_dir}."
+                    ),
+                ))
+            })();
+            match outcome {
+                Ok(result) => result,
+                Err(ToolError::InvalidParams(message)) => {
+                    return error_response(id, -32602, &message);
+                }
+                Err(ToolError::Execution(message)) => {
+                    return error_response(id, -32603, &message);
+                }
+                Err(ToolError::NotFound(message)) => {
+                    return error_response(id, -32002, &message);
+                }
+            }
+        }
         _ => return error_response(id, -32602, &format!("unknown prompt '{name}'")),
     };
     ok_response(
@@ -455,6 +501,17 @@ fn port_java_plugin_prompt(java_path: &str, plugin_name: &str) -> String {
 2. Call `check_plugin` on the generated plugin path (use `run_cargo` = true when cargo is available) and fix every diagnostic.\n\
 3. Implement the ported behavior and verify it with `sim_plugin` scripted actions (or a .sim.toml scenario); use `host` = \"bridge-strict\" to detect reliance on bridge-gap capabilities.\n\
 4. Call `verify_plugin` on the ported crate and resolve every remaining issue before packing with `pack_smod`."
+    )
+}
+
+fn port_business_logic_prompt(java_dir: &str, plugin_dir: &str) -> String {
+    format!(
+        "Port the business logic of the Java plugin at `{java_dir}` into the Sunrise SDK 8.1.2 plugin at `{plugin_dir}` slice by slice.\n\
+1. Call `extract_port_slices` with `java_dir` = \"{java_dir}\" (optionally pass `out_dir`) to get atomic scheduled-task, command, and event-handler slices with dependencies and SDK targets.\n\
+2. Implement the slices in order in `{plugin_dir}`, honoring `depends_on` and using `lookup_capability` for each slice's SDK targets; never use `unsafe` or invent non-SDK APIs.\n\
+3. Run the `sim_plugin` oracle cases in the plugin's `sim.toml` (including permission-denied and permission-granted cases) and fix mismatches in behavior or messages.\n\
+4. Call `bench_plugin` with `path` = \"{plugin_dir}\" and check that 20 TPS SLO targets hold (`ok` is true and `slo_violations` is empty).\n\
+5. Call `verify_plugin` on `{plugin_dir}` and resolve every remaining issue before packing with `pack_smod`."
     )
 }
 
@@ -516,6 +573,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
             reject_unknown_args(name, args, &[])?;
             Ok(json!({ "matrix": capabilities::compat_matrix() }))
         }
+        ToolName::BenchPlugin => call_bench_plugin(args),
+        ToolName::ExtractPortSlices => call_extract_port_slices(args),
     }
 }
 
@@ -945,6 +1004,56 @@ fn call_audit_java_plugin(args: &Value) -> Result<Value, ToolError> {
     serde_json::to_value(report).map_err(|err| ToolError::execution(err.to_string()))
 }
 
+fn call_bench_plugin(args: &Value) -> Result<Value, ToolError> {
+    let name = ToolName::BenchPlugin.as_str();
+    reject_unknown_args(
+        name,
+        args,
+        &[
+            "path",
+            "ticks",
+            "events_per_tick",
+            "slo_p99_ms",
+            "slo_max_ms",
+            "release",
+        ],
+    )?;
+    let path = require_str(args, "path")?;
+    let mut options = BenchOptions::default();
+    if let Some(ticks) = optional_u64(args, "ticks")? {
+        options.ticks = ticks;
+    }
+    if let Some(events_per_tick) = optional_u32(args, "events_per_tick")? {
+        options.events_per_tick = events_per_tick;
+    }
+    if let Some(slo_p99_ms) = optional_f64(args, "slo_p99_ms")? {
+        options.slo_p99_ms = slo_p99_ms;
+    }
+    if let Some(slo_max_ms) = optional_f64(args, "slo_max_ms")? {
+        options.slo_max_ms = slo_max_ms;
+    }
+    if let Some(release) = optional_bool(args, "release")? {
+        options.release = release;
+    }
+    options.validate().map_err(ToolError::InvalidParams)?;
+    let report = bench::bench_plugin(Path::new(path), &options).map_err(ToolError::execution)?;
+    serde_json::to_value(report).map_err(|err| ToolError::execution(err.to_string()))
+}
+
+fn call_extract_port_slices(args: &Value) -> Result<Value, ToolError> {
+    let name = ToolName::ExtractPortSlices.as_str();
+    reject_unknown_args(name, args, &["java_dir", "out_dir"])?;
+    let java_dir = require_str(args, "java_dir")?;
+    let out_dir = optional_nonempty_str(args, "out_dir")?;
+    let mut report =
+        port_slice::extract_port_slices(Path::new(java_dir)).map_err(ToolError::execution)?;
+    if let Some(out_dir) = out_dir {
+        report.written_files = port_slice::write_port_slice_files(&report, Path::new(out_dir))
+            .map_err(ToolError::execution)?;
+    }
+    serde_json::to_value(report).map_err(|err| ToolError::execution(err.to_string()))
+}
+
 fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
     let value = optional_str(args, key)?
         .ok_or_else(|| ToolError::InvalidParams(format!("missing required argument `{key}`")))?;
@@ -981,6 +1090,41 @@ fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, ToolError> {
         Some(Value::Bool(value)) => Ok(Some(*value)),
         Some(_) => Err(ToolError::InvalidParams(format!(
             "argument `{key}` must be a boolean"
+        ))),
+    }
+}
+
+fn optional_u64(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(value)) => value.as_u64().map(Some).ok_or_else(|| {
+            ToolError::InvalidParams(format!("argument `{key}` must be a non-negative integer"))
+        }),
+        Some(_) => Err(ToolError::InvalidParams(format!(
+            "argument `{key}` must be an integer"
+        ))),
+    }
+}
+
+fn optional_u32(args: &Value, key: &str) -> Result<Option<u32>, ToolError> {
+    match optional_u64(args, key)? {
+        None => Ok(None),
+        Some(value) => u32::try_from(value).map(Some).map_err(|_| {
+            ToolError::InvalidParams(format!(
+                "argument `{key}` is out of range for a 32-bit integer"
+            ))
+        }),
+    }
+}
+
+fn optional_f64(args: &Value, key: &str) -> Result<Option<f64>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(value)) => value.as_f64().map(Some).ok_or_else(|| {
+            ToolError::InvalidParams(format!("argument `{key}` must be a finite number"))
+        }),
+        Some(_) => Err(ToolError::InvalidParams(format!(
+            "argument `{key}` must be a number"
         ))),
     }
 }
@@ -1083,6 +1227,11 @@ fn concise_summary(tool: &str, value: &Value, info: &TruncationInfo) -> String {
                 "actions_executed",
                 "ticks_advanced",
                 "bridge_strict_mode",
+                "mspt_p99_ms",
+                "mspt_max_ms",
+                "vm_hwm_mib",
+                "dropped",
+                "total_slices",
             ] {
                 if let Some(entry) = map.get(key) {
                     if entry.is_string() || entry.is_boolean() || entry.is_number() {
@@ -1103,6 +1252,9 @@ fn concise_summary(tool: &str, value: &Value, info: &TruncationInfo) -> String {
                 "blockers",
                 "matrix",
                 "submodules",
+                "slices",
+                "slo_violations",
+                "written_files",
             ] {
                 if let Some(Value::Array(items)) = map.get(key) {
                     let mut detail = format!("{key}: {} item(s)", items.len());
@@ -1271,6 +1423,24 @@ mod tests {
              \x20   description: Greet a player\n",
         )
         .unwrap_or_else(|err| panic!("failed to write plugin.yml: {err}"));
+        let java = root.join("src/main/java/com/example");
+        fs::create_dir_all(&java)
+            .unwrap_or_else(|err| panic!("failed to create java source dir: {err}"));
+        fs::write(
+            java.join("Main.java"),
+            "package com.example;\n\
+             \n\
+             import org.bukkit.event.EventHandler;\n\
+             import org.bukkit.event.Listener;\n\
+             import org.bukkit.event.player.PlayerJoinEvent;\n\
+             \n\
+             public class Main implements Listener {\n\
+             \x20   @EventHandler\n\
+             \x20   public void onJoin(PlayerJoinEvent event) {\n\
+             \x20   }\n\
+             }\n",
+        )
+        .unwrap_or_else(|err| panic!("failed to write Main.java: {err}"));
     }
 
     #[test]
@@ -1374,7 +1544,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_all_ten_tools_with_schemas_annotations_and_output_schemas() {
+    fn tools_list_exposes_all_twelve_tools_with_schemas_annotations_and_output_schemas() {
         let response = request(json!({
             "jsonrpc": "2.0",
             "id": "list-1",
@@ -1488,6 +1658,33 @@ mod tests {
         assert!(audit_tool["inputSchema"]["properties"]["path"].is_object());
         assert_eq!(audit_tool["inputSchema"]["required"], json!(["path"]));
         assert_eq!(audit_tool["inputSchema"]["additionalProperties"], false);
+        let bench_tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "bench_plugin")
+            .cloned()
+            .unwrap_or_else(|| panic!("bench_plugin tool must exist"));
+        let bench_properties = &bench_tool["inputSchema"]["properties"];
+        for key in [
+            "path",
+            "ticks",
+            "events_per_tick",
+            "slo_p99_ms",
+            "slo_max_ms",
+            "release",
+        ] {
+            assert!(bench_properties[key].is_object(), "bench missing {key}");
+        }
+        assert_eq!(bench_tool["inputSchema"]["required"], json!(["path"]));
+        assert_eq!(bench_tool["inputSchema"]["additionalProperties"], false);
+        let slices_tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "extract_port_slices")
+            .cloned()
+            .unwrap_or_else(|| panic!("extract_port_slices tool must exist"));
+        assert!(slices_tool["inputSchema"]["properties"]["java_dir"].is_object());
+        assert!(slices_tool["inputSchema"]["properties"]["out_dir"].is_object());
+        assert_eq!(slices_tool["inputSchema"]["required"], json!(["java_dir"]));
+        assert_eq!(slices_tool["inputSchema"]["additionalProperties"], false);
     }
 
     #[test]
@@ -1666,11 +1863,11 @@ mod tests {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        assert_eq!(listed.len(), 14);
+        assert_eq!(listed.len(), 18);
         let text = response["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or_default();
-        assert!(text.contains("capabilities: 14 item(s)"));
+        assert!(text.contains("capabilities: 18 item(s)"));
     }
 
     #[test]
@@ -1738,6 +1935,11 @@ mod tests {
             (
                 "audit_java_plugin",
                 json!({"path": "/tmp/demo", "extra": true}),
+            ),
+            ("bench_plugin", json!({"path": "/tmp/demo", "extra": true})),
+            (
+                "extract_port_slices",
+                json!({"java_dir": "/tmp/demo", "extra": true}),
             ),
         ];
         for (tool, arguments) in cases {
@@ -1807,7 +2009,7 @@ mod tests {
         let matrix: Value =
             serde_json::from_str(text).unwrap_or_else(|err| panic!("invalid compat JSON: {err}"));
         let rows = matrix.as_array().cloned().unwrap_or_default();
-        assert_eq!(rows.len(), 14);
+        assert_eq!(rows.len(), 18);
         let batch = rows
             .iter()
             .find(|row| row["id"] == "batch")
@@ -1879,14 +2081,34 @@ mod tests {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        assert_eq!(prompts.len(), 3);
+        assert_eq!(prompts.len(), 4);
         let names: Vec<&str> = prompts
             .iter()
             .filter_map(|prompt| prompt["name"].as_str())
             .collect();
-        for expected in ["build-plugin", "port-java-plugin", "fix-diagnostics"] {
+        for expected in [
+            "build-plugin",
+            "port-java-plugin",
+            "fix-diagnostics",
+            "port-business-logic",
+        ] {
             assert!(names.contains(&expected), "missing prompt {expected}");
         }
+        let business = prompts
+            .iter()
+            .find(|prompt| prompt["name"] == "port-business-logic")
+            .cloned()
+            .unwrap_or_else(|| panic!("port-business-logic prompt missing"));
+        let business_args = business["arguments"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let business_arg_names: Vec<&str> = business_args
+            .iter()
+            .filter_map(|argument| argument["name"].as_str())
+            .collect();
+        assert!(business_arg_names.contains(&"java_dir"));
+        assert!(business_arg_names.contains(&"plugin_dir"));
         let build = prompts
             .iter()
             .find(|prompt| prompt["name"] == "build-plugin")
@@ -1932,7 +2154,7 @@ mod tests {
 
     #[test]
     fn tools_call_verify_and_audit_java_require_path() {
-        for tool in ["verify_plugin", "audit_java_plugin"] {
+        for tool in ["verify_plugin", "audit_java_plugin", "extract_port_slices"] {
             let response = request(json!({
                 "jsonrpc": "2.0",
                 "id": 26,
@@ -1993,10 +2215,17 @@ mod tests {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        assert_eq!(rows.len(), 14);
+        assert_eq!(rows.len(), 18);
         for row in &rows {
             let id = row["id"].as_str().unwrap_or_default();
-            if id == "crash_safe_persistence" || id == "world_uuid_guard" {
+            if matches!(
+                id,
+                "crash_safe_persistence"
+                    | "world_uuid_guard"
+                    | "async_off_tick_planning"
+                    | "dedicated_sqlite_wal_conn"
+                    | "chunked_purge"
+            ) {
                 assert_eq!(row["sunrise_sdk_bridge"], "partial", "id {id}");
             } else {
                 assert_eq!(row["sunrise_sdk_bridge"], "bridge-gap", "id {id}");
@@ -2070,6 +2299,139 @@ mod tests {
         assert!(text.contains("check_plugin"));
         assert!(text.contains("doctor_plugin"));
         assert!(text.contains("verify_plugin"));
+    }
+
+    #[test]
+    fn prompts_get_port_business_logic_returns_slice_workflow() {
+        let response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 80,
+            "method": "prompts/get",
+            "params": {
+                "name": "port-business-logic",
+                "arguments": {
+                    "java_dir": "/tmp/JavaPlugin",
+                    "plugin_dir": "/tmp/ported"
+                }
+            }
+        }))
+        .unwrap_or_else(|| panic!("prompts/get must respond"));
+        let text = response["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("/tmp/JavaPlugin"));
+        assert!(text.contains("/tmp/ported"));
+        for tool in [
+            "extract_port_slices",
+            "sim_plugin",
+            "bench_plugin",
+            "verify_plugin",
+        ] {
+            assert!(text.contains(tool), "missing {tool} in prompt");
+        }
+        assert!(text.contains("20 TPS"));
+        assert!(text.contains("oracle"));
+        assert!(text.find("extract_port_slices") < text.find("sim_plugin"));
+        assert!(text.find("sim_plugin") < text.find("bench_plugin"));
+        assert!(text.find("bench_plugin") < text.find("verify_plugin"));
+
+        let unknown = request(json!({
+            "jsonrpc": "2.0",
+            "id": 81,
+            "method": "prompts/get",
+            "params": {
+                "name": "port-business-logic",
+                "arguments": {"java_dir": "/tmp/JavaPlugin", "extra": true}
+            }
+        }))
+        .unwrap_or_else(|| panic!("prompts/get must respond"));
+        assert_eq!(unknown["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn tools_call_extract_port_slices_returns_slices_and_writes_files() {
+        let temp = TempDir::new("slices");
+        let java_dir = temp.path().join("java-plugin");
+        write_java_plugin(&java_dir);
+        let out_dir = temp.path().join("slices-out");
+        let response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 82,
+            "method": "tools/call",
+            "params": {
+                "name": "extract_port_slices",
+                "arguments": {
+                    "java_dir": java_dir.to_string_lossy(),
+                    "out_dir": out_dir.to_string_lossy()
+                }
+            }
+        }))
+        .unwrap_or_else(|| panic!("extract_port_slices response"));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let structured = &response["result"]["structuredContent"];
+        let total = structured["total_slices"].as_u64().unwrap_or(0);
+        assert!(total >= 1, "expected slices: {response}");
+        let slices = structured["slices"].as_array().cloned().unwrap_or_default();
+        assert!(!slices.is_empty());
+        assert!(out_dir.join("port-slices.json").is_file());
+        assert!(out_dir.join("PORT_SLICES.md").is_file());
+        let written = structured["written_files"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(written.len() >= 3);
+
+        let missing = request(json!({
+            "jsonrpc": "2.0",
+            "id": 83,
+            "method": "tools/call",
+            "params": {
+                "name": "extract_port_slices",
+                "arguments": {"java_dir": "/definitely/missing"}
+            }
+        }))
+        .unwrap_or_else(|| panic!("extract_port_slices error response"));
+        assert_eq!(missing["result"]["isError"], true);
+    }
+
+    #[test]
+    fn tools_call_bench_plugin_validates_options_and_reports_errors() {
+        for arguments in [
+            json!({}),
+            json!({"path": "/definitely/missing", "ticks": 0}),
+            json!({"path": "/definitely/missing", "events_per_tick": 0}),
+            json!({"path": "/definitely/missing", "slo_p99_ms": 0}),
+            json!({"path": "/definitely/missing", "slo_max_ms": -1}),
+            json!({"path": "/definitely/missing", "ticks": "many"}),
+        ] {
+            let response = request(json!({
+                "jsonrpc": "2.0",
+                "id": 84,
+                "method": "tools/call",
+                "params": {
+                    "name": "bench_plugin",
+                    "arguments": arguments
+                }
+            }))
+            .unwrap_or_else(|| panic!("invalid params response"));
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+        }
+
+        let missing_dir = request(json!({
+            "jsonrpc": "2.0",
+            "id": 85,
+            "method": "tools/call",
+            "params": {
+                "name": "bench_plugin",
+                "arguments": {"path": "/definitely/missing"}
+            }
+        }))
+        .unwrap_or_else(|| panic!("bench_plugin error response"));
+        assert_eq!(missing_dir["result"]["isError"], true);
+        assert_eq!(
+            missing_dir["result"]["structuredContent"]["stage"],
+            "bench_plugin"
+        );
     }
 
     #[test]

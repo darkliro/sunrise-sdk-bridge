@@ -127,6 +127,7 @@ main: com.example.Main
 commands:
   hello:
     description: Greet a player
+    permission: demo.use
 "#,
     )
     .unwrap_or_else(|err| panic!("failed to write plugin.yml: {err}"));
@@ -191,7 +192,7 @@ fn mcp_initialize_tools_resources_and_prompts_surface_v2_contract() {
     let tools = tools_response["result"]["tools"]
         .as_array()
         .unwrap_or_else(|| panic!("tools/list must return tools array: {tools_response}"));
-    assert_eq!(tools.len(), 10, "tools: {tools_response}");
+    assert_eq!(tools.len(), 12, "tools: {tools_response}");
     let mut names: Vec<String> = Vec::new();
     for tool in tools {
         let name = tool["name"]
@@ -231,6 +232,8 @@ fn mcp_initialize_tools_resources_and_prompts_surface_v2_contract() {
         "verify_plugin",
         "audit_java_plugin",
         "compat_matrix",
+        "bench_plugin",
+        "extract_port_slices",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -263,12 +266,17 @@ fn mcp_initialize_tools_resources_and_prompts_surface_v2_contract() {
     let prompts = prompts_response["result"]["prompts"]
         .as_array()
         .unwrap_or_else(|| panic!("missing prompts: {prompts_response}"));
-    assert_eq!(prompts.len(), 3, "prompts: {prompts:?}");
+    assert_eq!(prompts.len(), 4, "prompts: {prompts:?}");
     let prompt_names: Vec<&str> = prompts
         .iter()
         .filter_map(|prompt| prompt["name"].as_str())
         .collect();
-    for expected_prompt in ["build-plugin", "port-java-plugin", "fix-diagnostics"] {
+    for expected_prompt in [
+        "build-plugin",
+        "port-java-plugin",
+        "fix-diagnostics",
+        "port-business-logic",
+    ] {
         assert!(
             prompt_names.contains(&expected_prompt),
             "missing prompt {expected_prompt}: {prompt_names:?}"
@@ -350,6 +358,20 @@ fn port_java_to_scaffold_generates_clean_room_crate_and_concise_summary() {
         manifest.contains("capabilities = [\"registries\"]"),
         "manifest missing registries capability: {manifest}"
     );
+    let sim_toml = fs::read_to_string(out_dir.join("sim.toml"))
+        .unwrap_or_else(|err| panic!("failed to read sim.toml: {err}"));
+    assert!(
+        sim_toml.contains("[[cases]]"),
+        "sim.toml missing cases: {sim_toml}"
+    );
+    assert!(
+        sim_toml.contains("name = \"permission_denied\""),
+        "sim.toml missing permission_denied case: {sim_toml}"
+    );
+    assert!(
+        sim_toml.contains("name = \"permission_granted\""),
+        "sim.toml missing permission_granted case: {sim_toml}"
+    );
 
     let content = result["content"]
         .as_array()
@@ -383,4 +405,77 @@ fn port_java_to_scaffold_generates_clean_room_crate_and_concise_summary() {
         "summary should be concise ({} bytes) vs structuredContent ({structured_len} bytes): {summary}",
         summary.len()
     );
+}
+
+#[test]
+fn extract_port_slices_and_port_business_logic_prompt_v2_contract() {
+    let temp = TempDir::new("slices");
+    let java_dir = temp.path().join("java-plugin");
+    write_java_plugin(&java_dir);
+    let slices_out = temp.path().join("slices-out");
+    let java_dir_str = java_dir.to_string_lossy().into_owned();
+    let slices_out_str = slices_out.to_string_lossy().into_owned();
+
+    let mut session = McpSession::spawn();
+    let init = session.initialize();
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    session.notify_initialized();
+
+    let slices_response = session.request(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "extract_port_slices",
+            "arguments": {
+                "java_dir": java_dir_str,
+                "out_dir": slices_out_str
+            }
+        }
+    }));
+    let result = &slices_response["result"];
+    assert_eq!(
+        result["isError"],
+        Value::Bool(false),
+        "tool error: {slices_response}"
+    );
+    let structured = &result["structuredContent"];
+    let total = structured["total_slices"].as_u64().unwrap_or(0);
+    assert!(total >= 1, "expected slices: {slices_response}");
+    let slices = structured["slices"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing slices array: {slices_response}"));
+    assert!(!slices.is_empty(), "slices: {slices_response}");
+    assert!(slices_out.join("port-slices.json").is_file());
+    assert!(slices_out.join("PORT_SLICES.md").is_file());
+
+    let prompt_response = session.request(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "prompts/get",
+        "params": {
+            "name": "port-business-logic",
+            "arguments": {
+                "java_dir": java_dir_str,
+                "plugin_dir": "/tmp/ported-plugin"
+            }
+        }
+    }));
+    let text = prompt_response["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing prompt text: {prompt_response}"));
+    assert!(text.contains(&java_dir_str), "missing java dir: {text}");
+    assert!(
+        text.contains("/tmp/ported-plugin"),
+        "missing plugin dir: {text}"
+    );
+    for tool in [
+        "extract_port_slices",
+        "sim_plugin",
+        "bench_plugin",
+        "verify_plugin",
+    ] {
+        assert!(text.contains(tool), "missing {tool} in prompt: {text}");
+    }
+    assert!(text.contains("20 TPS"), "missing 20 TPS wording: {text}");
 }

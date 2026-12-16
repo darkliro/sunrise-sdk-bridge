@@ -8,8 +8,9 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Expr, ExprCall, ExprClosure, ExprMethodCall, ExprUnsafe, File, ImplItemFn, Item,
-    ItemFn, ItemForeignMod, ItemImpl, ItemTrait, ItemUse, Macro, Meta, TraitItemFn, UseTree,
+    Attribute, Expr, ExprCall, ExprClosure, ExprForLoop, ExprLoop, ExprMethodCall, ExprUnsafe,
+    ExprWhile, File, ImplItemFn, Item, ItemFn, ItemForeignMod, ItemImpl, ItemTrait, ItemUse, Local,
+    Macro, Meta, Pat, TraitItemFn, Type, UseTree,
 };
 
 use crate::contracts::{RustAnalysisReport, StructuredDiagnostic};
@@ -26,6 +27,8 @@ const HINT_FS: &str =
 const HINT_SLEEP: &str = "Replace blocking sleep with the Sunrise tick/scheduler API instead of blocking the server thread.";
 const HINT_NET: &str =
     "Move network I/O off the lifecycle path or use the Sunrise async/network API.";
+const HINT_PERF_LOCK: &str = "Avoid acquiring locks inside loops on the lifecycle thread; use async_off_tick_planning and tick_budget_slicing instead.";
+const HINT_PERF_DB_OPEN: &str = "Do not open database connections in tick/handler scopes; reuse a dedicated_sqlite_wal_conn instead.";
 
 pub fn analyze_sources(sources: &[(String, String)]) -> RustAnalysisReport {
     let mut diagnostics = Vec::new();
@@ -33,6 +36,7 @@ pub fn analyze_sources(sources: &[(String, String)]) -> RustAnalysisReport {
     let mut unsafe_findings = 0;
     let mut lifecycle_findings = 0;
     let mut blocking_findings = 0;
+    let mut perf_findings = 0;
     let mut saw_lib = false;
     let mut all_libs_forbid = true;
 
@@ -73,6 +77,7 @@ pub fn analyze_sources(sources: &[(String, String)]) -> RustAnalysisReport {
         unsafe_findings += analyzer.unsafe_findings;
         lifecycle_findings += analyzer.lifecycle_findings;
         blocking_findings += analyzer.blocking_findings;
+        perf_findings += analyzer.perf_findings;
         diagnostics.extend(analyzer.diagnostics);
     }
 
@@ -82,6 +87,7 @@ pub fn analyze_sources(sources: &[(String, String)]) -> RustAnalysisReport {
         unsafe_findings,
         lifecycle_findings,
         blocking_findings,
+        perf_findings,
         diagnostics,
     }
 }
@@ -215,6 +221,21 @@ enum ImportKind {
     Net,
     Thread,
     Sleep,
+    Mutex,
+    RwLock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockKind {
+    Mutex,
+    RwLock,
+}
+
+fn is_hot_name(name: &str) -> bool {
+    name.contains("tick")
+        || name.starts_with("handle_")
+        || name.ends_with("_handler")
+        || (name.starts_with("on_") && !matches!(name, "on_load" | "on_enable" | "on_disable"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,8 +326,191 @@ fn import_kind(path: &[String]) -> Option<ImportKind> {
             None => Some(ImportKind::Thread),
             _ => None,
         },
+        "sync" => match path.get(2).map(String::as_str) {
+            Some("Mutex") => Some(ImportKind::Mutex),
+            Some("RwLock") => Some(ImportKind::RwLock),
+            _ => None,
+        },
         _ => None,
     }
+}
+
+fn lock_kind_of_ident(ident: &str, aliases: &HashMap<String, ImportKind>) -> Option<LockKind> {
+    match ident {
+        "Mutex" => Some(LockKind::Mutex),
+        "RwLock" => Some(LockKind::RwLock),
+        other => match aliases.get(other) {
+            Some(ImportKind::Mutex) => Some(LockKind::Mutex),
+            Some(ImportKind::RwLock) => Some(LockKind::RwLock),
+            _ => None,
+        },
+    }
+}
+
+fn lock_kind_of_path(path: &syn::Path, aliases: &HashMap<String, ImportKind>) -> Option<LockKind> {
+    path.segments
+        .iter()
+        .rev()
+        .find_map(|segment| lock_kind_of_ident(&segment.ident.to_string(), aliases))
+}
+
+fn lock_kind_of_type(ty: &Type, aliases: &HashMap<String, ImportKind>) -> Option<LockKind> {
+    match ty {
+        Type::Path(path) => lock_kind_of_path(&path.path, aliases),
+        Type::Reference(reference) => lock_kind_of_type(&reference.elem, aliases),
+        _ => None,
+    }
+}
+
+fn lock_kind_of_expr(expr: &Expr, aliases: &HashMap<String, ImportKind>) -> Option<LockKind> {
+    match expr {
+        Expr::Call(call) => {
+            if let Expr::Path(path) = &*call.func {
+                if let Some(kind) = lock_kind_of_path(&path.path, aliases) {
+                    return Some(kind);
+                }
+            }
+            call.args
+                .iter()
+                .find_map(|arg| lock_kind_of_expr(arg, aliases))
+        }
+        Expr::MethodCall(method_call) => {
+            lock_kind_of_expr(&method_call.receiver, aliases).or_else(|| {
+                method_call
+                    .args
+                    .iter()
+                    .find_map(|arg| lock_kind_of_expr(arg, aliases))
+            })
+        }
+        Expr::Reference(reference) => lock_kind_of_expr(&reference.expr, aliases),
+        Expr::Paren(paren) => lock_kind_of_expr(&paren.expr, aliases),
+        Expr::Group(group) => lock_kind_of_expr(&group.expr, aliases),
+        Expr::Unary(unary) => lock_kind_of_expr(&unary.expr, aliases),
+        Expr::Try(try_expr) => lock_kind_of_expr(&try_expr.expr, aliases),
+        _ => None,
+    }
+}
+
+fn pat_ident(pat: &Pat) -> Option<String> {
+    match pat {
+        Pat::Ident(ident) => Some(ident.ident.to_string()),
+        Pat::Type(typed) => pat_ident(&typed.pat),
+        Pat::Reference(reference) => pat_ident(&reference.pat),
+        Pat::Paren(paren) => pat_ident(&paren.pat),
+        _ => None,
+    }
+}
+
+fn pat_type(pat: &Pat) -> Option<&Type> {
+    match pat {
+        Pat::Type(typed) => Some(&typed.ty),
+        Pat::Reference(reference) => pat_type(&reference.pat),
+        Pat::Paren(paren) => pat_type(&paren.pat),
+        _ => None,
+    }
+}
+
+fn receiver_lock_kind(
+    expr: &Expr,
+    lock_kinds: &HashMap<String, LockKind>,
+    aliases: &HashMap<String, ImportKind>,
+) -> Option<LockKind> {
+    match expr {
+        Expr::Path(path) => {
+            let ident = path_last_ident(&path.path)?;
+            if let Some(kind) = lock_kinds.get(&ident) {
+                return Some(*kind);
+            }
+            if ident.to_lowercase().contains("lock") {
+                return Some(LockKind::RwLock);
+            }
+            lock_kind_of_ident(&ident, aliases)
+        }
+        Expr::Field(field) => {
+            let member = match &field.member {
+                syn::Member::Named(name) => name.to_string(),
+                syn::Member::Unnamed(index) => index.index.to_string(),
+            };
+            if member.to_lowercase().contains("lock") {
+                return Some(LockKind::RwLock);
+            }
+            lock_kinds.get(&member).copied()
+        }
+        Expr::Paren(paren) => receiver_lock_kind(&paren.expr, lock_kinds, aliases),
+        Expr::Reference(reference) => receiver_lock_kind(&reference.expr, lock_kinds, aliases),
+        Expr::Unary(unary) => receiver_lock_kind(&unary.expr, lock_kinds, aliases),
+        _ => None,
+    }
+}
+
+fn expr_contains_lock_name(expr: &Expr) -> bool {
+    let mut text = String::new();
+    collect_expr_ident_text(expr, &mut text);
+    text.to_lowercase().contains("lock")
+}
+
+fn collect_expr_ident_text(expr: &Expr, out: &mut String) {
+    match expr {
+        Expr::Path(path) => {
+            for segment in &path.path.segments {
+                out.push_str(&segment.ident.to_string());
+                out.push(' ');
+            }
+        }
+        Expr::Field(field) => {
+            collect_expr_ident_text(&field.base, out);
+            match &field.member {
+                syn::Member::Named(name) => out.push_str(&name.to_string()),
+                syn::Member::Unnamed(index) => out.push_str(&index.index.to_string()),
+            }
+            out.push(' ');
+        }
+        Expr::MethodCall(method_call) => {
+            collect_expr_ident_text(&method_call.receiver, out);
+            out.push_str(&method_call.method.to_string());
+            out.push(' ');
+        }
+        Expr::Call(call) => {
+            collect_expr_ident_text(&call.func, out);
+            for arg in &call.args {
+                collect_expr_ident_text(arg, out);
+            }
+        }
+        Expr::Paren(paren) => collect_expr_ident_text(&paren.expr, out),
+        Expr::Group(group) => collect_expr_ident_text(&group.expr, out),
+        Expr::Reference(reference) => collect_expr_ident_text(&reference.expr, out),
+        Expr::Unary(unary) => collect_expr_ident_text(&unary.expr, out),
+        Expr::Try(try_expr) => collect_expr_ident_text(&try_expr.expr, out),
+        Expr::Index(index) => {
+            collect_expr_ident_text(&index.expr, out);
+            collect_expr_ident_text(&index.index, out);
+        }
+        _ => {}
+    }
+}
+
+fn contains_db_keyword(text: &str) -> bool {
+    let lowered = text.to_lowercase();
+    lowered.contains("connection") || lowered.contains("sqlite") || lowered.contains("database")
+}
+
+fn is_db_open_method(name: &str) -> bool {
+    matches!(name, "open" | "open_in_memory")
+}
+
+fn path_qualifier_contains_db(path: &syn::Path) -> bool {
+    let count = path.segments.len();
+    if count < 2 {
+        return false;
+    }
+    let qualifier = path
+        .segments
+        .iter()
+        .take(count - 1)
+        .map(|segment| segment.ident.to_string())
+        .collect::<Vec<_>>()
+        .join(".");
+    contains_db_keyword(&qualifier)
 }
 
 fn blocking_kind_for_path(
@@ -338,6 +542,7 @@ fn blocking_kind_for_path(
             ImportKind::Sleep => Some(BlockingKind::Sleep),
             ImportKind::Thread => (segments.get(1).map(String::as_str) == Some("sleep"))
                 .then_some(BlockingKind::Sleep),
+            ImportKind::Mutex | ImportKind::RwLock => None,
         };
     }
 
@@ -358,7 +563,11 @@ struct Analyzer<'a> {
     unsafe_findings: usize,
     lifecycle_findings: usize,
     blocking_findings: usize,
+    perf_findings: usize,
     lifecycle_depth: usize,
+    loop_depth: usize,
+    hot_depth: usize,
+    lock_kinds: HashMap<String, LockKind>,
 }
 
 impl<'a> Analyzer<'a> {
@@ -370,7 +579,11 @@ impl<'a> Analyzer<'a> {
             unsafe_findings: 0,
             lifecycle_findings: 0,
             blocking_findings: 0,
+            perf_findings: 0,
             lifecycle_depth: 0,
+            loop_depth: 0,
+            hot_depth: 0,
+            lock_kinds: HashMap::new(),
         }
     }
 
@@ -389,6 +602,9 @@ impl<'a> Analyzer<'a> {
             }
             "E_BLOCKING_FS" | "E_BLOCKING_SLEEP" | "E_BLOCKING_NET" => {
                 self.blocking_findings += 1;
+            }
+            "E_PERF_LOCK_IN_LOOP" | "E_PERF_DB_OPEN_IN_TICK" => {
+                self.perf_findings += 1;
             }
             _ => {}
         }
@@ -422,7 +638,9 @@ impl<'a> Analyzer<'a> {
         Analyzer<'a>: Visit<'ast>,
     {
         self.lifecycle_depth += 1;
+        self.hot_depth += 1;
         visit::visit_expr_closure(self, closure);
+        self.hot_depth -= 1;
         self.lifecycle_depth -= 1;
     }
 }
@@ -447,11 +665,19 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
                 HINT_UNSAFE,
             );
         }
-        let lifecycle = is_lifecycle_name(&i.sig.ident.to_string());
+        let name = i.sig.ident.to_string();
+        let lifecycle = is_lifecycle_name(&name);
+        let hot = is_hot_name(&name);
         if lifecycle {
             self.lifecycle_depth += 1;
         }
+        if hot {
+            self.hot_depth += 1;
+        }
         visit::visit_item_fn(self, i);
+        if hot {
+            self.hot_depth -= 1;
+        }
         if lifecycle {
             self.lifecycle_depth -= 1;
         }
@@ -469,11 +695,19 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
                 HINT_UNSAFE,
             );
         }
-        let lifecycle = is_lifecycle_name(&i.sig.ident.to_string());
+        let name = i.sig.ident.to_string();
+        let lifecycle = is_lifecycle_name(&name);
+        let hot = is_hot_name(&name);
         if lifecycle {
             self.lifecycle_depth += 1;
         }
+        if hot {
+            self.hot_depth += 1;
+        }
         visit::visit_impl_item_fn(self, i);
+        if hot {
+            self.hot_depth -= 1;
+        }
         if lifecycle {
             self.lifecycle_depth -= 1;
         }
@@ -491,11 +725,19 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
                 HINT_UNSAFE,
             );
         }
-        let lifecycle = is_lifecycle_name(&i.sig.ident.to_string());
+        let name = i.sig.ident.to_string();
+        let lifecycle = is_lifecycle_name(&name);
+        let hot = is_hot_name(&name);
         if lifecycle {
             self.lifecycle_depth += 1;
         }
+        if hot {
+            self.hot_depth += 1;
+        }
         visit::visit_trait_item_fn(self, i);
+        if hot {
+            self.hot_depth -= 1;
+        }
         if lifecycle {
             self.lifecycle_depth -= 1;
         }
@@ -550,6 +792,40 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
         visit::visit_expr_unsafe(self, i);
     }
 
+    fn visit_expr_loop(&mut self, i: &'ast ExprLoop) {
+        self.loop_depth += 1;
+        visit::visit_expr_loop(self, i);
+        self.loop_depth -= 1;
+    }
+
+    fn visit_expr_while(&mut self, i: &'ast ExprWhile) {
+        self.loop_depth += 1;
+        visit::visit_expr_while(self, i);
+        self.loop_depth -= 1;
+    }
+
+    fn visit_expr_for_loop(&mut self, i: &'ast ExprForLoop) {
+        self.loop_depth += 1;
+        visit::visit_expr_for_loop(self, i);
+        self.loop_depth -= 1;
+    }
+
+    fn visit_local(&mut self, i: &'ast Local) {
+        if let Some(name) = pat_ident(&i.pat) {
+            let kind = pat_type(&i.pat)
+                .and_then(|ty| lock_kind_of_type(ty, &self.aliases))
+                .or_else(|| {
+                    i.init
+                        .as_ref()
+                        .and_then(|init| lock_kind_of_expr(&init.expr, &self.aliases))
+                });
+            if let Some(kind) = kind {
+                self.lock_kinds.insert(name, kind);
+            }
+        }
+        visit::visit_local(self, i);
+    }
+
     fn visit_expr_call(&mut self, i: &'ast ExprCall) {
         if self.lifecycle_depth > 0 {
             let kind = match &*i.func {
@@ -558,6 +834,42 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
             };
             if let Some(kind) = kind {
                 self.emit_blocking(kind, i.func.span());
+            }
+        }
+
+        if self.lifecycle_depth > 0 && self.loop_depth > 0 {
+            if let Expr::Path(path) = &*i.func {
+                if let Some(method) = path_last_ident(&path.path) {
+                    let kind = lock_kind_of_path(&path.path, &self.aliases);
+                    let lock_in_loop = (method == "lock" && kind == Some(LockKind::Mutex))
+                        || (matches!(method.as_str(), "read" | "write")
+                            && kind == Some(LockKind::RwLock));
+                    if lock_in_loop {
+                        self.emit(
+                            "E_PERF_LOCK_IN_LOOP",
+                            i.func.span(),
+                            format!(
+                                "lock acquisition {method}() inside a loop in a lifecycle handler"
+                            ),
+                            HINT_PERF_LOCK,
+                        );
+                    }
+                }
+            }
+        }
+
+        if self.hot_depth > 0 {
+            if let Expr::Path(path) = &*i.func {
+                if let Some(method) = path_last_ident(&path.path) {
+                    if is_db_open_method(&method) && path_qualifier_contains_db(&path.path) {
+                        self.emit(
+                            "E_PERF_DB_OPEN_IN_TICK",
+                            i.func.span(),
+                            format!("database {method} call inside a hot tick/handler scope"),
+                            HINT_PERF_DB_OPEN,
+                        );
+                    }
+                }
             }
         }
 
@@ -598,6 +910,38 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
                     i.method.span(),
                     "lifecycle handler calls .expect()".to_string(),
                     HINT_EXPECT,
+                );
+            }
+        }
+
+        if self.lifecycle_depth > 0 && self.loop_depth > 0 {
+            let lock_in_loop = if method == "lock" {
+                true
+            } else if matches!(method.as_str(), "read" | "write") {
+                let kind = receiver_lock_kind(&i.receiver, &self.lock_kinds, &self.aliases);
+                matches!(kind, Some(LockKind::RwLock)) || expr_contains_lock_name(&i.receiver)
+            } else {
+                false
+            };
+            if lock_in_loop {
+                self.emit(
+                    "E_PERF_LOCK_IN_LOOP",
+                    i.method.span(),
+                    format!("lock acquisition .{method}() inside a loop in a lifecycle handler"),
+                    HINT_PERF_LOCK,
+                );
+            }
+        }
+
+        if self.hot_depth > 0 && is_db_open_method(&method) {
+            let mut receiver_text = String::new();
+            collect_expr_ident_text(&i.receiver, &mut receiver_text);
+            if contains_db_keyword(&receiver_text) {
+                self.emit(
+                    "E_PERF_DB_OPEN_IN_TICK",
+                    i.method.span(),
+                    format!("database .{method}() call inside a hot tick/handler scope"),
+                    HINT_PERF_DB_OPEN,
                 );
             }
         }
@@ -905,6 +1249,144 @@ fn on_enable() {
         )]);
 
         assert!(report.is_clean());
+        assert!(report.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn perf_lock_in_loop_flags_mutex_and_rwlock_in_lifecycle_loops() {
+        let report = analyze(&[(
+            "src/lib.rs",
+            r#"#![forbid(unsafe_code)]
+use std::sync::{Mutex, RwLock};
+
+fn on_tick() {
+    let mu = Mutex::new(Vec::<u8>::new());
+    let rw = RwLock::new(0);
+    let _ = mu.lock();
+    for _ in 0..2 {
+        let _ = mu.lock();
+        let _ = rw.read();
+        let _ = rw.write();
+        let _ = Mutex::lock(&mu);
+        let _ = RwLock::read(&rw);
+    }
+    loop {
+        let _ = rw.read();
+        break;
+    }
+    while false {
+        let _ = rw.write();
+    }
+}
+
+fn helper() {
+    let m = Mutex::new(0);
+    for _ in 0..2 {
+        let _ = m.lock();
+    }
+}
+"#,
+        )]);
+
+        assert_eq!(
+            lines_for(&report, "E_PERF_LOCK_IN_LOOP"),
+            vec![9, 10, 11, 12, 13, 16, 20]
+        );
+        assert_eq!(report.perf_findings, 7);
+        assert!(!report.is_clean());
+        assert_diagnostic_shape(&report);
+    }
+
+    #[test]
+    fn perf_db_open_in_tick_flags_tick_and_subscribed_closure() {
+        let report = analyze(&[(
+            "src/lib.rs",
+            r#"#![forbid(unsafe_code)]
+fn tick_worker() {
+    let _ = Connection::open("db.sqlite");
+    let _ = rusqlite::Connection::open_in_memory();
+    let _ = SqlitePool::open("pool.db");
+    let _ = self.database.open("x");
+    let sqlite_pool = SqlitePool::new();
+    let _ = sqlite_pool.open("y");
+}
+fn setup() {
+    event_bus.subscribe(|_event| {
+        let _ = Connection::open("sub.sqlite");
+    });
+}
+fn helper() {
+    let _ = Connection::open("allowed.sqlite");
+}
+"#,
+        )]);
+
+        assert_eq!(
+            lines_for(&report, "E_PERF_DB_OPEN_IN_TICK"),
+            vec![3, 4, 5, 6, 8, 12]
+        );
+        assert_eq!(report.perf_findings, 6);
+        assert!(!report.is_clean());
+        assert_diagnostic_shape(&report);
+    }
+
+    #[test]
+    fn perf_db_open_is_allowed_in_on_enable_and_on_load() {
+        let report = analyze(&[(
+            "src/lib.rs",
+            r#"#![forbid(unsafe_code)]
+fn on_enable() {
+    let _ = Connection::open("db.sqlite");
+}
+fn on_load() {
+    let _ = Connection::open("db.sqlite");
+}
+"#,
+        )]);
+
+        assert!(report.is_clean());
+        assert_eq!(report.perf_findings, 0);
+        assert!(report.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn perf_rules_skip_cfg_test_items() {
+        let report = analyze(&[(
+            "src/lib.rs",
+            r#"#![forbid(unsafe_code)]
+#[cfg(test)]
+mod tests {
+    fn on_tick() {
+        let mu = Mutex::new(0);
+        for _ in 0..2 {
+            let _ = mu.lock();
+        }
+        let _ = Connection::open("x");
+    }
+}
+"#,
+        )]);
+
+        assert!(report.is_clean());
+        assert_eq!(report.perf_findings, 0);
+        assert!(report.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn perf_rules_ignore_comments_and_strings() {
+        let report = analyze(&[(
+            "src/lib.rs",
+            r##"#![forbid(unsafe_code)]
+const MESSAGE: &str = "Connection::open(\"x\") mutex.lock()";
+fn tick_worker() {
+    // for _ in 0..2 { mutex.lock(); } Connection::open("x");
+    let _raw = r#"for _ in 0..2 { rw.read(); } Connection::open("x");"#;
+}
+"##,
+        )]);
+
+        assert!(report.is_clean());
+        assert_eq!(report.perf_findings, 0);
         assert!(report.diagnostics.is_empty());
     }
 }

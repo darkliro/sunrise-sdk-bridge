@@ -15,10 +15,12 @@ pub enum ToolName {
     VerifyPlugin,
     AuditJavaPlugin,
     CompatMatrix,
+    BenchPlugin,
+    ExtractPortSlices,
 }
 
 impl ToolName {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::ScaffoldPlugin,
         Self::PortJavaToScaffold,
         Self::LookupCapability,
@@ -29,6 +31,8 @@ impl ToolName {
         Self::VerifyPlugin,
         Self::AuditJavaPlugin,
         Self::CompatMatrix,
+        Self::BenchPlugin,
+        Self::ExtractPortSlices,
     ];
 
     #[must_use]
@@ -49,6 +53,8 @@ impl ToolName {
             Self::VerifyPlugin => "verify_plugin",
             Self::AuditJavaPlugin => "audit_java_plugin",
             Self::CompatMatrix => "compat_matrix",
+            Self::BenchPlugin => "bench_plugin",
+            Self::ExtractPortSlices => "extract_port_slices",
         }
     }
 }
@@ -110,6 +116,8 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         verify_plugin_spec(),
         audit_java_plugin_spec(),
         compat_matrix_spec(),
+        bench_plugin_spec(),
+        extract_port_slices_spec(),
     ]
 }
 
@@ -269,7 +277,7 @@ fn lookup_capability_spec() -> ToolSpec {
     ToolSpec {
         name: ToolName::LookupCapability,
         tool_name: ToolName::LookupCapability.as_str(),
-        description: "Return exact SDK 8.1.2 metadata for one host capability or production recipe: host trait, trait path, ServerContext accessor, PluginContext owner type/method, on_disable cleanup contract, bridge status, and a snippet. Supports list (\"list\" or omitted) for all 11 capabilities and 3 recipes (multitick_scheduler, crash_safe_persistence, world_uuid_guard), or case-insensitive keyword search.",
+        description: "Return exact SDK 8.1.2 metadata for one host capability or production recipe: host trait, trait path, ServerContext accessor, PluginContext owner type/method, on_disable cleanup contract, bridge status, and a snippet. Supports list (\"list\" or omitted) for all 11 host capabilities and 7 production recipes (multitick_scheduler, crash_safe_persistence, world_uuid_guard, async_off_tick_planning, tick_budget_slicing, dedicated_sqlite_wal_conn, chunked_purge), or case-insensitive keyword search.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -294,7 +302,7 @@ fn check_plugin_spec() -> ToolSpec {
     ToolSpec {
         name: ToolName::CheckPlugin,
         tool_name: ToolName::CheckPlugin.as_str(),
-        description: "Statically inspect a Sunrise SDK 8.1.2 plugin crate with AST-aware Rust source rules and launcher-readiness checks: require ApiVersion::new(8, 0), Plugin::on_disable cleanup, #![forbid(unsafe_code)] / no unsafe, Folia run_at_fixed_rate cancellation in on_disable, Cargo.toml cdylib crate-type, SDK v8.1.2 git tag dependency (never path), rust-version >= 1.88, Cargo.lock, valid sunrise-mod.toml side/api/native table, a LICENSE file (LICENSE, LICENSE.md, LICENSE-MIT, or LICENSE-APACHE), clean-room README wording, and warn on blocking sleep/filesystem calls in tick or lifecycle code and unwrap/expect in lifecycle code. Optionally run cargo test and cargo clippy --all-targets -- -D warnings.",
+        description: "Statically inspect a Sunrise SDK 8.1.2 plugin crate with AST-aware Rust source rules and launcher-readiness checks: require ApiVersion::new(8, 0), Plugin::on_disable cleanup, #![forbid(unsafe_code)] / no unsafe, Folia run_at_fixed_rate cancellation in on_disable, Cargo.toml cdylib crate-type, SDK v8.1.2 git tag dependency (never path), rust-version >= 1.88, Cargo.lock, valid sunrise-mod.toml side/api/native table, a LICENSE file (LICENSE, LICENSE.md, LICENSE-MIT, or LICENSE-APACHE), clean-room README wording, warn on blocking sleep/filesystem/network calls in tick or lifecycle code and unwrap/expect/panic in lifecycle code, and enforce perf AST rules that flag mutex/rwlock lock acquisition inside loops in lifecycle handlers and database opens inside hot tick/handler scopes. Optionally run cargo test and cargo clippy --all-targets -- -D warnings.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -393,7 +401,7 @@ fn doctor_plugin_spec() -> ToolSpec {
     ToolSpec {
         name: ToolName::DoctorPlugin,
         tool_name: ToolName::DoctorPlugin.as_str(),
-        description: "Diagnose the local Sunrise SDK toolchain (rustc >= 1.88 and cargo) and workspace environment, optionally inspecting a plugin crate path for launcher readiness: Cargo.toml parse, cdylib crate-type, SDK v8.1.2 git pin, rust-version, manifest side/api/native, LICENSE, Cargo.lock, #![forbid(unsafe_code)], clean-room README wording, tick-thread blocking calls, and lifecycle unwrap/expect. Returns a JSON report.",
+        description: "Diagnose the local Sunrise SDK toolchain (rustc >= 1.88 and cargo) and workspace environment, optionally inspecting a plugin crate path for launcher readiness: Cargo.toml parse, cdylib crate-type, SDK v8.1.2 git pin, rust-version, manifest side/api/native, LICENSE, Cargo.lock, #![forbid(unsafe_code)], clean-room README wording, tick-thread blocking calls, lifecycle unwrap/expect/panic, and perf AST rules for locks inside lifecycle loops and database opens in hot tick/handler scopes. Returns a JSON report.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -456,7 +464,7 @@ fn compat_matrix_spec() -> ToolSpec {
     ToolSpec {
         name: ToolName::CompatMatrix,
         tool_name: ToolName::CompatMatrix.as_str(),
-        description: "Return the truthful compatibility matrix comparing live_server_host support against sunrise-sdk-bridge status for all 11 host capabilities and 3 production recipes.",
+        description: "Return the truthful compatibility matrix comparing live_server_host support against sunrise-sdk-bridge status for all 11 host capabilities and 7 production recipes.",
         input_schema: json!({
             "type": "object",
             "properties": {},
@@ -483,6 +491,81 @@ fn compat_matrix_spec() -> ToolSpec {
             &["matrix"],
         ),
         annotations: ToolAnnotations::read_only(),
+    }
+}
+
+fn bench_plugin_spec() -> ToolSpec {
+    ToolSpec {
+        name: ToolName::BenchPlugin,
+        tool_name: ToolName::BenchPlugin.as_str(),
+        description: "Generate and run a temporary 20 TPS in-process benchmark harness for a Sunrise SDK 8.1.2 plugin, dispatch scripted tick events and commands, and return a JSON BenchReport with p50/p95/p99/max MSPT, optional VM high-water memory, dispatch/drop/error counters, and SLO violation details.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the plugin crate directory to benchmark."
+                },
+                "ticks": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 200,
+                    "description": "Number of 20 TPS ticks to simulate (default 200)."
+                },
+                "events_per_tick": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 16,
+                    "description": "Number of synthetic events dispatched per tick (default 16)."
+                },
+                "slo_p99_ms": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "default": 45.0,
+                    "description": "MSPT p99 SLO target in milliseconds (default 45.0)."
+                },
+                "slo_max_ms": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "default": 50.0,
+                    "description": "MSPT maximum SLO target in milliseconds (default 50.0)."
+                },
+                "release": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Build the temporary harness with cargo --release (default false)."
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        }),
+        output_schema: bench_report_schema(),
+        annotations: ToolAnnotations::write(),
+    }
+}
+
+fn extract_port_slices_spec() -> ToolSpec {
+    ToolSpec {
+        name: ToolName::ExtractPortSlices,
+        tool_name: ToolName::ExtractPortSlices.as_str(),
+        description: "Extract atomic migration slices from a Java Bukkit/Paper/Folia plugin directory: scheduled tasks, commands, and event handlers with source ranges, imports, config keys, SQL tables, permissions, Sunrise SDK targets, dependencies, and target files, plus structured diagnostics. When out_dir is provided, writes port-slices.json, PORT_SLICES.md, and per-slice markdown files.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "java_dir": {
+                    "type": "string",
+                    "description": "Path to the Java plugin directory to slice."
+                },
+                "out_dir": {
+                    "type": "string",
+                    "description": "Optional output directory for port-slices.json, PORT_SLICES.md, and per-slice markdown files."
+                }
+            },
+            "required": ["java_dir"],
+            "additionalProperties": false
+        }),
+        output_schema: port_slice_report_schema(),
+        annotations: ToolAnnotations::write(),
     }
 }
 
@@ -866,6 +949,141 @@ fn java_audit_report_schema() -> Value {
     )
 }
 
+fn bench_report_schema() -> Value {
+    output_schema(
+        json!({
+            "ok": { "type": "boolean" },
+            "plugin_dir": { "type": "string" },
+            "plugin_name": { "type": "string" },
+            "ticks": { "type": "integer", "minimum": 0 },
+            "events_per_tick": { "type": "integer", "minimum": 0 },
+            "target_tps": { "type": "integer" },
+            "cadence_ms": { "type": "number" },
+            "release": { "type": "boolean" },
+            "mspt_p50_ms": { "type": "number" },
+            "mspt_p95_ms": { "type": "number" },
+            "mspt_p99_ms": { "type": "number" },
+            "mspt_max_ms": { "type": "number" },
+            "vm_hwm_mib": { "type": ["number", "null"] },
+            "events_dispatched": { "type": "integer", "minimum": 0 },
+            "commands_dispatched": { "type": "integer", "minimum": 0 },
+            "dropped": { "type": "integer", "minimum": 0 },
+            "errors": { "type": "array", "items": { "type": "string" } },
+            "slo_p99_ms": { "type": "number" },
+            "slo_max_ms": { "type": "number" },
+            "slo_violations": { "type": "array", "items": { "type": "string" } }
+        }),
+        &[
+            "ok",
+            "plugin_dir",
+            "plugin_name",
+            "ticks",
+            "events_per_tick",
+            "target_tps",
+            "cadence_ms",
+            "release",
+            "mspt_p50_ms",
+            "mspt_p95_ms",
+            "mspt_p99_ms",
+            "mspt_max_ms",
+            "vm_hwm_mib",
+            "events_dispatched",
+            "commands_dispatched",
+            "dropped",
+            "errors",
+            "slo_p99_ms",
+            "slo_max_ms",
+            "slo_violations",
+        ],
+    )
+}
+
+fn port_target_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "java_api": { "type": "string" },
+            "sunrise_target": { "type": "string" },
+            "capability": { "type": ["string", "null"] },
+            "host_trait": { "type": ["string", "null"] },
+            "owner_method": { "type": ["string", "null"] }
+        },
+        "required": ["java_api", "sunrise_target", "capability", "host_trait", "owner_method"]
+    })
+}
+
+fn port_slice_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "order": { "type": "integer", "minimum": 0 },
+            "kind": {
+                "type": "string",
+                "enum": ["scheduled_task", "command", "event_handler"]
+            },
+            "name": { "type": "string" },
+            "source_file": { "type": "string" },
+            "source_class": { "type": ["string", "null"] },
+            "method_signature": { "type": ["string", "null"] },
+            "body_start_line": { "type": "integer", "minimum": 0 },
+            "body_end_line": { "type": "integer", "minimum": 0 },
+            "source": { "type": "string" },
+            "imports": { "type": "array", "items": { "type": "string" } },
+            "config_keys": { "type": "array", "items": { "type": "string" } },
+            "sql_tables": { "type": "array", "items": { "type": "string" } },
+            "permissions": { "type": "array", "items": { "type": "string" } },
+            "sdk_targets": { "type": "array", "items": port_target_schema() },
+            "depends_on": { "type": "array", "items": { "type": "string" } },
+            "target_file": { "type": "string" }
+        },
+        "required": [
+            "id",
+            "order",
+            "kind",
+            "name",
+            "source_file",
+            "source_class",
+            "method_signature",
+            "body_start_line",
+            "body_end_line",
+            "source",
+            "imports",
+            "config_keys",
+            "sql_tables",
+            "permissions",
+            "sdk_targets",
+            "depends_on",
+            "target_file"
+        ]
+    })
+}
+
+fn port_slice_report_schema() -> Value {
+    output_schema(
+        json!({
+            "schema_version": { "type": "integer", "minimum": 0 },
+            "plugin_name": { "type": ["string", "null"] },
+            "main_class": { "type": ["string", "null"] },
+            "java_dir": { "type": "string" },
+            "total_slices": { "type": "integer", "minimum": 0 },
+            "slices": { "type": "array", "items": port_slice_schema() },
+            "diagnostics": { "type": "array", "items": diagnostic_schema() },
+            "written_files": { "type": "array", "items": { "type": "string" } }
+        }),
+        &[
+            "schema_version",
+            "plugin_name",
+            "main_class",
+            "java_dir",
+            "total_slices",
+            "slices",
+            "diagnostics",
+            "written_files",
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,11 +1091,11 @@ mod tests {
     #[test]
     fn tool_names_are_unique_and_parse_roundtrip() {
         let specs = tool_specs();
-        assert_eq!(specs.len(), 10);
+        assert_eq!(specs.len(), 12);
         let mut names: Vec<&str> = specs.iter().map(|spec| spec.tool_name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 12);
         for spec in &specs {
             assert_eq!(ToolName::parse(spec.tool_name), Some(spec.name));
             assert_eq!(spec.name.as_str(), spec.tool_name);
@@ -885,6 +1103,11 @@ mod tests {
         assert_eq!(
             ToolName::parse("port_java_to_scaffold"),
             Some(ToolName::PortJavaToScaffold)
+        );
+        assert_eq!(ToolName::parse("bench_plugin"), Some(ToolName::BenchPlugin));
+        assert_eq!(
+            ToolName::parse("extract_port_slices"),
+            Some(ToolName::ExtractPortSlices)
         );
         assert_eq!(ToolName::parse("unknown_tool"), None);
     }
@@ -958,6 +1181,127 @@ mod tests {
             assert!(!annotations.destructive_hint);
         }
         assert!(by_name(ToolName::PackSmod).annotations.destructive_hint);
+        for write in [ToolName::BenchPlugin, ToolName::ExtractPortSlices] {
+            let annotations = by_name(write).annotations;
+            assert!(!annotations.read_only_hint);
+            assert!(!annotations.destructive_hint);
+            assert!(!annotations.idempotent_hint);
+        }
+    }
+
+    #[test]
+    fn bench_and_port_slice_schemas_match_contracts() {
+        let specs = tool_specs();
+        let by_name = |name: ToolName| {
+            specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .unwrap_or_else(|| panic!("missing {}", name.as_str()))
+        };
+        let bench = by_name(ToolName::BenchPlugin);
+        assert_eq!(bench.input_schema["required"], serde_json::json!(["path"]));
+        let bench_props = &bench.input_schema["properties"];
+        for key in [
+            "path",
+            "ticks",
+            "events_per_tick",
+            "slo_p99_ms",
+            "slo_max_ms",
+            "release",
+        ] {
+            assert!(bench_props.get(key).is_some(), "bench_plugin missing {key}");
+        }
+        assert_eq!(bench_props["ticks"]["minimum"], 1);
+        assert_eq!(bench_props["ticks"]["default"], 200);
+        assert_eq!(bench_props["events_per_tick"]["minimum"], 1);
+        assert_eq!(bench_props["events_per_tick"]["default"], 16);
+        assert_eq!(bench_props["slo_p99_ms"]["exclusiveMinimum"], 0);
+        assert_eq!(bench_props["slo_p99_ms"]["default"], 45.0);
+        assert_eq!(bench_props["slo_max_ms"]["exclusiveMinimum"], 0);
+        assert_eq!(bench_props["slo_max_ms"]["default"], 50.0);
+        assert_eq!(bench_props["release"]["default"], false);
+        assert_eq!(
+            bench.output_schema["properties"]["vm_hwm_mib"]["type"],
+            serde_json::json!(["number", "null"])
+        );
+        for key in [
+            "ok",
+            "plugin_dir",
+            "plugin_name",
+            "ticks",
+            "events_per_tick",
+            "target_tps",
+            "cadence_ms",
+            "release",
+            "mspt_p50_ms",
+            "mspt_p95_ms",
+            "mspt_p99_ms",
+            "mspt_max_ms",
+            "vm_hwm_mib",
+            "events_dispatched",
+            "commands_dispatched",
+            "dropped",
+            "errors",
+            "slo_p99_ms",
+            "slo_max_ms",
+            "slo_violations",
+        ] {
+            assert!(
+                bench.output_schema["properties"].get(key).is_some(),
+                "bench_plugin outputSchema missing {key}"
+            );
+        }
+
+        let slices = by_name(ToolName::ExtractPortSlices);
+        assert_eq!(
+            slices.input_schema["required"],
+            serde_json::json!(["java_dir"])
+        );
+        assert!(slices.input_schema["properties"].get("out_dir").is_some());
+        for key in [
+            "schema_version",
+            "plugin_name",
+            "main_class",
+            "java_dir",
+            "total_slices",
+            "slices",
+            "diagnostics",
+            "written_files",
+        ] {
+            assert!(
+                slices.output_schema["properties"].get(key).is_some(),
+                "extract_port_slices outputSchema missing {key}"
+            );
+        }
+        let slice_schema = &slices.output_schema["properties"]["slices"]["items"]["properties"];
+        for key in [
+            "id",
+            "order",
+            "kind",
+            "name",
+            "source_file",
+            "source_class",
+            "method_signature",
+            "body_start_line",
+            "body_end_line",
+            "source",
+            "imports",
+            "config_keys",
+            "sql_tables",
+            "permissions",
+            "sdk_targets",
+            "depends_on",
+            "target_file",
+        ] {
+            assert!(
+                slice_schema.get(key).is_some(),
+                "port slice schema missing {key}"
+            );
+        }
+        assert_eq!(
+            slice_schema["kind"]["enum"],
+            serde_json::json!(["scheduled_task", "command", "event_handler"])
+        );
     }
 
     #[test]

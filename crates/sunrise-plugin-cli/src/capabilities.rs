@@ -1,4 +1,4 @@
-//! Accurate SDK 8.1.2 metadata for the eleven owner-bound host capabilities and three production recipes.
+//! Accurate SDK 8.1.2 metadata for the eleven owner-bound host capabilities and seven production recipes.
 
 use serde::Serialize;
 
@@ -19,7 +19,7 @@ pub struct Capability {
     pub bridge_status: &'static str,
 }
 
-pub const CAPABILITIES: [Capability; 14] = [
+pub const CAPABILITIES: [Capability; 18] = [
     Capability {
         id: "batch",
         bridge_status: "bridge-gap",
@@ -426,6 +426,122 @@ impl Guard {
     }
     fn on_disable(&mut self) { self.uuid = None; } }"#,
     },
+    Capability {
+        id: "async_off_tick_planning",
+        bridge_status: "partial",
+        title: "Async off-tick planning",
+        description: "Plan expensive work on a dedicated std::thread::spawn worker fed by an mpsc::channel, drain finished plans with Receiver::try_recv on the tick, and never block the tick.",
+        api_stability: "recipe",
+        host_trait: "PluginContext",
+        trait_path: "sunrise_plugin_sdk::manager::PluginContext",
+        server_accessor: "server()",
+        owner_type: "EventOwner",
+        owner_path: "sunrise_plugin_sdk::event::EventOwner",
+        owner_method: "event_owner()",
+        cleanup_on_disable: "In on_disable drop the Sender and join the worker JoinHandle so the std::thread::spawn worker exits; proven on sunrise-coreprotect for off-tick planning.",
+        snippet: r#"use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
+use sunrise_plugin_sdk::prelude::*;
+
+struct Planner { tx: Option<Sender<Plan>>, rx: Receiver<Plan>, worker: Option<JoinHandle<()>> }
+fn on_enable(ctx: &mut PluginContext<'_>, items: Vec<Plan>) -> SdkResult<Planner> {
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || { for item in items { let _ = item; } });
+    let _ = ctx.server();
+    Ok(Planner { tx: Some(tx), rx, worker: Some(worker) })
+}
+fn drain_tick(rx: &Receiver<Plan>) -> Vec<Plan> { let mut ready = Vec::new(); while let Ok(plan) = rx.try_recv() { ready.push(plan); } ready }
+fn on_disable(mut planner: Planner) -> SdkResult<()> {
+    planner.tx.take(); if let Some(worker) = planner.worker.take() { let _ = worker.join(); } Ok(())
+}"#,
+    },
+    Capability {
+        id: "tick_budget_slicing",
+        bridge_status: "bridge-gap",
+        title: "Tick budget slicing",
+        description: "Bound each tick's apply work to MAX_TICK_BUDGET with Instant::now and resume the chunked apply loop on the next tick instead of stalling the server.",
+        api_stability: "recipe",
+        host_trait: "GlobalRegionScheduler",
+        trait_path: "sunrise_plugin_sdk::folia::GlobalRegionScheduler",
+        server_accessor: "global_scheduler_mut()",
+        owner_type: "FoliaOwner",
+        owner_path: "sunrise_plugin_sdk::folia::FoliaOwner",
+        owner_method: "folia_owner()",
+        cleanup_on_disable: "Clear pending work in on_disable so a cancelled apply loop cannot resume after reload; host teardown also revokes tasks owned by the plugin generation.",
+        snippet: r#"use std::time::{Duration, Instant};
+use sunrise_plugin_sdk::folia::GlobalRegionScheduler;
+use sunrise_plugin_sdk::prelude::*;
+
+const MAX_TICK_BUDGET: Duration = Duration::from_millis(8);
+struct Budget { pending: Vec<BlockPos> }
+fn apply_chunk(budget: &mut Budget, ctx: &mut PluginContext<'_>, world: &mut dyn WorldAccess) {
+    let started = Instant::now();
+    let _ = ctx.server().global_scheduler_mut();
+    while started.elapsed() < MAX_TICK_BUDGET {
+        let Some(pos) = budget.pending.pop() else { break; };
+        let _ = world.set_block(pos, BlockState::new(MaterialId::STONE));
+    }
+}
+fn on_disable(budget: &mut Budget) { budget.pending.clear(); }"#,
+    },
+    Capability {
+        id: "dedicated_sqlite_wal_conn",
+        bridge_status: "partial",
+        title: "Dedicated SQLite WAL connections",
+        description: "Open separate writer and reader rusqlite::Connection handles in on_enable with WAL journal mode and NORMAL synchronous, keeping database opens off the tick path.",
+        api_stability: "recipe",
+        host_trait: "PluginContext",
+        trait_path: "sunrise_plugin_sdk::manager::PluginContext",
+        server_accessor: "config()",
+        owner_type: "EventOwner",
+        owner_path: "sunrise_plugin_sdk::event::EventOwner",
+        owner_method: "event_owner()",
+        cleanup_on_disable: "Checkpoint and close both dedicated connections in on_disable so WAL state is flushed before shutdown; proven on sunrise-coreprotect.",
+        snippet: r#"use rusqlite::Connection;
+use sunrise_plugin_sdk::prelude::*;
+
+struct Db { writer: Connection, reader: Connection }
+fn on_enable(ctx: &mut PluginContext<'_>, path: &str) -> SdkResult<Db> {
+    let _ = ctx.config();
+    let writer = Connection::open(path).map_err(|e| SdkError::PluginError(e.to_string()))?;
+    writer.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;").map_err(|e| SdkError::PluginError(e.to_string()))?;
+    let reader = Connection::open(path).map_err(|e| SdkError::PluginError(e.to_string()))?;
+    Ok(Db { writer, reader })
+}
+fn on_disable(db: Db) -> SdkResult<()> {
+    db.writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(|e| SdkError::PluginError(e.to_string()))?;
+    drop(db.reader); drop(db.writer); Ok(())
+}"#,
+    },
+    Capability {
+        id: "chunked_purge",
+        bridge_status: "partial",
+        title: "Chunked WAL purge",
+        description: "Purge old rows in bounded 5_000-row DELETE FROM batches, checkpoint passively, and cap the WAL with PRAGMA journal_size_limit = 67108864 so disk usage stays flat.",
+        api_stability: "recipe",
+        host_trait: "PluginContext",
+        trait_path: "sunrise_plugin_sdk::manager::PluginContext",
+        server_accessor: "config()",
+        owner_type: "EventOwner",
+        owner_path: "sunrise_plugin_sdk::event::EventOwner",
+        owner_method: "event_owner()",
+        cleanup_on_disable: "Checkpoint and apply the journal size pragma in on_disable so a cancelled purge leaves bounded WAL files; proven on sunrise-coreprotect.",
+        snippet: r#"use rusqlite::Connection;
+use sunrise_plugin_sdk::prelude::*;
+
+const PURGE_BATCH: usize = 5_000;
+fn purge_batch(conn: &Connection) -> SdkResult<usize> {
+    let deleted = conn.execute("DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY id LIMIT ?1)", [PURGE_BATCH as i64]).map_err(|e| SdkError::PluginError(e.to_string()))?;
+    conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").map_err(|e| SdkError::PluginError(e.to_string()))?;
+    Ok(deleted)
+}
+
+fn on_disable(ctx: &mut PluginContext<'_>, conn: &Connection) -> SdkResult<()> {
+    let _ = ctx.config();
+    conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA journal_size_limit = 67108864;").map_err(|e| SdkError::PluginError(e.to_string()))?;
+    Ok(())
+}"#,
+    },
 ];
 
 pub fn all() -> &'static [Capability] {
@@ -522,7 +638,7 @@ pub fn parse_csv(raw: &str) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
-    const EXPECTED: [(&str, &str, &str, &str, &str, &str); 14] = [
+    const EXPECTED: [(&str, &str, &str, &str, &str, &str); 18] = [
         (
             "batch",
             "BatchHost",
@@ -635,12 +751,44 @@ mod tests {
             "chunk_ticket_owner()",
             "recipe",
         ),
+        (
+            "async_off_tick_planning",
+            "PluginContext",
+            "server()",
+            "EventOwner",
+            "event_owner()",
+            "recipe",
+        ),
+        (
+            "tick_budget_slicing",
+            "GlobalRegionScheduler",
+            "global_scheduler_mut()",
+            "FoliaOwner",
+            "folia_owner()",
+            "recipe",
+        ),
+        (
+            "dedicated_sqlite_wal_conn",
+            "PluginContext",
+            "config()",
+            "EventOwner",
+            "event_owner()",
+            "recipe",
+        ),
+        (
+            "chunked_purge",
+            "PluginContext",
+            "config()",
+            "EventOwner",
+            "event_owner()",
+            "recipe",
+        ),
     ];
 
     #[test]
-    fn catalog_covers_eleven_hosts_and_three_recipes_with_exact_metadata() {
-        assert_eq!(all().len(), 14);
-        assert_eq!(ids().len(), 14);
+    fn catalog_covers_eleven_hosts_and_seven_recipes_with_exact_metadata() {
+        assert_eq!(all().len(), 18);
+        assert_eq!(ids().len(), 18);
         for (id, host_trait, accessor, owner_type, owner_method, stability) in EXPECTED {
             let capability = find(id).unwrap_or_else(|| panic!("missing capability {id}"));
             assert_eq!(capability.host_trait, host_trait);
@@ -727,6 +875,69 @@ mod tests {
                 .bridge_status,
             "partial"
         );
+        let async_planning = find("async_off_tick_planning")
+            .unwrap_or_else(|| panic!("missing recipe"))
+            .snippet;
+        assert!(async_planning.contains("std::thread::spawn"));
+        assert!(async_planning.contains("mpsc::channel"));
+        assert!(async_planning.contains("Receiver"));
+        assert!(async_planning.contains("try_recv"));
+        assert!(async_planning.contains("on_disable"));
+        assert_eq!(
+            find("async_off_tick_planning")
+                .unwrap_or_else(|| panic!("missing recipe"))
+                .bridge_status,
+            "partial"
+        );
+        let tick_slicing = find("tick_budget_slicing")
+            .unwrap_or_else(|| panic!("missing recipe"))
+            .snippet;
+        assert!(
+            tick_slicing.contains("const MAX_TICK_BUDGET: Duration = Duration::from_millis(8);")
+        );
+        assert!(tick_slicing.contains("Instant::now"));
+        assert!(tick_slicing.contains("on_disable"));
+        assert_eq!(
+            find("tick_budget_slicing")
+                .unwrap_or_else(|| panic!("missing recipe"))
+                .bridge_status,
+            "bridge-gap"
+        );
+        let wal_conn = find("dedicated_sqlite_wal_conn")
+            .unwrap_or_else(|| panic!("missing recipe"))
+            .snippet;
+        assert!(wal_conn.contains("rusqlite::Connection"));
+        assert!(wal_conn.contains("PRAGMA journal_mode = WAL;"));
+        assert!(wal_conn.contains("PRAGMA synchronous = NORMAL;"));
+        assert!(wal_conn.contains("on_enable"));
+        assert!(wal_conn.contains("on_disable"));
+        assert_eq!(
+            find("dedicated_sqlite_wal_conn")
+                .unwrap_or_else(|| panic!("missing recipe"))
+                .bridge_status,
+            "partial"
+        );
+        let purge = find("chunked_purge")
+            .unwrap_or_else(|| panic!("missing recipe"))
+            .snippet;
+        assert!(purge.contains("5_000"));
+        assert!(purge.contains("DELETE FROM"));
+        assert!(purge.contains("LIMIT"));
+        assert!(purge.contains("PRAGMA wal_checkpoint(PASSIVE)"));
+        assert!(purge.contains("PRAGMA journal_size_limit = 67108864"));
+        assert!(purge.contains("on_disable"));
+        assert!(
+            find("chunked_purge")
+                .unwrap_or_else(|| panic!("missing recipe"))
+                .cleanup_on_disable
+                .contains("on_disable")
+        );
+        assert_eq!(
+            find("chunked_purge")
+                .unwrap_or_else(|| panic!("missing recipe"))
+                .bridge_status,
+            "partial"
+        );
         for capability in all() {
             if capability.api_stability != "recipe" {
                 assert_eq!(capability.bridge_status, "bridge-gap");
@@ -752,6 +963,10 @@ mod tests {
         );
         assert_eq!(host_ids().len(), 11);
         assert!(!host_ids().contains(&"world_uuid_guard"));
+        assert!(!host_ids().contains(&"async_off_tick_planning"));
+        assert!(!host_ids().contains(&"tick_budget_slicing"));
+        assert!(!host_ids().contains(&"dedicated_sqlite_wal_conn"));
+        assert!(!host_ids().contains(&"chunked_purge"));
     }
 
     #[test]
@@ -790,14 +1005,14 @@ mod tests {
                 .any(|capability| capability.id == "multitick_scheduler")
         );
         assert!(search_capabilities("no-such-capability").is_empty());
-        assert_eq!(search_capabilities("").len(), 14);
+        assert_eq!(search_capabilities("").len(), 18);
     }
 
     #[test]
     fn compat_matrix_reports_supported_hosts_and_bridge_gaps() {
         let matrix = compat_matrix();
         let rows = matrix.as_array().cloned().unwrap_or_default();
-        assert_eq!(rows.len(), 14);
+        assert_eq!(rows.len(), 18);
         for row in rows {
             assert_eq!(row["live_server_host"], "supported");
             let id = row["id"].as_str().unwrap_or_default();

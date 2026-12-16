@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod bench;
+mod bench_harness;
 mod capabilities;
 mod check;
 mod codegen;
@@ -12,7 +14,9 @@ mod launcher;
 mod mcp;
 mod mcp_budget;
 mod mcp_schema;
+mod oracle_gen;
 mod pack;
+mod port_slice;
 mod rust_analysis;
 mod scaffold;
 mod sim;
@@ -58,6 +62,8 @@ fn run() -> Result<ExitCode, String> {
         "pack" => cmd_pack(&args[1..]),
         "sim" => cmd_sim(&args[1..]),
         "audit-java" => cmd_audit_java(&args[1..]),
+        "bench" => cmd_bench(&args[1..]),
+        "port-slice" => cmd_port_slice(&args[1..]),
         "mcp" => {
             if args.len() > 1 {
                 return Err("mcp takes no arguments".to_owned());
@@ -531,6 +537,142 @@ fn cmd_sim(args: &[String]) -> Result<ExitCode, String> {
     }
 }
 
+fn cmd_bench(args: &[String]) -> Result<ExitCode, String> {
+    let mut plugin_dir: Option<String> = None;
+    let mut options = contracts::BenchOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "-h" || arg == "--help" {
+            print_usage();
+            return Ok(ExitCode::SUCCESS);
+        } else if arg == "--release" {
+            options.release = true;
+            index += 1;
+        } else if arg.starts_with("--") {
+            let flag = arg
+                .split_once('=')
+                .map(|(name, _)| name)
+                .unwrap_or(arg.as_str());
+            let parsed = match flag {
+                "--ticks" | "--events-per-tick" | "--slo-p99-ms" | "--slo-max-ms" => {
+                    parse_option_value_flag(args, &mut index, flag)?
+                }
+                _ => return Err(format!("unknown option '{arg}'")),
+            };
+            match flag {
+                "--ticks" => {
+                    options.ticks = parsed
+                        .parse::<u64>()
+                        .map_err(|err| format!("invalid --ticks '{parsed}': {err}"))?;
+                }
+                "--events-per-tick" => {
+                    options.events_per_tick = parsed
+                        .parse::<u32>()
+                        .map_err(|err| format!("invalid --events-per-tick '{parsed}': {err}"))?;
+                }
+                "--slo-p99-ms" => {
+                    options.slo_p99_ms = parsed
+                        .parse::<f64>()
+                        .map_err(|err| format!("invalid --slo-p99-ms '{parsed}': {err}"))?;
+                }
+                "--slo-max-ms" => {
+                    options.slo_max_ms = parsed
+                        .parse::<f64>()
+                        .map_err(|err| format!("invalid --slo-max-ms '{parsed}': {err}"))?;
+                }
+                _ => unreachable!("flag validated above"),
+            }
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option '{arg}'"));
+        } else if plugin_dir.is_none() {
+            plugin_dir = Some(arg.clone());
+            index += 1;
+        } else {
+            return Err(format!("unexpected argument '{arg}'"));
+        }
+    }
+    let plugin_dir = plugin_dir.ok_or_else(|| "bench requires <plugin_dir>".to_owned())?;
+    options.validate()?;
+    let report = bench::bench_plugin(Path::new(&plugin_dir), &options)?;
+    print_json(&report)?;
+    if report.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn split_long_option(arg: &str) -> Option<(&str, &str)> {
+    if !arg.starts_with("--") {
+        return None;
+    }
+    let (flag, value) = arg.split_once('=')?;
+    Some((flag, value))
+}
+
+fn parse_option_value_flag<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    flag: &str,
+) -> Result<&'a str, String> {
+    if let Some((_, value)) = split_long_option(&args[*index]) {
+        *index += 1;
+        return Ok(value);
+    }
+    *index += 1;
+    let Some(value) = args.get(*index) else {
+        return Err(format!("{flag} requires a value"));
+    };
+    *index += 1;
+    Ok(value)
+}
+
+fn cmd_port_slice(args: &[String]) -> Result<ExitCode, String> {
+    let mut java_dir: Option<String> = None;
+    let mut out_dir: Option<String> = None;
+    let mut markdown = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "-h" || arg == "--help" {
+            print_usage();
+            return Ok(ExitCode::SUCCESS);
+        } else if arg == "--markdown" {
+            markdown = true;
+            index += 1;
+        } else if arg == "--out-dir" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--out-dir requires a directory".to_owned());
+            };
+            out_dir = Some(value.clone());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--out-dir=") {
+            out_dir = Some(value.to_owned());
+            index += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option '{arg}'"));
+        } else if java_dir.is_none() {
+            java_dir = Some(arg.clone());
+            index += 1;
+        } else {
+            return Err(format!("unexpected argument '{arg}'"));
+        }
+    }
+    let java_dir = java_dir.ok_or_else(|| "port-slice requires <java_dir>".to_owned())?;
+    let mut report = port_slice::extract_port_slices(Path::new(&java_dir))?;
+    if let Some(out_dir) = out_dir {
+        report.written_files = port_slice::write_port_slice_files(&report, Path::new(&out_dir))?;
+    }
+    if markdown {
+        println!("{}", port_slice::format_port_slices_markdown(&report));
+    } else {
+        print_json(&report)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value)
         .map_err(|err| format!("failed to serialize output: {err}"))?;
@@ -540,7 +682,7 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
 
 fn print_usage() {
     println!(
-        "sunrise-plugin - Sunrise SDK 8.1.2 plugin toolkit v0.6.0\n\
+        "sunrise-plugin - Sunrise SDK 8.1.2 plugin toolkit v0.7.0\n\
 \n\
 USAGE:\n\
     sunrise-plugin scaffold [name] [--capabilities <csv>] [--variant minimal|standard|storage] [--from-audit <audit.json> | --java-dir <java_dir>] [--out <dir>]\n\
@@ -552,6 +694,8 @@ USAGE:\n\
     sunrise-plugin pack <plugin_dir> <out.smod> [--release] [--locked]\n\
     sunrise-plugin sim <plugin_dir> [--scenario <file.sim.toml>] [--plugin-type <StructName>] [--actions \"<script>\"] [--host live|bridge-strict]\n\
     sunrise-plugin audit-java <dir> [--markdown]\n\
+    sunrise-plugin bench <plugin_dir> [--ticks N] [--events-per-tick N] [--slo-p99-ms F] [--slo-max-ms F] [--release]\n\
+    sunrise-plugin port-slice <java_dir> [--out-dir <dir>] [--markdown]\n\
     sunrise-plugin mcp\n\
 \n\
 COMMANDS:\n\
@@ -570,6 +714,8 @@ COMMANDS:\n\
                 multi-case [[cases]]; permission nodes stay fail-closed unless granted;\n\
                 --host bridge-strict exposes only live host stubs to catch bridge gaps\n\
     audit-java  Audit a Java plugin directory and print JSON results, or Markdown migration plan with --markdown\n\
+    bench       Boot a plugin in a temporary bench harness and report MSPT percentiles against SLOs\n\
+    port-slice  Extract atomic Java port slices, optionally writing slice files and/or Markdown\n\
     mcp         Run the line-delimited JSON-RPC 2.0 MCP server over stdio\n\
 \n\
 CAPABILITIES:\n\
@@ -577,6 +723,8 @@ CAPABILITIES:\n\
     hologram, effect, custom_entity, advancement, loot, enchantment\n\
 \n\
 RECIPES:\n\
-    multitick_scheduler, crash_safe_persistence, world_uuid_guard"
+    multitick_scheduler, crash_safe_persistence, world_uuid_guard,\n\
+    async_off_tick_planning, tick_budget_slicing, dedicated_sqlite_wal_conn,\n\
+    chunked_purge"
     );
 }

@@ -239,7 +239,7 @@ fn scaffold_plugin_inner(
     if !codegen_has_sim {
         write_file(
             &target.join("sim.toml"),
-            &render_sim_toml(name, &struct_name),
+            &crate::oracle_gen::render_default_sim_toml(name, &struct_name),
         )?;
         files.push("sim.toml".to_owned());
     }
@@ -429,21 +429,6 @@ The starter command is `/{command}`.\n"
         readme.push('\n');
     }
     readme
-}
-
-fn render_sim_toml(name: &str, struct_name: &str) -> String {
-    let command = plugin_command_name(name);
-    format!(
-        "plugin_type = \"{struct_name}\"\n\
-\n\
-actions = [\n\
-    \"join TestPlayer\",\n\
-    \"cmd TestPlayer /{command}\",\n\
-    \"assert_msg Hello, TestPlayer!\",\n\
-    \"tick 5\",\n\
-    \"quit TestPlayer\",\n\
-]\n"
-    )
 }
 
 fn render_lib_rs(
@@ -1183,10 +1168,16 @@ mod tests {
         assert!(readme.contains("Clean-room"));
 
         let sim = fs::read_to_string(target.join("sim.toml")).unwrap_or_default();
+        assert_eq!(
+            sim,
+            crate::oracle_gen::render_default_sim_toml("test-plugin", "TestPlugin")
+        );
+        assert!(sim.contains("plugin_type = \"TestPlugin\""));
         assert!(sim.contains("join TestPlayer"));
         assert!(sim.contains("cmd TestPlayer /test_plugin"));
         assert!(sim.contains("assert_msg Hello, TestPlayer!"));
         assert!(sim.contains("quit TestPlayer"));
+        assert!(!sim.contains("[[cases]]"));
     }
 
     #[test]
@@ -1319,6 +1310,12 @@ mod tests {
         let storage = fs::read_to_string(target.join("src/storage.rs")).unwrap_or_default();
         assert!(storage.contains("CREATE TABLE IF NOT EXISTS stats"));
         let sim = fs::read_to_string(target.join("sim.toml")).unwrap_or_default();
+        assert!(sim.contains("plugin_type = \"MyPlugin\""));
+        assert_eq!(sim.matches("[[cases]]").count(), 4);
+        assert!(sim.contains("name = \"permission_denied\""));
+        assert!(sim.contains("name = \"permission_granted\""));
+        assert!(sim.contains("name = \"lifecycle_reload\""));
+        assert!(sim.contains("name = \"crash_persistence\""));
         assert!(sim.contains("cmd TestPlayer /hello"));
     }
 
@@ -1353,6 +1350,14 @@ mod tests {
         assert!(lib.contains("use sunrise_plugin_sdk::effect::EffectOwner;"));
         assert!(!lib.contains("StateStore"));
         assert!(!lib.contains("ctx.subscribe::<PlayerJoinEvent>"));
+
+        let sim = fs::read_to_string(target.join("sim.toml")).unwrap_or_default();
+        assert!(sim.contains("plugin_type = \"ChosenPlugin\""));
+        assert!(sim.matches("[[cases]]").count() >= 3);
+        assert!(sim.contains("name = \"permission_denied\""));
+        assert!(sim.contains("name = \"permission_granted\""));
+        assert!(sim.contains("name = \"lifecycle_reload\""));
+        assert!(sim.contains("cmd TestPlayer /hello"));
     }
 
     #[test]

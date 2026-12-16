@@ -14,7 +14,7 @@ pub fn generate_plugin_files(
     struct_name: &str,
     variant: ScaffoldVariant,
 ) -> CodegenOutput {
-    let _ = (name, variant);
+    let _ = name;
     let mut files = Vec::new();
     let mut diagnostics = Vec::new();
 
@@ -49,7 +49,7 @@ pub fn generate_plugin_files(
 
     files.push(GeneratedFile {
         path: "sim.toml".to_owned(),
-        content: render_sim_toml(spec, struct_name),
+        content: crate::oracle_gen::render_sim_toml(spec, struct_name, variant),
     });
 
     CodegenOutput { files, diagnostics }
@@ -68,45 +68,6 @@ pub fn extra_cargo_deps(spec: &MigrationSpec) -> Vec<String> {
         );
     }
     deps
-}
-
-fn render_sim_toml(spec: &MigrationSpec, struct_name: &str) -> String {
-    let mut actions = Vec::new();
-    actions.push("join TestPlayer".to_owned());
-    if let Some(command) = spec.commands.first() {
-        let command_name = command.name.trim();
-        if let Some(permission) = command
-            .permission
-            .as_deref()
-            .map(str::trim)
-            .filter(|permission| !permission.is_empty())
-        {
-            actions.push(format!("perm TestPlayer {permission}"));
-        }
-        if !command_name.is_empty() {
-            actions.push(format!("cmd TestPlayer /{command_name}"));
-            actions.push(format!(
-                "assert_msg {}",
-                command_success_message(command_name)
-            ));
-        }
-    }
-    actions.push("quit TestPlayer".to_owned());
-
-    let mut lines = vec![
-        format!("plugin_type = {}", toml_string(struct_name)),
-        String::new(),
-        "actions = [".to_owned(),
-    ];
-    for action in actions {
-        lines.push(format!("    {},", toml_string(&action)));
-    }
-    lines.push("]".to_owned());
-    lines.join("\n") + "\n"
-}
-
-fn command_success_message(name: &str) -> String {
-    format!("Command /{name} executed.")
 }
 
 fn render_commands_rs(commands: &[CommandDecl]) -> String {
@@ -157,13 +118,7 @@ fn render_commands_rs(commands: &[CommandDecl]) -> String {
             "    ctx.register_command({spec}, Box::new(|command_ctx, server, sink| {{"
         ));
         if let Some(permission) = permission {
-            let message = command
-                .permission_message
-                .as_deref()
-                .map(str::trim)
-                .filter(|message| !message.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("You do not have permission to use /{name}."));
+            let message = crate::oracle_gen::command_denial_message(command);
             lines.push(format!(
                 "        if !command_ctx.actor.has_permission(server.permissions(), {}) {{",
                 rust_string(permission)
@@ -180,7 +135,7 @@ fn render_commands_rs(commands: &[CommandDecl]) -> String {
         }
         lines.push(format!(
             "        sink.send_message({});",
-            rust_string(&command_success_message(name))
+            rust_string(&crate::oracle_gen::command_success_message(name))
         ));
         lines.push("        CommandResult::Ok(Some(String::from(\"ok\")))".to_owned());
         lines.push("    }))?;".to_owned());
@@ -1493,13 +1448,26 @@ mod tests {
 
         let sim = file(&output, "sim.toml");
         assert!(sim.content.contains("plugin_type = \"DemoPlugin\""));
-        assert!(sim.content.contains("\"join TestPlayer\""));
-        assert!(sim.content.contains("\"perm TestPlayer demo.use\""));
+        assert!(sim.content.contains("[[cases]]"));
+        assert!(sim.content.contains("name = \"permission_denied\""));
+        assert!(sim.content.contains("name = \"permission_granted\""));
+        assert!(
+            sim.content
+                .contains("\"assert_perm TestPlayer demo.use undefined\"")
+        );
+        assert!(sim.content.contains("\"grant_perm TestPlayer demo.use\""));
+        assert!(
+            sim.content
+                .contains("\"assert_perm TestPlayer demo.use true\"")
+        );
         assert!(sim.content.contains("\"cmd TestPlayer /demo\""));
+        assert!(sim.content.contains("\"assert_msg No demo for you.\""));
         assert!(
             sim.content
                 .contains("\"assert_msg Command /demo executed.\"")
         );
+        assert!(sim.content.contains("name = \"lifecycle_reload\""));
+        assert!(sim.content.contains("\"join TestPlayer\""));
         assert!(sim.content.contains("\"quit TestPlayer\""));
     }
 
@@ -1734,6 +1702,9 @@ mod tests {
         }];
         let output = generate_plugin_files(&spec, "demo", "DemoPlugin", ScaffoldVariant::Minimal);
         let sim = file(&output, "sim.toml");
+        assert!(sim.content.contains("[[cases]]"));
+        assert!(sim.content.contains("name = \"command_smoke_ping\""));
+        assert!(sim.content.contains("name = \"lifecycle_reload\""));
         assert!(sim.content.contains("\"join TestPlayer\""));
         assert!(sim.content.contains("\"cmd TestPlayer /ping\""));
         assert!(
@@ -1751,6 +1722,8 @@ mod tests {
         assert!(output.diagnostics.is_empty());
         assert_eq!(output.files.len(), 1);
         let sim = file(&output, "sim.toml");
+        assert!(sim.content.contains("[[cases]]"));
+        assert!(sim.content.contains("name = \"lifecycle_reload\""));
         assert!(sim.content.contains("\"join TestPlayer\""));
         assert!(sim.content.contains("\"quit TestPlayer\""));
         assert!(!sim.content.contains("\"cmd "));
@@ -1831,6 +1804,21 @@ mod tests {
         assert!(config_rs.content.contains("line1\\nline2"));
         let commands = file(&first, "src/commands.rs");
         assert!(commands.content.contains("Run \\\"it\\\""));
+        let sim = file(&first, "sim.toml");
+        assert!(sim.content.contains("[[cases]]"));
+        assert!(sim.content.contains("name = \"permission_denied\""));
+        assert!(sim.content.contains("name = \"permission_granted\""));
+        assert!(sim.content.contains("\"grant_perm TestPlayer demo.run\""));
+        assert!(
+            sim.content
+                .contains("\"assert_perm TestPlayer demo.run undefined\"")
+        );
+        assert!(
+            sim.content
+                .contains("\"assert_perm TestPlayer demo.run true\"")
+        );
+        assert!(sim.content.contains("name = \"lifecycle_reload\""));
+        assert!(sim.content.contains("name = \"crash_persistence\""));
         let events = file(&first, "src/events.rs");
         assert!(
             events

@@ -1,20 +1,21 @@
 # Sunrise SDK Bridge
 
-A native `side = "server"` bridge mod for vanilla Sunrise built on `sunrise-mod-api`. It ships the `sunrise-plugin` v0.6.0 CLI and MCP server plus a portable `SKILL.md` agent toolkit for building, checking, simulating, verifying, and packaging Sunrise SDK 8.1.2 plugins as `.smod` artifacts.
+A native `side = "server"` bridge mod for vanilla Sunrise built on `sunrise-mod-api`. It ships the `sunrise-plugin` v0.7.0 CLI and MCP server plus a portable `SKILL.md` agent toolkit for building, checking, simulating, benchmarking, verifying, and packaging Sunrise SDK 8.1.2 plugins as `.smod` artifacts.
 
-## What's new in v0.6.0
+## What's new in v0.7.0
 
-- **Launcher contract enforcement** — strict `sunrise-mod.toml` API 0.2 schema, exact SDK git pin, lockfile validation, LICENSE/README checks, and real `syn` AST Rust static checks where every violation fails.
-- **Java structural audit v3** — `java_syntax` and `java_project` parse Java types, methods, annotations, `plugin.yml`/`paper-plugin.yml`, Maven/Gradle layout, `config.yml`, SQL `CREATE TABLE`, and `@EventHandler` declarations; `scaffold --java-dir` runs the audit inline.
-- **Typed Rust codegen** — audit-driven scaffolds can emit `src/config.rs`, `src/commands.rs`, `src/events.rs`, `src/storage.rs`, and `sim.toml` with conditional dependencies.
-- **Sim v3** — fail-closed permissions (`Tristate::Undefined` by default, `grant_perm`, `deny_perm`, `assert_perm`), entities, containers, items, inventory/entity assertions, and multi-case `[[cases]]` scenarios.
-- **MCP v2** — 10 tools (adding `port_java_to_scaffold`), `outputSchema`, tool annotations, and bounded `mcp_budget` responses.
+- **Performance benchmark (`bench`)** — generates and runs a temporary 20 TPS (50 ms cadence) harness that dispatches real EventBus events and commands, then reports MSPT p50/p95/p99/max, `vm_hwm_mib`, dispatch/drop counters, and strict `<` SLO assertions (`--slo-p99-ms`, `--slo-max-ms`).
+- **Java port slicing (`port-slice`)** — extracts atomic scheduled-task, command, and event-handler slices with exact Java source lines, imports, config keys, SQL tables, permissions, Sunrise SDK targets, dependency order, and optional `--out-dir`/`--markdown` artifacts.
+- **Performance AST rules** — strict `syn` checks now flag `E_PERF_LOCK_IN_LOOP` (lock acquisition inside lifecycle loops) and `E_PERF_DB_OPEN_IN_TICK` (database connection opens in tick/handler scopes; `Connection::open` remains allowed in `on_enable`/`on_load`).
+- **Expanded catalog** — now 18 entries: 11 host capabilities plus 7 production recipes (adding `async_off_tick_planning`, `tick_budget_slicing`, `dedicated_sqlite_wal_conn`, and `chunked_purge`).
+- **Behavioral oracle scenarios** — `oracle_gen` emits multi-case `sim.toml` oracle files with `permission_denied`, `permission_granted`, `lifecycle_reload`, and `crash_persistence` cases.
+- **MCP v2.1** — 12 tools (adding `bench_plugin` and `extract_port_slices`), 4 prompts (adding `port-business-logic`), and 21 resources (`3 + 18`), with `outputSchema`, tool annotations, and bounded `mcp_budget` responses.
 
 ## What it includes
 
 - **Bridge mod** — adapts `sunrise-mod-api` server hooks to the Sunrise Plugin SDK 8.x host traits. The currently wired surface is documented honestly in [docs/SEAM-MAP.md](docs/SEAM-MAP.md).
 - **`.smod` starter** — a turnkey plugin template and packaging/verification flow.
-- **Agent toolkit** — `sunrise-plugin` v0.6.0 with `doctor`, `scaffold` (`--variant`, `--from-audit`, `--java-dir`), `lookup` (including `--search`), `check` (`--cargo`), `sim` (Sim v3, `--host live|bridge-strict`, inline actions and declarative `.sim.toml` scenarios with `[[cases]]`), `verify`, `pack`, `audit-java` (`--markdown`), `compat`, and `mcp` (protocol `2025-06-18`).
+- **Agent toolkit** — `sunrise-plugin` v0.7.0 with `doctor`, `scaffold` (`--variant`, `--from-audit`, `--java-dir`), `lookup` (including `--search`), `check` (`--cargo`), `sim` (Sim v3, `--host live|bridge-strict`, inline actions and declarative `.sim.toml` scenarios with `[[cases]]`), `bench`, `port-slice`, `verify`, `pack`, `audit-java` (`--markdown`), `compat`, and `mcp` (protocol `2025-06-18`).
 - **Portable skill** — [skills/sunrise-plugin/SKILL.md](skills/sunrise-plugin/SKILL.md).
 
 ## Quickstart
@@ -45,20 +46,22 @@ A plugin is launcher-ready and packable only when all of these hold (`doctor <pl
 - **Lockfile** — `Cargo.lock` is present, valid TOML, and contains a `sunrise-plugin-sdk` package entry. Generate it with `cargo generate-lockfile` or `cargo build --lib` before `check`/`pack`/`verify`.
 - **License** — a root `LICENSE` file exists, contains at least 32 non-whitespace characters, and carries no placeholder markers (`todo`, `tbd`, `placeholder`). Alternative filenames such as `LICENSE.md` do not satisfy the launcher check.
 - **Clean-room README** — a root `README.md` exists and states that the implementation is `Clean-room` or `clean room` and includes the exact phrase `zero upstream Java code`.
-- **Rust AST static checks** — `src/lib.rs` must exist, parse with `syn`, and declare `#![forbid(unsafe_code)]`. The AST analyzer reports errors (never warnings that pass) for any unsafe construct (`unsafe fn`/`trait`/`impl`/block, extern blocks), and for lifecycle and handler scopes (lifecycle-named functions such as `on_*`, `handle_*`, `*_handler`, tick/enable/disable/register/join/stopping names, plus closures passed to `register_command`/`subscribe`) any `unwrap()`, `expect()`, `panic!`, `todo!`, `unimplemented!`, `unreachable!`, or blocking `std::fs`, `std::thread::sleep`, or `std::net` call — including aliased imports. `#[cfg(test)]` items are skipped; comments and string literals are ignored.
+- **Rust AST static checks** — `src/lib.rs` must exist, parse with `syn`, and declare `#![forbid(unsafe_code)]`. The AST analyzer reports errors (never warnings that pass) for any unsafe construct (`unsafe fn`/`trait`/`impl`/block, extern blocks), and for lifecycle and handler scopes (lifecycle-named functions such as `on_*`, `handle_*`, `*_handler`, tick/enable/disable/register/join/stopping names, plus closures passed to `register_command`/`subscribe`) any `unwrap()`, `expect()`, `panic!`, `todo!`, `unimplemented!`, `unreachable!`, or blocking `std::fs`, `std::thread::sleep`, or `std::net` call — including aliased imports. Performance rules add `E_PERF_LOCK_IN_LOOP` for lock acquisition inside lifecycle loops and `E_PERF_DB_OPEN_IN_TICK` for database opens in tick/handler scopes (`Connection::open` is allowed in `on_enable`/`on_load`). `#[cfg(test)]` items are skipped; comments and string literals are ignored.
 - **Archive readiness (`verify` on `.smod`)** — inspecting an existing `.smod` runs the full archive checks: required root entries (`sunrise-mod.toml`, `Cargo.toml`, `Cargo.lock`, `src/lib.rs`, `LICENSE`, `README.md`), manifest/native schema, SDK pin, lockfile, license, README clean-room wording, `rust-version`, `cdylib` crate type, a root cdylib artifact (`lib*.so`, `*.dylib`, or `*.dll`), and AST analysis of all `src/**/*.rs` files.
 
 ## Clean-room policy
 
 Plugins and ports are independent Rust implementations for Sunrise SDK 8.1.2. Never copy, translate, link, or depend on upstream Java plugin code or Bukkit/Paper/CraftBukkit classes. Scaffolded plugins ship a `LICENSE` and clean-room README notice; `audit-java` maps Java concepts to SDK equivalents and flags NMS/CraftBukkit internals as unsupported blockers rather than translating them.
 
-## CLI commands (v0.6.0)
+## CLI commands (v0.7.0)
 
 - `sunrise-plugin doctor [path]` — check the local toolchain (rustc >= 1.88 and cargo) and, when given a plugin directory, its launcher readiness.
 - `sunrise-plugin scaffold [name] [--out <dir>] [--capabilities <csv>] [--variant minimal|standard|storage] [--from-audit <audit.json> | --java-dir <java_dir>]` — create a plugin crate. `--variant` selects the starter (`minimal`, `standard`, or `storage` with crash-safe atomic persistence); `--from-audit` derives the name, capabilities, and variant from an `audit-java` JSON report (override with `--variant`/`--capabilities`); `--java-dir` audits a Java plugin inline and generates the migration crate (mutually exclusive with `--from-audit`). `name` is optional with `--from-audit`/`--java-dir`.
 - `sunrise-plugin lookup <capability|recipe|list> | --search <query>` — read an API contract, list the catalog, or search capabilities/recipes by keyword.
 - `sunrise-plugin check <dir> [--cargo]` — statically validate sources with strict `syn` AST checks, manifest, `Cargo.toml`, lockfile, LICENSE/README, and launcher readiness; `--cargo` also runs `cargo test` and `cargo clippy --all-targets -- -D warnings`.
 - `sunrise-plugin sim <dir> [--scenario <file.sim.toml>] [--plugin-type <StructName>] [--actions "<script>"] [--host live|bridge-strict]` — boot the plugin in a temporary in-process harness (Sim v3). `--host live` (default) uses the full live host; `--host bridge-strict` fails when the plugin requires an optional capability that `ActiveBridgeContext` currently returns `None` for. Scenario files support `plugin_type`, `actions`, `host`, `timeout_secs`, or multi-case `[[cases]]`.
+- `sunrise-plugin bench <plugin_dir> [--ticks N] [--events-per-tick N] [--slo-p99-ms F] [--slo-max-ms F] [--release]` — generate and run a temporary 20 TPS / 50 ms cadence harness that dispatches real EventBus events and commands and reports MSPT p50/p95/p99/max, `vm_hwm_mib`, dispatch/drop counters, and strict `<` SLO assertions (`mspt_p99_ms < slo_p99_ms`, `mspt_max_ms < slo_max_ms`, zero dropped ticks or harness errors). Defaults: 200 ticks, 16 events per tick, p99 45 ms, max 50 ms.
+- `sunrise-plugin port-slice <java_dir> [--out-dir <dir>] [--markdown]` — extract atomic `scheduled_task`, `command`, and `event_handler` slices with exact Java source lines, imports, config keys, SQL tables, permissions, Sunrise SDK targets, dependency order, and target files; `--out-dir` writes `port-slices.json`, `PORT_SLICES.md`, and per-slice Markdown files, and `--markdown` prints the plan.
 - `sunrise-plugin verify <plugin_dir|plugin.smod>` — end-to-end gate: runs `check` with cargo test/clippy, runs `sim.toml` when present, packs a temporary `.smod`, and inspects the archive (manifest, `Cargo.toml`, `Cargo.lock`, `src/lib.rs` AST analysis, `LICENSE`, `README.md`, root cdylib). An existing `.smod` path runs the full archive readiness checks directly.
 - `sunrise-plugin pack <dir> <out.smod> [--release] [--locked]` — build the cdylib and write the `.smod` package.
 - `sunrise-plugin audit-java <java_plugin_dir> [--markdown]` — structurally audit a Java plugin directory and report findings, complexity, target-split statuses, and a migration plan; `--markdown` renders the plan as Markdown.
@@ -82,22 +85,27 @@ Audit-driven scaffolds (`--from-audit` or `--java-dir`) generate typed Rust modu
 - `src/commands.rs` when commands were declared (CommandSpec with aliases, usage, permissions).
 - `src/events.rs` when `@EventHandler` methods were found (unsupported events emit `codegen.event_unsupported` warning diagnostics).
 - `src/storage.rs` when SQL tables were extracted (adds `rusqlite` with `bundled` feature and no default features).
-- `sim.toml` tailored to the first generated command.
+- `sim.toml`, generated by `oracle_gen` as a multi-case behavioral oracle tailored to the migration spec: `permission_denied` and `permission_granted` cases for permission-gated commands (or `command_smoke_<name>` when no permission is declared), a `lifecycle_reload` case, and a `crash_persistence` case when SQL tables or the `storage` variant are present.
 
 ## Java migration workflow
 
 1. `sunrise-plugin audit-java java-plugin --markdown` — inspect commands, permissions, events, scheduler, storage, NMS blockers, and a migration plan.
-2. `sunrise-plugin audit-java java-plugin > audit.json` — keep the JSON report for scaffolding.
-3. `sunrise-plugin scaffold my-plugin --from-audit audit.json` (or `--from-audit audit.json --variant minimal|standard|storage`, or inline `sunrise-plugin scaffold my-plugin --java-dir java-plugin`) — generate a starter with recommended capabilities, codegen modules, and variant.
-4. `cargo generate-lockfile` in the new crate, then `sunrise-plugin check my-plugin`, `sunrise-plugin sim my-plugin --host bridge-strict`, and `sunrise-plugin verify my-plugin`.
+2. `sunrise-plugin port-slice java-plugin --markdown` (optionally `--out-dir port-slices`) — break the business logic into ordered atomic scheduled-task, command, and event-handler slices with source lines, imports, config keys, SQL tables, permissions, SDK targets, and dependencies.
+3. `sunrise-plugin audit-java java-plugin > audit.json` — keep the JSON report for scaffolding.
+4. `sunrise-plugin scaffold my-plugin --from-audit audit.json` (or `--from-audit audit.json --variant minimal|standard|storage`, or inline `sunrise-plugin scaffold my-plugin --java-dir java-plugin`) — generate a starter with recommended capabilities, codegen modules, behavioral oracle `sim.toml`, and variant.
+5. `cargo generate-lockfile` in the new crate, then `sunrise-plugin check my-plugin`, `sunrise-plugin sim my-plugin --host bridge-strict`, `sunrise-plugin bench my-plugin`, and `sunrise-plugin verify my-plugin`.
 
 ## Production recipes and simulation
 
-Alongside the 11 SDK 8.1.2 capabilities, `lookup` and MCP `lookup_capability` expose three production recipes:
+Alongside the 11 SDK 8.1.2 host capabilities, `lookup` and MCP `lookup_capability` expose 7 production recipes (18 catalog entries total):
 
 - `sunrise-plugin lookup multitick_scheduler` — store `FoliaOwner` + `FoliaTaskId` and cancel repeating tasks in `on_disable`.
 - `sunrise-plugin lookup crash_safe_persistence` — atomic `.tmp` + `sync_all()` + `rename()` with dirty tracking, `PlayerQuitEvent` flush, and `on_disable` flush.
 - `sunrise-plugin lookup world_uuid_guard` — resolve `WorldUuid` with `ChunkWorldHost::world_uuid` and `WorldUuid::for_world_id` fallback, pre-validate before writes, and clear in `on_disable`.
+- `sunrise-plugin lookup async_off_tick_planning` — plan expensive work on a dedicated `std::thread::spawn` worker fed by an `mpsc::channel`, drain finished plans with `Receiver::try_recv` on the tick, and join the worker in `on_disable`.
+- `sunrise-plugin lookup tick_budget_slicing` — bound each tick's apply work with `Instant::now` and resume chunked work on the next tick instead of stalling the server; clear pending work in `on_disable`.
+- `sunrise-plugin lookup dedicated_sqlite_wal_conn` — open separate writer and reader `rusqlite::Connection` handles in `on_enable` with WAL journal mode and NORMAL synchronous, keeping database opens off the tick path and checkpointing in `on_disable`.
+- `sunrise-plugin lookup chunked_purge` — purge old rows in bounded 5,000-row `DELETE` batches with passive WAL checkpoints and `PRAGMA journal_size_limit = 67108864`.
 
 Config persistence uses `ConfigStore::load_raw` and `ConfigStore::save_raw`: load plugin files through `ctx.config()` in `on_enable`, scope files to the plugin with `ScopedConfigStore::new(server.config(), &plugin)` inside callbacks, and flush dirty state on `PlayerQuitEvent` and `on_disable`. The `storage` scaffold variant demonstrates this pattern.
 
@@ -120,19 +128,20 @@ Add the `sunrise-plugin` MCP server to your agent's MCP config:
 }
 ```
 
-The MCP server (protocol `2025-06-18`, also negotiating `2024-11-05`) exposes **10 tools** — `scaffold_plugin` (`variant`, `from_audit`, `java_dir`, `audit_report`), `port_java_to_scaffold` (one-step audit+scaffold with either `java_dir` or inline `audit_report` JSON object/string/path, plus optional `name`, `out_dir`, `capabilities`, `variant`), `lookup_capability` (contract lookup and search), `check_plugin`, `sim_plugin` (`host`), `pack_smod`, `doctor_plugin`, `verify_plugin`, `audit_java_plugin`, and `compat_matrix`. Every tool declares an `outputSchema` and `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`).
+The MCP server (protocol `2025-06-18`, also negotiating `2024-11-05`; **MCP v2.1**) exposes **12 tools** — `scaffold_plugin` (`variant`, `from_audit`, `java_dir`, `audit_report`), `port_java_to_scaffold` (one-step audit+scaffold with either `java_dir` or inline `audit_report` JSON object/string/path, plus optional `name`, `out_dir`, `capabilities`, `variant`), `lookup_capability` (contract lookup and search), `check_plugin`, `sim_plugin` (`host`), `bench_plugin` (`path`, `ticks`, `events_per_tick`, `slo_p99_ms`, `slo_max_ms`, `release`), `extract_port_slices` (`java_dir`, optional `out_dir`), `pack_smod`, `doctor_plugin`, `verify_plugin`, `audit_java_plugin`, and `compat_matrix`. Every tool declares an `outputSchema` and `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`).
 
-Tool responses are bounded by `mcp_budget`: modern `2025-06-18` responses return a concise text summary plus a byte-bounded `structuredContent` object (32 KiB cap, with `_truncation` metadata and protected `ok`/`errors`/`checks`/`diagnostics` keys), avoiding duplication of the full payload in both text and structured content. Legacy `2024-11-05` responses omit `structuredContent` and return bounded JSON text (32 KiB). The server serves MCP resources `sunrise://skill`, `sunrise://llms.txt`, `sunrise://compat`, and `sunrise://capability/{id}` (answering `resources/list`, `resources/templates/list`, and `resources/read`), plus three prompts: `build-plugin`, `port-java-plugin`, and `fix-diagnostics`. Also point the agent at [skills/sunrise-plugin/SKILL.md](skills/sunrise-plugin/SKILL.md) and [llms.txt](llms.txt).
+Tool responses are bounded by `mcp_budget`: modern `2025-06-18` responses return a concise text summary plus a byte-bounded `structuredContent` object (32 KiB cap, with `_truncation` metadata and protected `ok`/`errors`/`checks`/`diagnostics` keys), avoiding duplication of the full payload in both text and structured content. Legacy `2024-11-05` responses omit `structuredContent` and return bounded JSON text (32 KiB). The server serves **21 resources** (`3 + 18`): `sunrise://skill`, `sunrise://llms.txt`, `sunrise://compat`, and `sunrise://capability/{id}` for each of the 18 catalog entries (answering `resources/list`, `resources/templates/list`, and `resources/read`), plus **4 prompts**: `build-plugin`, `port-java-plugin`, `port-business-logic` (slice-by-slice porting with oracle simulation and benchmark), and `fix-diagnostics`. Also point the agent at [skills/sunrise-plugin/SKILL.md](skills/sunrise-plugin/SKILL.md) and [llms.txt](llms.txt).
 
-## Lookup catalog (v0.6.0)
+## Lookup catalog (v0.7.0)
 
-- Capabilities: `batch`, `chunk_world`, `display`, `inventory_tx`, `network`, `hologram`, `effect`, `custom_entity`, `advancement`, `loot`, `enchantment`.
-- Production recipes: `multitick_scheduler`, `crash_safe_persistence`, `world_uuid_guard` (query each with `sunrise-plugin lookup <name>` or MCP `lookup_capability`).
+- Capabilities (11): `batch`, `chunk_world`, `display`, `inventory_tx`, `network`, `hologram`, `effect`, `custom_entity`, `advancement`, `loot`, `enchantment`.
+- Production recipes (7): `multitick_scheduler`, `crash_safe_persistence`, `world_uuid_guard`, `async_off_tick_planning`, `tick_budget_slicing`, `dedicated_sqlite_wal_conn`, `chunked_purge` (query each with `sunrise-plugin lookup <name>` or MCP `lookup_capability`).
+- Catalog total: 11 host capabilities + 7 production recipes = 18 entries.
 - Search any catalog entry with `sunrise-plugin lookup --search <query>`.
 - `compat`/`compat_matrix` report `live_server_host: supported` for every capability and the honest `sunrise_sdk_bridge` status (`bridge-gap`) while bridge wiring is incomplete.
 
 ## Bridge parity and build note
 
-Live-server host tests cover the 11 optional SDK capabilities and three recipes. In the bridge mod itself, `ActiveBridgeContext` (`src/host.rs`) currently wires `server_tick` (first-tick enable and `TestScheduler` advance), `register_commands` (bidirectional native/SDK command adapters), `player_logged_in` (`PlayerJoinEvent`), and `server_stopping` (disable/cleanup). Optional capability hosts return `None`, `with_world`/`with_player` return `false`/`None`, Folia schedulers return `ScheduleError::Unsupported`, and `MemoryConfigStore` is in-memory; see [docs/SEAM-MAP.md](docs/SEAM-MAP.md). The bridge registers SDK plugins at compile time through `sunrise-mod-api`; it is not a dynamic drop-in plugin loader. Packaging produces a `.smod` for the bridge, and adding or changing an SDK plugin means rebuilding that mod.
+Live-server host tests cover the 11 optional SDK capabilities, and the catalog exposes 11 host capabilities plus 7 production recipes (18 entries). In the bridge mod itself, `ActiveBridgeContext` (`src/host.rs`) currently wires `server_tick` (first-tick enable and `TestScheduler` advance), `register_commands` (bidirectional native/SDK command adapters), `player_logged_in` (`PlayerJoinEvent`), and `server_stopping` (disable/cleanup). Optional capability hosts return `None`, `with_world`/`with_player` return `false`/`None`, Folia schedulers return `ScheduleError::Unsupported`, and `MemoryConfigStore` is in-memory; see [docs/SEAM-MAP.md](docs/SEAM-MAP.md). The bridge registers SDK plugins at compile time through `sunrise-mod-api`; it is not a dynamic drop-in plugin loader. Packaging produces a `.smod` for the bridge, and adding or changing an SDK plugin means rebuilding that mod.
 
 Building the bridge crate itself requires a local upstream `sunrise` checkout, because its dependencies (`sunrise-mod-api` and the dev-dependencies) are configured as local path references. CI therefore validates the standalone `sunrise-plugin-cli` crate, including a launcher-readiness smoke test that scaffolds a temporary plugin and runs `doctor` + `check` on it.

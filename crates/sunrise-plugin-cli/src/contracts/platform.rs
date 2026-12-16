@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const CLI_VERSION: &str = "0.6.0";
+pub const CLI_VERSION: &str = "0.7.0";
 pub const SDK_TAG: &str = "v8.1.2";
 pub const LAUNCHER_API: &str = "0.2";
 pub const NATIVE_GAME: &str = "26.3";
@@ -86,12 +86,20 @@ pub struct RustAnalysisReport {
     pub unsafe_findings: usize,
     pub lifecycle_findings: usize,
     pub blocking_findings: usize,
+    pub perf_findings: usize,
     pub diagnostics: Vec<StructuredDiagnostic>,
 }
 
 impl RustAnalysisReport {
     pub fn is_clean(&self) -> bool {
-        self.unsafe_findings == 0 && self.lifecycle_findings == 0 && self.blocking_findings == 0
+        self.unsafe_findings == 0
+            && self.lifecycle_findings == 0
+            && self.blocking_findings == 0
+            && self.perf_findings == 0
+            && !self
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.level == "error")
     }
 }
 
