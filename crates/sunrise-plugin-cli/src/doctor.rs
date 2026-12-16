@@ -1,6 +1,5 @@
 //! Environment and plugin readiness diagnostics for Sunrise SDK plugins.
 
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -125,77 +124,21 @@ fn is_supported_rustc(version: &str) -> Option<bool> {
 }
 
 fn check_plugin_dir(dir: &Path) -> Vec<DoctorItem> {
-    let mut items = Vec::new();
-    let cargo_path = dir.join("Cargo.toml");
-    let parsed = match fs::read_to_string(&cargo_path) {
-        Ok(content) => match toml::from_str::<toml::Value>(&content) {
-            Ok(value) => {
-                items.push(DoctorItem {
-                    name: "cargo_toml".to_owned(),
-                    passed: true,
-                    detail: format!("parsed {}", cargo_path.display()),
-                });
-                Some(value)
-            }
-            Err(err) => {
-                items.push(DoctorItem {
-                    name: "cargo_toml".to_owned(),
-                    passed: false,
-                    detail: format!("{} is not valid TOML: {err}", cargo_path.display()),
-                });
-                None
-            }
-        },
-        Err(err) => {
-            items.push(DoctorItem {
-                name: "cargo_toml".to_owned(),
-                passed: false,
-                detail: format!("unable to read {}: {err}", cargo_path.display()),
-            });
-            None
-        }
-    };
-
-    items.push(check_cdylib_crate_type(parsed.as_ref()));
-    for launcher in crate::pack::validate_launcher_readiness(dir) {
-        items.push(DoctorItem {
-            name: launcher.name,
-            passed: launcher.passed || launcher.warning,
-            detail: launcher.detail,
-        });
-    }
-    items
-}
-
-fn check_cdylib_crate_type(parsed: Option<&toml::Value>) -> DoctorItem {
-    let Some(parsed) = parsed else {
-        return DoctorItem {
-            name: "cdylib_crate_type".to_owned(),
-            passed: false,
-            detail: "Cargo.toml is unavailable; cannot verify [lib] crate-type".to_owned(),
-        };
-    };
-    let has_cdylib = parsed
-        .as_table()
-        .and_then(|table| table.get("lib"))
-        .and_then(toml::Value::as_table)
-        .and_then(|lib| lib.get("crate-type"))
-        .and_then(toml::Value::as_array)
-        .is_some_and(|types| types.iter().any(|kind| kind.as_str() == Some("cdylib")));
-    DoctorItem {
-        name: "cdylib_crate_type".to_owned(),
-        passed: has_cdylib,
-        detail: if has_cdylib {
-            "Cargo.toml [lib] crate-type includes \"cdylib\"".to_owned()
-        } else {
-            "Cargo.toml [lib] crate-type must include \"cdylib\" so pack_smod can locate the compiled library"
-                .to_owned()
-        },
-    }
+    crate::launcher::validate_project(dir)
+        .checks
+        .into_iter()
+        .map(|check| DoctorItem {
+            name: check.name,
+            passed: check.passed,
+            detail: check.detail,
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
@@ -203,7 +146,7 @@ mod tests {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
     struct TempDir {
-        path: std::path::PathBuf,
+        path: PathBuf,
     }
 
     impl TempDir {
@@ -214,7 +157,7 @@ mod tests {
                 std::process::id()
             ));
             let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap_or_default();
+            fs::create_dir_all(path.join("src")).unwrap_or_default();
             Self { path }
         }
 
@@ -241,8 +184,47 @@ crate-type = ["cdylib"]
 sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2" }
 "#;
 
-    const VALID_MANIFEST: &str =
-        "id = \"demo\"\nversion = \"0.1.0\"\nside = \"server\"\n\n[native]\ngame = \"26.3\"\n";
+    const VALID_CARGO_LOCK: &str = r#"version = 4
+
+[[package]]
+name = "sunrise-plugin-sdk"
+version = "8.1.2"
+"#;
+
+    const VALID_LICENSE: &str = "MIT License\n\nCopyright (c) 2026 Sunrise Plugin Authors\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction.\n";
+
+    const VALID_README: &str = "# Demo\n\nThis plugin is a clean-room implementation and contains zero upstream Java code.\n";
+
+    const VALID_MANIFEST: &str = "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nside = \"server\"\napi = \"0.2\"\nlicense = \"MIT\"\ncapabilities = [\"registries\"]\n\n[native]\ngame = \"26.3\"\nsunrise = \"72f9a5b6c515ff687ef9df646bb2b897d59b4f8c\"\n";
+
+    const VALID_SOURCE: &str = "#![forbid(unsafe_code)]\nfn on_disable() {}\n";
+
+    fn write_valid_fixture(temp: &TempDir) {
+        fs::write(temp.path().join("Cargo.toml"), VALID_CARGO_TOML).unwrap_or_default();
+        fs::write(temp.path().join("Cargo.lock"), VALID_CARGO_LOCK).unwrap_or_default();
+        fs::write(temp.path().join("LICENSE"), VALID_LICENSE).unwrap_or_default();
+        fs::write(temp.path().join("README.md"), VALID_README).unwrap_or_default();
+        fs::write(temp.path().join("sunrise-mod.toml"), VALID_MANIFEST).unwrap_or_default();
+        fs::write(temp.path().join("src/lib.rs"), VALID_SOURCE).unwrap_or_default();
+    }
+
+    fn assert_plugin_check_fails(label: &str, check_name: &str, mutate: impl FnOnce(&Path)) {
+        let temp = TempDir::new(label);
+        write_valid_fixture(&temp);
+        mutate(temp.path());
+        let report = run_doctor(Some(temp.path()));
+        assert!(!report.ok, "{label}: report should fail: {report:?}");
+        let item = report
+            .checks
+            .iter()
+            .find(|check| check.name == check_name)
+            .unwrap_or_else(|| panic!("missing check {check_name}: {report:?}"));
+        assert!(
+            !item.passed,
+            "{label}: {} should fail: {}",
+            item.name, item.detail
+        );
+    }
 
     #[test]
     fn rustc_version_parser_enforces_minimum_1_88() {
@@ -277,16 +259,7 @@ sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", t
     #[test]
     fn doctor_plugin_checks_pass_for_valid_project() {
         let temp = TempDir::new("valid");
-        fs::write(temp.path().join("Cargo.toml"), VALID_CARGO_TOML).unwrap_or_default();
-        fs::write(temp.path().join("Cargo.lock"), "version = 4\n").unwrap_or_default();
-        fs::write(temp.path().join("LICENSE"), "MIT\n").unwrap_or_default();
-        fs::create_dir_all(temp.path().join("src")).unwrap_or_default();
-        fs::write(
-            temp.path().join("src").join("lib.rs"),
-            "#![forbid(unsafe_code)]\n",
-        )
-        .unwrap_or_default();
-        fs::write(temp.path().join("sunrise-mod.toml"), VALID_MANIFEST).unwrap_or_default();
+        write_valid_fixture(&temp);
         let report = run_doctor(Some(temp.path()));
         let plugin_names: Vec<&str> = report
             .checks
@@ -297,17 +270,15 @@ sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", t
         assert_eq!(
             plugin_names,
             vec![
-                "cargo_toml",
-                "cdylib_crate_type",
-                "manifest",
+                "manifest_schema",
                 "native_section",
                 "sdk_pin",
-                "license",
                 "cargo_lock",
-                "forbid_unsafe_code",
+                "license",
+                "readme_clean_room",
                 "rust_version",
-                "blocking_tick_calls",
-                "lifecycle_unwrap_expect"
+                "cdylib_crate_type",
+                "rust_analysis"
             ]
         );
         for check in report
@@ -324,47 +295,40 @@ sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", t
     }
 
     #[test]
-    fn doctor_plugin_checks_flag_missing_files_bad_cdylib_wrong_sdk_and_bad_manifest() {
-        let temp = TempDir::new("invalid");
-        fs::write(
-            temp.path().join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lib]\ncrate-type = [\"rlib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { path = \"../sdk\", version = \"8.1.2\" }\n",
-        )
-        .unwrap_or_default();
-        fs::write(
-            temp.path().join("sunrise-mod.toml"),
-            "id = \"demo\"\nversion = \"0.1.0\"\nside = \"client\"\n",
-        )
-        .unwrap_or_default();
-        let report = run_doctor(Some(temp.path()));
-        let failed: Vec<&str> = report
-            .checks
-            .iter()
-            .filter(|check| !check.passed)
-            .map(|check| check.name.as_str())
-            .collect();
-        assert!(failed.contains(&"cargo_lock"), "failed: {failed:?}");
-        assert!(failed.contains(&"cdylib_crate_type"), "failed: {failed:?}");
-        assert!(failed.contains(&"sdk_pin"), "failed: {failed:?}");
-        assert!(failed.contains(&"manifest"), "failed: {failed:?}");
-        assert!(failed.contains(&"license"), "failed: {failed:?}");
-        assert!(failed.contains(&"native_section"), "failed: {failed:?}");
-        assert!(!report.ok);
-        let sdk = report
-            .checks
-            .iter()
-            .find(|check| check.name == "sdk_pin")
-            .unwrap_or_else(|| panic!("missing sdk_pin"));
-        assert!(sdk.detail.contains("path"), "detail: {}", sdk.detail);
-        let manifest = report
-            .checks
-            .iter()
-            .find(|check| check.name == "manifest")
-            .unwrap_or_else(|| panic!("missing manifest"));
-        assert!(
-            manifest.detail.contains("side must be \"server\""),
-            "detail: {}",
-            manifest.detail
-        );
+    fn doctor_plugin_checks_fail_for_zero_false_green_cases() {
+        assert_plugin_check_fails("empty-license", "license", |root| {
+            fs::write(root.join("LICENSE"), " \n").unwrap_or_default();
+        });
+        assert_plugin_check_fails("missing-readme", "readme_clean_room", |root| {
+            fs::remove_file(root.join("README.md")).unwrap_or_default();
+        });
+        assert_plugin_check_fails("path-dep", "sdk_pin", |root| {
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { path = \"../sdk\", version = \"8.1.2\" }\n",
+            )
+            .unwrap_or_default();
+        });
+        assert_plugin_check_fails("wrong-native", "native_section", |root| {
+            fs::write(
+                root.join("sunrise-mod.toml"),
+                "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nside = \"server\"\napi = \"0.2\"\nlicense = \"MIT\"\ncapabilities = [\"registries\"]\n\n[native]\ngame = \"26.3\"\nsunrise = \"not-a-full-revision\"\n",
+            )
+            .unwrap_or_default();
+        });
+        assert_plugin_check_fails("lifecycle", "rust_analysis", |root| {
+            fs::write(
+                root.join("src/lib.rs"),
+                "#![forbid(unsafe_code)]\nfn on_enable() {\n    let _ = Some(1).unwrap();\n    let _ = std::fs::read_to_string(\"state.txt\");\n}\n",
+            )
+            .unwrap_or_default();
+        });
+        assert_plugin_check_fails("rlib", "cdylib_crate_type", |root| {
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n\n[lib]\ncrate-type = [\"rlib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { git = \"https://github.com/darkliro/sunrise-plugin-sdk\", tag = \"v8.1.2\" }\n",
+            )
+            .unwrap_or_default();
+        });
     }
 }

@@ -5,11 +5,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+
+pub use crate::contracts::{
+    Action, HarnessSpec, PermExpectation, SimCase, SimCaseResult, SimResult,
+};
+use crate::sim_harness::{OUTPUT_MARKER, render_harness_cargo_toml, render_harness_main};
 
 const DEFAULT_ACTIONS: &str = "join TestPlayer; tick 5; quit TestPlayer";
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
-const OUTPUT_MARKER: &str = "__SUNRISE_SIM__";
+const DEFAULT_CASE_NAME: &str = "default";
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -31,125 +36,161 @@ impl SimHostMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Action {
-    Join(String),
-    Command {
-        player: String,
-        command: String,
-    },
-    ConsoleCommand(String),
-    Op(String),
-    Perm {
-        player: String,
-        permission: String,
-    },
-    Teleport {
-        player: String,
-        x: f64,
-        y: f64,
-        z: f64,
-        world: String,
-    },
-    Place {
-        player: String,
-        x: i32,
-        y: i32,
-        z: i32,
-        material: String,
-        world: String,
-    },
-    Break {
-        player: String,
-        x: i32,
-        y: i32,
-        z: i32,
-        world: String,
-    },
-    AssertBlock {
-        x: i32,
-        y: i32,
-        z: i32,
-        material: String,
-        world: String,
-    },
-    Tick(u64),
-    Reload,
-    CrashRestart,
-    AssertMessage(String),
-    AssertNoMessage(String),
-    Quit(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandOutcome {
-    pub player: String,
-    pub command: String,
-    pub ok: bool,
-    pub result: String,
-    pub messages: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SimResult {
-    pub enabled: bool,
-    pub disabled: bool,
-    pub actions_executed: usize,
-    pub ticks_advanced: u64,
-    pub command_results: Vec<CommandOutcome>,
-    pub errors: Vec<String>,
-    #[serde(default)]
-    pub bridge_strict_mode: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SimScenario {
     pub plugin_type: Option<String>,
-    pub actions: Vec<String>,
+    pub actions: Option<Vec<String>>,
     pub host: Option<String>,
     pub timeout_secs: Option<u64>,
+    pub cases: Option<Vec<SimCase>>,
 }
 
 pub fn parse_sim_scenario(content: &str) -> Result<SimScenario, String> {
     let scenario: SimScenario =
         toml::from_str(content).map_err(|err| format!("invalid sim scenario TOML: {err}"))?;
-    if scenario.actions.is_empty() {
-        return Err("sim scenario must define at least one action".to_owned());
-    }
-    if scenario
-        .actions
-        .iter()
-        .any(|action| action.trim().is_empty())
-    {
-        return Err("sim scenario actions must not be empty".to_owned());
-    }
-    if let Some(host) = scenario.host.as_deref() {
-        SimHostMode::parse(host)?;
-    }
-    if scenario.timeout_secs == Some(0) {
-        return Err("sim scenario timeout_secs must be greater than 0".to_owned());
+    match (&scenario.actions, &scenario.cases) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "sim scenario must define either `actions` or `cases`, not both".to_owned(),
+            );
+        }
+        (None, None) => {
+            return Err("sim scenario must define at least one action".to_owned());
+        }
+        (Some(actions), None) => {
+            validate_scenario_actions(actions, "sim scenario")?;
+            validate_host_and_timeout(
+                "sim scenario",
+                scenario.host.as_deref(),
+                scenario.timeout_secs,
+            )?;
+        }
+        (None, Some(cases)) => {
+            if cases.is_empty() {
+                return Err("sim scenario must define at least one case".to_owned());
+            }
+            for case in cases {
+                if case.name.trim().is_empty() {
+                    return Err("sim case name must not be empty".to_owned());
+                }
+                let scope = format!("sim case '{}'", case.name);
+                validate_scenario_actions(&case.actions, &scope)?;
+                validate_host_and_timeout(&scope, case.host.as_deref(), case.timeout_secs)?;
+            }
+            validate_host_and_timeout(
+                "sim scenario",
+                scenario.host.as_deref(),
+                scenario.timeout_secs,
+            )?;
+        }
     }
     Ok(scenario)
+}
+
+fn validate_scenario_actions(actions: &[String], scope: &str) -> Result<(), String> {
+    if actions.is_empty() {
+        return Err(format!("{scope} must define at least one action"));
+    }
+    if actions.iter().any(|action| action.trim().is_empty()) {
+        return Err(format!("{scope} actions must not be empty"));
+    }
+    Ok(())
+}
+
+fn validate_host_and_timeout(
+    scope: &str,
+    host: Option<&str>,
+    timeout_secs: Option<u64>,
+) -> Result<(), String> {
+    if let Some(host) = host {
+        SimHostMode::parse(host)?;
+    }
+    if timeout_secs == Some(0) {
+        return Err(format!("{scope} timeout_secs must be greater than 0"));
+    }
+    Ok(())
+}
+
+fn resolve_cases(scenario: &SimScenario) -> Result<Vec<SimCase>, String> {
+    match (&scenario.actions, &scenario.cases) {
+        (Some(actions), None) => Ok(vec![SimCase {
+            name: DEFAULT_CASE_NAME.to_owned(),
+            actions: actions.clone(),
+            host: scenario.host.clone(),
+            timeout_secs: scenario.timeout_secs,
+        }]),
+        (None, Some(cases)) if !cases.is_empty() => Ok(cases
+            .iter()
+            .map(|case| SimCase {
+                name: case.name.clone(),
+                actions: case.actions.clone(),
+                host: case.host.clone().or_else(|| scenario.host.clone()),
+                timeout_secs: case.timeout_secs.or(scenario.timeout_secs),
+            })
+            .collect()),
+        (Some(_), Some(_)) => {
+            Err("sim scenario must define either `actions` or `cases`, not both".to_owned())
+        }
+        _ => Err("sim scenario must define at least one action".to_owned()),
+    }
 }
 
 pub fn run_sim_scenario(plugin_dir: &Path, scenario_path: &Path) -> Result<SimResult, String> {
     let content = fs::read_to_string(scenario_path)
         .map_err(|err| format!("failed to read {}: {err}", scenario_path.display()))?;
     let scenario = parse_sim_scenario(&content)?;
-    let script = scenario.actions.join("; ");
-    let host_mode = match scenario.host.as_deref() {
-        Some(host) => SimHostMode::parse(host)?,
-        None => SimHostMode::Live,
-    };
-    let timeout_secs = scenario.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
-    sim_plugin_with_options(
-        plugin_dir,
-        scenario.plugin_type.as_deref(),
-        Some(&script),
-        host_mode,
-        timeout_secs,
-    )
+    let cases = resolve_cases(&scenario)?;
+    let mut case_results = Vec::with_capacity(cases.len());
+    for case in cases {
+        let host_mode = match case.host.as_deref() {
+            Some(host) => SimHostMode::parse(host)?,
+            None => SimHostMode::Live,
+        };
+        let timeout_secs = case.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
+        let script = case.actions.join("; ");
+        let result = run_sim_case(
+            plugin_dir,
+            scenario.plugin_type.as_deref(),
+            &case.name,
+            &script,
+            host_mode,
+            timeout_secs,
+        )?;
+        case_results.push(result);
+    }
+    Ok(aggregate_case_results(case_results))
+}
+
+fn aggregate_case_results(cases: Vec<SimCaseResult>) -> SimResult {
+    let enabled = !cases.is_empty() && cases.iter().all(|case| case.enabled);
+    let disabled = !cases.is_empty() && cases.iter().all(|case| case.disabled);
+    let actions_executed = cases.iter().map(|case| case.actions_executed).sum();
+    let ticks_advanced = cases.iter().map(|case| case.ticks_advanced).sum();
+    let command_results = cases
+        .iter()
+        .flat_map(|case| case.command_results.iter().cloned())
+        .collect();
+    let errors = cases
+        .iter()
+        .flat_map(|case| case.errors.iter().cloned())
+        .collect();
+    let error_frames = cases
+        .iter()
+        .flat_map(|case| case.error_frames.iter().cloned())
+        .collect();
+    let bridge_strict_mode = cases.iter().any(|case| case.bridge_strict_mode);
+    SimResult {
+        enabled,
+        disabled,
+        actions_executed,
+        ticks_advanced,
+        command_results,
+        errors,
+        error_frames,
+        bridge_strict_mode,
+        cases,
+    }
 }
 
 struct TempDir {
@@ -215,6 +256,26 @@ fn sim_plugin_with_options(
     host_mode: SimHostMode,
     timeout_secs: u64,
 ) -> Result<SimResult, String> {
+    let script = actions.unwrap_or(DEFAULT_ACTIONS);
+    let case = run_sim_case(
+        plugin_dir,
+        plugin_type,
+        DEFAULT_CASE_NAME,
+        script,
+        host_mode,
+        timeout_secs,
+    )?;
+    Ok(aggregate_case_results(vec![case]))
+}
+
+fn run_sim_case(
+    plugin_dir: &Path,
+    plugin_type: Option<&str>,
+    case_name: &str,
+    script: &str,
+    host_mode: SimHostMode,
+    timeout_secs: u64,
+) -> Result<SimCaseResult, String> {
     if timeout_secs == 0 {
         return Err("sim timeout_secs must be greater than 0".to_owned());
     }
@@ -241,14 +302,19 @@ fn sim_plugin_with_options(
         None => detect_plugin_struct(&plugin_dir)?,
     };
 
-    let script = actions.unwrap_or(DEFAULT_ACTIONS);
     let parsed = parse_actions(script)?;
 
     let harness = TempDir::new()?;
     fs::create_dir_all(harness.path().join("src"))
         .map_err(|err| format!("failed to create harness src: {err}"))?;
     let cargo = render_harness_cargo_toml(&crate_name, &crate_ident, &plugin_dir, &sdk_dependency);
-    let main_rs = render_harness_main_with_host(&crate_ident, &struct_name, &parsed, host_mode);
+    let main_rs = render_harness_main(&HarnessSpec {
+        crate_ident: &crate_ident,
+        struct_name: &struct_name,
+        case_name,
+        actions: &parsed,
+        bridge_strict: matches!(host_mode, SimHostMode::BridgeStrict),
+    });
     fs::write(harness.path().join("Cargo.toml"), cargo)
         .map_err(|err| format!("failed to write harness Cargo.toml: {err}"))?;
     fs::write(harness.path().join("src").join("main.rs"), main_rs)
@@ -267,8 +333,9 @@ fn sim_plugin_with_options(
                 stderr.trim()
             )
         })?;
-    let mut result = serde_json::from_str::<SimResult>(json_line)
+    let mut result = serde_json::from_str::<SimCaseResult>(json_line)
         .map_err(|err| format!("failed to parse sim harness output: {err}"))?;
+    result.name = case_name.to_owned();
     result.bridge_strict_mode = matches!(host_mode, SimHostMode::BridgeStrict);
     Ok(result)
 }
@@ -388,16 +455,35 @@ pub fn parse_actions(script: &str) -> Result<Vec<Action>, String> {
                 let player = single_token(rest, statement)?;
                 actions.push(Action::Op(player.to_owned()));
             }
-            "perm" => {
+            "perm" | "grant_perm" => {
+                let (player, permission) = perm_args(rest, keyword, statement)?;
+                actions.push(Action::GrantPerm { player, permission });
+            }
+            "deny_perm" => {
+                let (player, permission) = perm_args(rest, keyword, statement)?;
+                actions.push(Action::DenyPerm { player, permission });
+            }
+            "assert_perm" => {
                 let tokens: Vec<&str> = rest.split_whitespace().collect();
-                if tokens.len() != 2 {
+                if tokens.len() != 3 {
                     return Err(format!(
-                        "perm action requires `<player> <permission>`: '{statement}'"
+                        "assert_perm action requires `<player> <permission> <true|false|undefined>`: '{statement}'"
                     ));
                 }
-                actions.push(Action::Perm {
+                let expected = match tokens[2] {
+                    "true" => PermExpectation::True,
+                    "false" => PermExpectation::False,
+                    "undefined" => PermExpectation::Undefined,
+                    other => {
+                        return Err(format!(
+                            "invalid assert_perm expectation '{other}' in action '{statement}'; expected true, false, or undefined"
+                        ));
+                    }
+                };
+                actions.push(Action::AssertPerm {
                     player: tokens[0].to_owned(),
                     permission: tokens[1].to_owned(),
+                    expected,
                 });
             }
             "tp" => {
@@ -477,6 +563,88 @@ pub fn parse_actions(script: &str) -> Result<Vec<Action>, String> {
                     world: world.to_owned(),
                 });
             }
+            "spawn_entity" => {
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() != 4 && tokens.len() != 5 {
+                    return Err(format!(
+                        "spawn_entity action requires `<x> <y> <z> <entity_type> [world]`: '{statement}'"
+                    ));
+                }
+                let x = parse_decimal(tokens[0], statement)?;
+                let y = parse_decimal(tokens[1], statement)?;
+                let z = parse_decimal(tokens[2], statement)?;
+                let world = tokens.get(4).copied().unwrap_or("world");
+                actions.push(Action::SpawnEntity {
+                    x,
+                    y,
+                    z,
+                    entity_type: tokens[3].to_owned(),
+                    world: world.to_owned(),
+                });
+            }
+            "open_container" => {
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() != 5 && tokens.len() != 6 {
+                    return Err(format!(
+                        "open_container action requires `<player> <x> <y> <z> <kind> [world]`: '{statement}'"
+                    ));
+                }
+                let x = parse_coordinate(tokens[1], statement)?;
+                let y = parse_coordinate(tokens[2], statement)?;
+                let z = parse_coordinate(tokens[3], statement)?;
+                let world = tokens.get(5).copied().unwrap_or("world");
+                actions.push(Action::OpenContainer {
+                    player: tokens[0].to_owned(),
+                    x,
+                    y,
+                    z,
+                    kind: tokens[4].to_owned(),
+                    world: world.to_owned(),
+                });
+            }
+            "give_item" => {
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() != 3 {
+                    return Err(format!(
+                        "give_item action requires `<player> <material> <count>`: '{statement}'"
+                    ));
+                }
+                let count = parse_count(tokens[2], "give_item", statement)?;
+                actions.push(Action::GiveItem {
+                    player: tokens[0].to_owned(),
+                    material: tokens[1].to_owned(),
+                    count,
+                });
+            }
+            "assert_inventory" => {
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() != 3 {
+                    return Err(format!(
+                        "assert_inventory action requires `<player> <material> <count>`: '{statement}'"
+                    ));
+                }
+                let count = parse_count(tokens[2], "assert_inventory", statement)?;
+                actions.push(Action::AssertInventory {
+                    player: tokens[0].to_owned(),
+                    material: tokens[1].to_owned(),
+                    count,
+                });
+            }
+            "assert_entity_count" => {
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() != 2 && tokens.len() != 3 {
+                    return Err(format!(
+                        "assert_entity_count action requires `<entity_type> <count> [world]`: '{statement}'"
+                    ));
+                }
+                let count = parse_count(tokens[1], "assert_entity_count", statement)?;
+                let world = tokens.get(2).copied().unwrap_or("*");
+                actions.push(Action::AssertEntityCount {
+                    entity_type: tokens[0].to_owned(),
+                    count,
+                    world: world.to_owned(),
+                });
+            }
             "reload" => {
                 if !rest.is_empty() {
                     return Err(format!("reload action takes no arguments: '{statement}'"));
@@ -531,6 +699,16 @@ fn single_token<'a>(rest: &'a str, statement: &str) -> Result<&'a str, String> {
     Ok(token)
 }
 
+fn perm_args(rest: &str, keyword: &str, statement: &str) -> Result<(String, String), String> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.len() != 2 {
+        return Err(format!(
+            "{keyword} action requires `<player> <permission>`: '{statement}'"
+        ));
+    }
+    Ok((tokens[0].to_owned(), tokens[1].to_owned()))
+}
+
 fn parse_coordinate(token: &str, statement: &str) -> Result<i32, String> {
     token
         .parse::<i32>()
@@ -547,6 +725,12 @@ fn parse_decimal(token: &str, statement: &str) -> Result<f64, String> {
         ));
     }
     Ok(value)
+}
+
+fn parse_count(token: &str, kind: &str, statement: &str) -> Result<u32, String> {
+    token
+        .parse::<u32>()
+        .map_err(|_| format!("invalid {kind} count '{token}' in action '{statement}'"))
 }
 
 pub fn detect_plugin_struct(plugin_dir: &Path) -> Result<String, String> {
@@ -724,939 +908,10 @@ pub fn sdk_dependency_from_cargo_toml(content: &str, plugin_dir: &Path) -> Resul
     Ok(dependency.to_string())
 }
 
-pub fn render_harness_cargo_toml(
-    crate_name: &str,
-    crate_ident: &str,
-    plugin_dir: &Path,
-    sdk_dependency: &str,
-) -> String {
-    let path = escape_toml_string(&plugin_dir.display().to_string());
-    let package = escape_toml_string(crate_name);
-    format!(
-        "[package]\n\
-name = \"sunrise-plugin-sim-harness\"\n\
-version = \"0.1.0\"\n\
-edition = \"2024\"\n\
-publish = false\n\
-\n\
-[[bin]]\n\
-name = \"sim-harness\"\n\
-path = \"src/main.rs\"\n\
-\n\
-[workspace]\n\
-\n\
-[dependencies]\n\
-{crate_ident} = {{ package = \"{package}\", path = \"{path}\" }}\n\
-sunrise-plugin-sdk = {sdk_dependency}\n"
-    )
-}
-
-fn escape_toml_string(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-#[cfg(test)]
-pub fn render_harness_main(crate_ident: &str, struct_name: &str, actions: &[Action]) -> String {
-    render_harness_main_with_host(crate_ident, struct_name, actions, SimHostMode::Live)
-}
-
-pub fn render_harness_main_with_host(
-    crate_ident: &str,
-    struct_name: &str,
-    actions: &[Action],
-    host_mode: SimHostMode,
-) -> String {
-    let mut actions_src = String::new();
-    for action in actions {
-        let (kind, first, second) = match action {
-            Action::Join(player) => ("join", player.clone(), String::new()),
-            Action::Command { player, command } => ("cmd", player.clone(), command.clone()),
-            Action::ConsoleCommand(command) => ("console_cmd", command.clone(), String::new()),
-            Action::Op(player) => ("op", player.clone(), String::new()),
-            Action::Perm { player, permission } => ("perm", player.clone(), permission.clone()),
-            Action::Teleport {
-                player,
-                x,
-                y,
-                z,
-                world,
-            } => ("tp", player.clone(), format!("{x} {y} {z} {world}")),
-            Action::Place {
-                player,
-                x,
-                y,
-                z,
-                material,
-                world,
-            } => (
-                "place",
-                player.clone(),
-                format!("{x} {y} {z} {material} {world}"),
-            ),
-            Action::Break {
-                player,
-                x,
-                y,
-                z,
-                world,
-            } => ("break", player.clone(), format!("{x} {y} {z} {world}")),
-            Action::AssertBlock {
-                x,
-                y,
-                z,
-                material,
-                world,
-            } => (
-                "assert_block",
-                String::new(),
-                format!("{x} {y} {z} {material} {world}"),
-            ),
-            Action::Tick(count) => ("tick", count.to_string(), String::new()),
-            Action::Reload => ("reload", String::new(), String::new()),
-            Action::CrashRestart => ("crash_restart", String::new(), String::new()),
-            Action::AssertMessage(substring) => ("assert_msg", substring.clone(), String::new()),
-            Action::AssertNoMessage(substring) => {
-                ("assert_no_msg", substring.clone(), String::new())
-            }
-            Action::Quit(player) => ("quit", player.clone(), String::new()),
-        };
-        actions_src.push_str("    (");
-        actions_src.push_str(&rust_string_literal(kind));
-        actions_src.push_str(", ");
-        actions_src.push_str(&rust_string_literal(&first));
-        actions_src.push_str(", ");
-        actions_src.push_str(&rust_string_literal(&second));
-        actions_src.push_str("),\n");
-    }
-    let strict = matches!(host_mode, SimHostMode::BridgeStrict);
-    HARNESS_TEMPLATE
-        .replace("__CRATE__", crate_ident)
-        .replace("__STRUCT__", struct_name)
-        .replace("__ACTIONS__", &actions_src)
-        .replace("__OUTPUT_MARKER__", OUTPUT_MARKER)
-        .replace("__BRIDGE_STRICT__", if strict { "true" } else { "false" })
-}
-
-fn rust_string_literal(value: &str) -> String {
-    let mut out = String::from("\"");
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
-            ch if ch.is_control() => out.push_str(&format!("\\u{{{:x}}}", ch as u32)),
-            ch => out.push(ch),
-        }
-    }
-    out.push('"');
-    out
-}
-
-const HARNESS_TEMPLATE: &str = r#"#![forbid(unsafe_code)]
-
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
-
-use sunrise_plugin_sdk::prelude::*;
-use __CRATE__::__STRUCT__;
-
-const BRIDGE_STRICT: bool = __BRIDGE_STRICT__;
-
-const ACTIONS: &[(&str, &str, &str)] = &[
-__ACTIONS__];
-
-#[derive(Clone, Default)]
-struct SimPermissionProvider {
-    overrides: Arc<Mutex<BTreeMap<(PlayerId, String), bool>>>,
-}
-
-impl SimPermissionProvider {
-    fn grant(&self, player: PlayerId, node: &str) {
-        let mut overrides = self
-            .overrides
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        overrides.insert((player, node.to_owned()), true);
-    }
-}
-
-impl PermissionProvider for SimPermissionProvider {
-    fn check_permission(&self, player: PlayerId, node: &str) -> Tristate {
-        let overrides = self
-            .overrides
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match overrides.get(&(player, node.to_owned())) {
-            Some(true) => Tristate::True,
-            Some(false) => Tristate::False,
-            None => Tristate::True,
-        }
-    }
-}
-
-fn record_capability_gap(gaps: &mut Vec<String>, name: &str, present: bool) {
-    if present {
-        gaps.push(format!(
-            "bridge-strict: host exposes optional capability '{name}' but sunrise-sdk-bridge ActiveBridgeContext returns None"
-        ));
-    }
-}
-
-fn bridge_strict_capability_gaps(host: &mut LiveServerHost) -> Vec<String> {
-    let mut gaps = Vec::new();
-    record_capability_gap(
-        &mut gaps,
-        "batch",
-        ServerContext::batch_host(host).is_some(),
-    );
-    record_capability_gap(
-        &mut gaps,
-        "chunk_world",
-        ServerContext::chunk_world_host(host).is_some(),
-    );
-    record_capability_gap(
-        &mut gaps,
-        "display",
-        ServerContext::display_host(host).is_some(),
-    );
-    record_capability_gap(
-        &mut gaps,
-        "inventory_tx",
-        ServerContext::inventory_tx_host(host).is_some(),
-    );
-    record_capability_gap(
-        &mut gaps,
-        "network",
-        ServerContext::network_host(host).is_some(),
-    );
-    record_capability_gap(
-        &mut gaps,
-        "custom_entity",
-        ServerContext::custom_entity_host(host).is_some(),
-    );
-    record_capability_gap(
-        &mut gaps,
-        "effect",
-        ServerContext::effect_host(host).is_some(),
-    );
-    record_capability_gap(
-        &mut gaps,
-        "hologram",
-        ServerContext::hologram_host(host).is_some(),
-    );
-    record_capability_gap(
-        &mut gaps,
-        "advancement",
-        ServerContext::advancement_host(host).is_some(),
-    );
-    record_capability_gap(
-        &mut gaps,
-        "loot",
-        ServerContext::loot_host(host).is_some(),
-    );
-    record_capability_gap(
-        &mut gaps,
-        "enchantment",
-        ServerContext::enchantment_host(host).is_some(),
-    );
-    gaps
-}
-
-fn dispatch_command(
-    host: &mut LiveServerHost,
-    actor: &CommandActor,
-    player_label: &str,
-    command: &str,
-    errors: &mut Vec<String>,
-    captured_messages: &mut Vec<String>,
-    command_results: &mut Vec<String>,
-) {
-    let mut sink = VecMessageSink::new();
-    let mut dispatcher = std::mem::take(host.commands_mut());
-    let outcome = dispatcher.dispatch(actor, host, command, &mut sink);
-    *host.commands_mut() = dispatcher;
-    let (ok, result) = match outcome {
-        Ok(CommandResult::Ok(message)) => (true, message.unwrap_or_else(|| "ok".to_owned())),
-        Ok(CommandResult::Denied(message)) => (false, format!("denied: {message}")),
-        Ok(CommandResult::Usage(message)) => (false, format!("usage: {message}")),
-        Ok(CommandResult::Error(message)) => (false, format!("error: {message}")),
-        Ok(_) => (false, "error: unexpected command result".to_owned()),
-        Err(err) => {
-            errors.push(format!("cmd '{command}' failed: {err}"));
-            (false, err.to_string())
-        }
-    };
-    if !ok {
-        errors.push(format!(
-            "cmd '{command}' for '{player_label}' failed: {result}"
-        ));
-    }
-    let messages: Vec<String> = sink.messages().to_vec();
-    captured_messages.extend(messages.iter().cloned());
-    command_results.push(command_entry(player_label, command, ok, &result, &messages));
-}
-
-fn json_escape(value: &str) -> String {
-    let mut out = String::new();
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if ch.is_control() => out.push_str(&format!("\\u{{{:x}}}", ch as u32)),
-            ch => out.push(ch),
-        }
-    }
-    out
-}
-
-fn command_entry(player: &str, command: &str, ok: bool, result: &str, messages: &[String]) -> String {
-    let rendered_messages: Vec<String> = messages
-        .iter()
-        .map(|message| format!("\"{}\"", json_escape(message)))
-        .collect();
-    format!(
-        "{{\"player\":\"{}\",\"command\":\"{}\",\"ok\":{ok},\"result\":\"{}\",\"messages\":[{}]}}",
-        json_escape(player),
-        json_escape(command),
-        json_escape(result),
-        rendered_messages.join(",")
-    )
-}
-
-fn parse_coord(kind: &str, axis: &str, token: &str) -> Result<i32, String> {
-    token
-        .parse::<i32>()
-        .map_err(|_| format!("invalid {kind} {axis} coordinate '{token}'"))
-}
-
-fn parse_place_args(second: &str) -> Result<(BlockPos, String, String), String> {
-    let parts: Vec<&str> = second.split_whitespace().collect();
-    let [x, y, z, material, world] = parts.as_slice() else {
-        return Err(format!("malformed place action '{second}'"));
-    };
-    let pos = BlockPos::new(
-        parse_coord("place", "x", x)?,
-        parse_coord("place", "y", y)?,
-        parse_coord("place", "z", z)?,
-    );
-    Ok((pos, (*material).to_owned(), (*world).to_owned()))
-}
-
-fn parse_break_args(second: &str) -> Result<(BlockPos, String), String> {
-    let parts: Vec<&str> = second.split_whitespace().collect();
-    let [x, y, z, world] = parts.as_slice() else {
-        return Err(format!("malformed break action '{second}'"));
-    };
-    let pos = BlockPos::new(
-        parse_coord("break", "x", x)?,
-        parse_coord("break", "y", y)?,
-        parse_coord("break", "z", z)?,
-    );
-    Ok((pos, (*world).to_owned()))
-}
-
-fn parse_decimal(kind: &str, axis: &str, token: &str) -> Result<f64, String> {
-    let value = token
-        .parse::<f64>()
-        .map_err(|_| format!("invalid {kind} {axis} coordinate '{token}'"))?;
-    if !value.is_finite() {
-        return Err(format!("invalid {kind} {axis} coordinate '{token}'"));
-    }
-    Ok(value)
-}
-
-fn parse_tp_args(second: &str) -> Result<(f64, f64, f64, String), String> {
-    let parts: Vec<&str> = second.split_whitespace().collect();
-    let [x, y, z, world] = parts.as_slice() else {
-        return Err(format!("malformed tp action '{second}'"));
-    };
-    Ok((
-        parse_decimal("tp", "x", x)?,
-        parse_decimal("tp", "y", y)?,
-        parse_decimal("tp", "z", z)?,
-        (*world).to_owned(),
-    ))
-}
-
-fn parse_assert_block_args(second: &str) -> Result<(BlockPos, String, String), String> {
-    let parts: Vec<&str> = second.split_whitespace().collect();
-    let [x, y, z, material, world] = parts.as_slice() else {
-        return Err(format!("malformed assert_block action '{second}'"));
-    };
-    let pos = BlockPos::new(
-        parse_coord("assert_block", "x", x)?,
-        parse_coord("assert_block", "y", y)?,
-        parse_coord("assert_block", "z", z)?,
-    );
-    Ok((pos, (*material).to_owned(), (*world).to_owned()))
-}
-
-fn ensure_world(host: &mut LiveServerHost, name: &str) -> Result<WorldId, String> {
-    let world_id =
-        WorldId::new(name).map_err(|err| format!("invalid world '{name}': {err}"))?;
-    if host.server_mut().mock_world(&world_id).is_none() {
-        host.server_mut()
-            .create_world(&world_id)
-            .map_err(|err| format!("failed to create world '{name}': {err}"))?;
-    }
-    Ok(world_id)
-}
-
-fn world_block(
-    host: &mut LiveServerHost,
-    world_id: &WorldId,
-    pos: BlockPos,
-) -> Result<BlockState, String> {
-    let mut state = BlockState::air();
-    let found = host.server_mut().with_world(world_id, &mut |world| {
-        state = world.get_block(pos);
-    });
-    if found {
-        Ok(state)
-    } else {
-        Err(format!("world '{world_id}' is not loaded"))
-    }
-}
-
-fn set_world_block(
-    host: &mut LiveServerHost,
-    world_id: &WorldId,
-    pos: BlockPos,
-    state: BlockState,
-) -> Result<(), String> {
-    let mut result: Result<(), String> = Ok(());
-    let found = host.server_mut().with_world(world_id, &mut |world| {
-        if let Err(err) = world.set_block(pos, state.clone()) {
-            result = Err(err.to_string());
-        }
-    });
-    if !found {
-        return Err(format!("world '{world_id}' is not loaded"));
-    }
-    result
-}
-
-fn capture_player_messages(
-    host: &LiveServerHost,
-    players: &BTreeMap<String, PlayerId>,
-    out: &mut Vec<String>,
-) {
-    for player_id in players.values() {
-        if let Some(player) = host.server().mock_player(*player_id) {
-            for component in player.sent_components() {
-                out.push(component.to_plain_text());
-            }
-        }
-    }
-    for component in host.server().broadcasts() {
-        out.push(component.to_plain_text());
-    }
-}
-
-fn print_summary(
-    enabled: bool,
-    disabled: bool,
-    actions_executed: usize,
-    ticks_advanced: u64,
-    command_results: &[String],
-    errors: &[String],
-    bridge_strict_mode: bool,
-) {
-    let rendered_errors: Vec<String> = errors
-        .iter()
-        .map(|error| format!("\"{}\"", json_escape(error)))
-        .collect();
-    println!(
-        "__OUTPUT_MARKER__{{\"enabled\":{enabled},\"disabled\":{disabled},\"actions_executed\":{actions_executed},\"ticks_advanced\":{ticks_advanced},\"command_results\":[{}],\"errors\":[{}],\"bridge_strict_mode\":{bridge_strict_mode}}}",
-        command_results.join(","),
-        rendered_errors.join(",")
-    );
-}
-
-fn main() {
-    let mut enabled = false;
-    let mut disabled = false;
-    let mut actions_executed: usize = 0;
-    let mut ticks_advanced: u64 = 0;
-    let mut command_results: Vec<String> = Vec::new();
-    let mut captured_messages: Vec<String> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-
-    let data_dir = std::env::current_dir()
-        .map(|dir| dir.join("sim-data"))
-        .unwrap_or_else(|_| std::path::PathBuf::from("sim-data"));
-    if let Err(err) = std::fs::create_dir_all(&data_dir) {
-        errors.push(format!("failed to create sim data directory: {err}"));
-    }
-    let mut host = LiveServerHost::new();
-    host.server_mut().set_data_dir(data_dir);
-    let permissions = SimPermissionProvider::default();
-    host.server_mut()
-        .set_permission_provider(Box::new(permissions.clone()));
-    let mut manager = PluginManager::new();
-    let plugin = __STRUCT__::default();
-    let mut plugin_name = plugin.meta().name.clone();
-
-    if let Err(err) = manager.register(Box::new(plugin)) {
-        errors.push(format!("register failed: {err}"));
-    } else if let Err(err) = manager.enable_plugin(&plugin_name, &mut host) {
-        errors.push(format!("enable failed: {err}"));
-    } else {
-        enabled = true;
-        if BRIDGE_STRICT {
-            errors.extend(bridge_strict_capability_gaps(&mut host));
-        }
-        match WorldId::new("overworld") {
-            Ok(world_id) => {
-                host.server_mut().add_world(MockWorld::new(world_id.clone()));
-                let mut players: BTreeMap<String, PlayerId> = BTreeMap::new();
-                let mut next_player_id: u128 = 1;
-                let mut now: u64 = 0;
-                for &(kind, first, second) in ACTIONS {
-                    match kind {
-                        "join" => {
-                            let player_id = PlayerId::new(next_player_id);
-                            next_player_id += 1;
-                            let location = Location::at(world_id.clone(), 0.0, 64.0, 0.0);
-                            host.server_mut()
-                                .add_player(MockPlayer::new(player_id, first, location));
-                            players.insert(first.to_owned(), player_id);
-                            let mut event = PlayerJoinEvent {
-                                player: player_id,
-                                join_message: None,
-                            };
-                            if let Err(err) = dispatch_event_observe(&mut host, &mut event) {
-                                errors.push(format!("join '{first}' event failed: {err}"));
-                            }
-                            if let Some(message) = &event.join_message {
-                                captured_messages.push(message.to_plain_text());
-                            }
-                        }
-                        "quit" => {
-                            capture_player_messages(&host, &players, &mut captured_messages);
-                            if let Some(player_id) = players.remove(first) {
-                                let mut event = PlayerQuitEvent {
-                                    player: player_id,
-                                    quit_message: None,
-                                };
-                                if let Err(err) = dispatch_event_observe(&mut host, &mut event) {
-                                    errors.push(format!("quit '{first}' event failed: {err}"));
-                                }
-                                if let Some(message) = &event.quit_message {
-                                    captured_messages.push(message.to_plain_text());
-                                }
-                            } else {
-                                errors.push(format!("quit '{first}': player is not online"));
-                            }
-                        }
-                        "tick" => {
-                            let count: u64 = match first.parse() {
-                                Ok(value) => value,
-                                Err(_) => {
-                                    errors.push(format!("invalid tick count '{first}'"));
-                                    0
-                                }
-                            };
-                            for _ in 0..count {
-                                host.advance_folia(1);
-                                now += 1;
-                                host.tick_scheduler(now);
-                            }
-                            ticks_advanced += count;
-                        }
-                        "cmd" => {
-                            let Some(player_id) = players.get(first).copied() else {
-                                errors.push(format!(
-                                    "cmd for player '{first}': player is not online"
-                                ));
-                                command_results.push(command_entry(
-                                    first,
-                                    second,
-                                    false,
-                                    "player_not_online",
-                                    &[],
-                                ));
-                                actions_executed += 1;
-                                continue;
-                            };
-                            let actor =
-                                CommandActor::player(PlayerRef::new(player_id, first), None);
-                            dispatch_command(
-                                &mut host,
-                                &actor,
-                                first,
-                                second,
-                                &mut errors,
-                                &mut captured_messages,
-                                &mut command_results,
-                            );
-                        }
-                        "console_cmd" => {
-                            let actor = CommandActor::console();
-                            dispatch_command(
-                                &mut host,
-                                &actor,
-                                actor.name(),
-                                first,
-                                &mut errors,
-                                &mut captured_messages,
-                                &mut command_results,
-                            );
-                        }
-                        "op" => {
-                            let Some(player_id) = players.get(first).copied() else {
-                                errors.push(format!(
-                                    "op for player '{first}': player is not online"
-                                ));
-                                actions_executed += 1;
-                                continue;
-                            };
-                            let applied = host.server_mut().with_player(player_id, &mut |player| {
-                                player.set_op(true);
-                            });
-                            if !applied {
-                                errors.push(format!("op for player '{first}' failed"));
-                            }
-                            host.operators_mut().add(player_id);
-                        }
-                        "perm" => {
-                            let Some(player_id) = players.get(first).copied() else {
-                                errors.push(format!(
-                                    "perm for player '{first}': player is not online"
-                                ));
-                                actions_executed += 1;
-                                continue;
-                            };
-                            permissions.grant(player_id, second);
-                        }
-                        "tp" => {
-                            let Some(player_id) = players.get(first).copied() else {
-                                errors.push(format!(
-                                    "tp for player '{first}': player is not online"
-                                ));
-                                actions_executed += 1;
-                                continue;
-                            };
-                            let (x, y, z, world_name) = match parse_tp_args(second) {
-                                Ok(args) => args,
-                                Err(err) => {
-                                    errors.push(err);
-                                    actions_executed += 1;
-                                    continue;
-                                }
-                            };
-                            let world = match ensure_world(&mut host, &world_name) {
-                                Ok(world) => world,
-                                Err(err) => {
-                                    errors.push(err);
-                                    actions_executed += 1;
-                                    continue;
-                                }
-                            };
-                            let mut teleported = false;
-                            let mut tp_error: Option<String> = None;
-                            let found =
-                                host.server_mut()
-                                    .with_player(player_id, &mut |player| {
-                                        teleported = true;
-                                        if let Err(err) = player.teleport(Location::at(
-                                            world.clone(),
-                                            x,
-                                            y,
-                                            z,
-                                        )) {
-                                            tp_error = Some(err.to_string());
-                                        }
-                                    });
-                            if !found || !teleported {
-                                errors.push(format!(
-                                    "tp for player '{first}': player is not online"
-                                ));
-                            } else if let Some(err) = tp_error {
-                                errors.push(format!("tp for player '{first}' failed: {err}"));
-                            }
-                        }
-                        "reload" => match manager.disable_plugin(&plugin_name, &mut host) {
-                            Ok(()) => match manager.enable_plugin(&plugin_name, &mut host) {
-                                Ok(()) => {
-                                    enabled = true;
-                                    disabled = false;
-                                }
-                                Err(err) => {
-                                    enabled = false;
-                                    errors.push(format!("reload enable failed: {err}"));
-                                }
-                            },
-                            Err(err) => {
-                                enabled = false;
-                                errors.push(format!("reload disable failed: {err}"));
-                            }
-                        },
-                        "crash_restart" => {
-                            let previous = std::mem::replace(&mut manager, PluginManager::new());
-                            drop(previous);
-                            PluginManager::cleanup_plugin(&mut host, &plugin_name);
-                            let fresh = __STRUCT__::default();
-                            let fresh_name = fresh.meta().name.clone();
-                            match manager.register(Box::new(fresh)) {
-                                Ok(()) => {
-                                    plugin_name = fresh_name;
-                                    match manager.enable_plugin(&plugin_name, &mut host) {
-                                        Ok(()) => {
-                                            enabled = true;
-                                            disabled = false;
-                                        }
-                                        Err(err) => {
-                                            enabled = false;
-                                            errors.push(format!(
-                                                "crash_restart enable failed: {err}"
-                                            ));
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    enabled = false;
-                                    errors.push(format!("crash_restart register failed: {err}"));
-                                }
-                            }
-                        }
-                        "place" => {
-                            let Some(player_id) = players.get(first).copied() else {
-                                errors.push(format!(
-                                    "place for player '{first}': player is not online"
-                                ));
-                                actions_executed += 1;
-                                continue;
-                            };
-                            let (pos, material, world_name) = match parse_place_args(second) {
-                                Ok(args) => args,
-                                Err(err) => {
-                                    errors.push(err);
-                                    actions_executed += 1;
-                                    continue;
-                                }
-                            };
-                            let world = match ensure_world(&mut host, &world_name) {
-                                Ok(world) => world,
-                                Err(err) => {
-                                    errors.push(err);
-                                    actions_executed += 1;
-                                    continue;
-                                }
-                            };
-                            let material_id = match MaterialId::parse(&material) {
-                                Ok(material) => material,
-                                Err(err) => {
-                                    errors.push(format!(
-                                        "invalid material '{material}' for place: {err}"
-                                    ));
-                                    actions_executed += 1;
-                                    continue;
-                                }
-                            };
-                            let replaced_state = match world_block(&mut host, &world, pos) {
-                                Ok(state) => state,
-                                Err(err) => {
-                                    errors.push(format!("place failed: {err}"));
-                                    actions_executed += 1;
-                                    continue;
-                                }
-                            };
-                            let mut event = BlockPlaceEvent {
-                                pos,
-                                world: world.clone(),
-                                block: BlockState::new(material_id),
-                                replaced_state,
-                                player: player_id,
-                                hand: EquipmentSlot::Hand,
-                                cancelled: false,
-                            };
-                            match dispatch_event(&mut host, &mut event) {
-                                Ok(()) => {
-                                    if !event.cancelled
-                                        && let Err(err) = set_world_block(
-                                            &mut host,
-                                            &world,
-                                            pos,
-                                            event.block.clone(),
-                                        )
-                                    {
-                                        errors.push(format!("place set_block failed: {err}"));
-                                    }
-                                }
-                                Err(err) => {
-                                    errors.push(format!(
-                                        "place at ({}, {}, {}) event failed: {err}",
-                                        pos.x, pos.y, pos.z
-                                    ));
-                                }
-                            }
-                        }
-                        "break" => {
-                            let Some(player_id) = players.get(first).copied() else {
-                                errors.push(format!(
-                                    "break for player '{first}': player is not online"
-                                ));
-                                actions_executed += 1;
-                                continue;
-                            };
-                            let (pos, world_name) = match parse_break_args(second) {
-                                Ok(args) => args,
-                                Err(err) => {
-                                    errors.push(err);
-                                    actions_executed += 1;
-                                    continue;
-                                }
-                            };
-                            let world = match ensure_world(&mut host, &world_name) {
-                                Ok(world) => world,
-                                Err(err) => {
-                                    errors.push(err);
-                                    actions_executed += 1;
-                                    continue;
-                                }
-                            };
-                            let block = match world_block(&mut host, &world, pos) {
-                                Ok(state) => state,
-                                Err(err) => {
-                                    errors.push(format!("break failed: {err}"));
-                                    actions_executed += 1;
-                                    continue;
-                                }
-                            };
-                            let mut event = BlockBreakEvent {
-                                pos,
-                                world: world.clone(),
-                                block,
-                                player: player_id,
-                                drop_items: true,
-                                exp_to_drop: 0,
-                                cancelled: false,
-                            };
-                            match dispatch_event(&mut host, &mut event) {
-                                Ok(()) => {
-                                    if !event.cancelled
-                                        && let Err(err) = set_world_block(
-                                            &mut host,
-                                            &world,
-                                            pos,
-                                            BlockState::air(),
-                                        )
-                                    {
-                                        errors.push(format!("break set_block failed: {err}"));
-                                    }
-                                }
-                                Err(err) => {
-                                    errors.push(format!(
-                                        "break at ({}, {}, {}) event failed: {err}",
-                                        pos.x, pos.y, pos.z
-                                    ));
-                                }
-                            }
-                        }
-                        "assert_block" => {
-                            let (pos, material, world_name) = match parse_assert_block_args(second) {
-                                Ok(args) => args,
-                                Err(err) => {
-                                    errors.push(err);
-                                    actions_executed += 1;
-                                    continue;
-                                }
-                            };
-                            let world = match ensure_world(&mut host, &world_name) {
-                                Ok(world) => world,
-                                Err(err) => {
-                                    errors.push(err);
-                                    actions_executed += 1;
-                                    continue;
-                                }
-                            };
-                            let material_id = match MaterialId::parse(&material) {
-                                Ok(material) => material,
-                                Err(err) => {
-                                    errors.push(format!(
-                                        "invalid material '{material}' for assert_block: {err}"
-                                    ));
-                                    actions_executed += 1;
-                                    continue;
-                                }
-                            };
-                            let actual = match world_block(&mut host, &world, pos) {
-                                Ok(state) => state,
-                                Err(err) => {
-                                    errors.push(format!("assert_block failed: {err}"));
-                                    actions_executed += 1;
-                                    continue;
-                                }
-                            };
-                            if actual.material != material_id {
-                                errors.push(format!(
-                                    "assert_block failed at ({}, {}, {}) in '{world_name}': expected '{material}', found '{}'",
-                                    pos.x, pos.y, pos.z, actual.material
-                                ));
-                            }
-                        }
-                        "assert_msg" => {
-                            capture_player_messages(&host, &players, &mut captured_messages);
-                            let needle = first.to_lowercase();
-                            let matched = captured_messages
-                                .iter()
-                                .any(|message| message.to_lowercase().contains(&needle));
-                            if !matched {
-                                errors.push(format!(
-                                    "assert_msg failed: no captured message contains '{first}'"
-                                ));
-                            }
-                        }
-                        "assert_no_msg" => {
-                            capture_player_messages(&host, &players, &mut captured_messages);
-                            let needle = first.to_lowercase();
-                            if let Some(message) = captured_messages
-                                .iter()
-                                .find(|message| message.to_lowercase().contains(&needle))
-                            {
-                                errors.push(format!(
-                                    "assert_no_msg failed: captured message '{message}' contains '{first}'"
-                                ));
-                            }
-                        }
-                        other => errors.push(format!("unknown action kind '{other}'")),
-                    }
-                    actions_executed += 1;
-                }
-            }
-            Err(err) => errors.push(format!("failed to create overworld: {err}")),
-        }
-    }
-
-    if enabled {
-        match manager.disable_plugin(&plugin_name, &mut host) {
-            Ok(()) => disabled = true,
-            Err(err) => errors.push(format!("disable failed: {err}")),
-        }
-    }
-
-    print_summary(
-        enabled,
-        disabled,
-        actions_executed,
-        ticks_advanced,
-        &command_results,
-        &errors,
-        BRIDGE_STRICT,
-    );
-}
-"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contracts::{CommandOutcome, SimErrorFrame};
 
     #[test]
     fn parse_actions_supports_all_verbs_and_optional_slash() {
@@ -1715,7 +970,7 @@ mod tests {
             vec![
                 Action::ConsoleCommand("/say hello".to_owned()),
                 Action::Op("Alice".to_owned()),
-                Action::Perm {
+                Action::GrantPerm {
                     player: "Alice".to_owned(),
                     permission: "sunrise.admin".to_owned(),
                 },
@@ -1741,6 +996,102 @@ mod tests {
     }
 
     #[test]
+    fn parse_actions_supports_sim_v3_actions() {
+        let actions = parse_actions(
+            "grant_perm Alice demo.use; perm Bob demo.admin; deny_perm Alice demo.use; \
+             assert_perm Alice demo.use true; assert_perm Bob demo.use false; \
+             assert_perm Carol demo.use undefined; \
+             spawn_entity 1.5 64 -2.5 zombie; spawn_entity 0 70 0 cow nether; \
+             open_container Alice 1 65 2 chest; open_container Alice 3 66 4 barrel nether; \
+             give_item Alice diamond 3; assert_inventory Alice diamond 3; \
+             assert_entity_count zombie 1; assert_entity_count cow 2 nether",
+        )
+        .unwrap_or_default();
+        assert_eq!(
+            actions,
+            vec![
+                Action::GrantPerm {
+                    player: "Alice".to_owned(),
+                    permission: "demo.use".to_owned(),
+                },
+                Action::GrantPerm {
+                    player: "Bob".to_owned(),
+                    permission: "demo.admin".to_owned(),
+                },
+                Action::DenyPerm {
+                    player: "Alice".to_owned(),
+                    permission: "demo.use".to_owned(),
+                },
+                Action::AssertPerm {
+                    player: "Alice".to_owned(),
+                    permission: "demo.use".to_owned(),
+                    expected: PermExpectation::True,
+                },
+                Action::AssertPerm {
+                    player: "Bob".to_owned(),
+                    permission: "demo.use".to_owned(),
+                    expected: PermExpectation::False,
+                },
+                Action::AssertPerm {
+                    player: "Carol".to_owned(),
+                    permission: "demo.use".to_owned(),
+                    expected: PermExpectation::Undefined,
+                },
+                Action::SpawnEntity {
+                    x: 1.5,
+                    y: 64.0,
+                    z: -2.5,
+                    entity_type: "zombie".to_owned(),
+                    world: "world".to_owned(),
+                },
+                Action::SpawnEntity {
+                    x: 0.0,
+                    y: 70.0,
+                    z: 0.0,
+                    entity_type: "cow".to_owned(),
+                    world: "nether".to_owned(),
+                },
+                Action::OpenContainer {
+                    player: "Alice".to_owned(),
+                    x: 1,
+                    y: 65,
+                    z: 2,
+                    kind: "chest".to_owned(),
+                    world: "world".to_owned(),
+                },
+                Action::OpenContainer {
+                    player: "Alice".to_owned(),
+                    x: 3,
+                    y: 66,
+                    z: 4,
+                    kind: "barrel".to_owned(),
+                    world: "nether".to_owned(),
+                },
+                Action::GiveItem {
+                    player: "Alice".to_owned(),
+                    material: "diamond".to_owned(),
+                    count: 3,
+                },
+                Action::AssertInventory {
+                    player: "Alice".to_owned(),
+                    material: "diamond".to_owned(),
+                    count: 3,
+                },
+                Action::AssertEntityCount {
+                    entity_type: "zombie".to_owned(),
+                    count: 1,
+                    world: "*".to_owned(),
+                },
+                Action::AssertEntityCount {
+                    entity_type: "cow".to_owned(),
+                    count: 2,
+                    world: "nether".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn parse_actions_rejects_malformed_new_actions() {
         assert!(parse_actions("console_cmd").is_err());
         assert!(parse_actions("console_cmd   ").is_err());
@@ -1759,6 +1110,40 @@ mod tests {
         assert!(parse_actions("crash_restart extra").is_err());
         assert!(parse_actions("assert_no_msg").is_err());
         assert!(parse_actions("assert_no_msg   ").is_err());
+    }
+
+    #[test]
+    fn parse_actions_rejects_invalid_perm_and_sim_v3_syntax() {
+        for script in [
+            "grant_perm Alice",
+            "grant_perm Alice demo.use extra",
+            "deny_perm Alice",
+            "deny_perm Alice demo.use extra",
+            "assert_perm Alice demo.use",
+            "assert_perm Alice demo.use true extra",
+            "assert_perm Alice demo.use yes",
+            "assert_perm Alice demo.use TRUE",
+            "assert_perm Alice",
+            "spawn_entity 1 64 zombie",
+            "spawn_entity 1 64 2",
+            "spawn_entity NaN 64 2 zombie",
+            "spawn_entity 1 64 2 zombie world extra",
+            "open_container Alice 1 65 2",
+            "open_container Alice x 65 2 chest",
+            "open_container Alice 1 65 2 chest world extra",
+            "give_item Alice diamond",
+            "give_item Alice diamond -1",
+            "give_item Alice diamond nope",
+            "give_item Alice diamond 3 extra",
+            "assert_inventory Alice diamond",
+            "assert_inventory Alice diamond nope",
+            "assert_inventory Alice diamond 3 extra",
+            "assert_entity_count zombie",
+            "assert_entity_count zombie nope",
+            "assert_entity_count zombie 1 world extra",
+        ] {
+            assert!(parse_actions(script).is_err(), "{script} should fail");
+        }
     }
 
     #[test]
@@ -1905,7 +1290,7 @@ sunrise-plugin-sdk = { path = "../sdk", version = "8.1.2" }
     }
 
     #[test]
-    fn harness_renders_dependencies_boundaries_and_actions() {
+    fn harness_rendering_delegates_to_sim_harness() {
         let cargo = render_harness_cargo_toml(
             "my-plugin",
             "my_plugin",
@@ -1922,47 +1307,86 @@ sunrise-plugin-sdk = { path = "../sdk", version = "8.1.2" }
 
         let actions = parse_actions(
             "join Alice; cmd Alice /say hi; place Alice 1 64 2 stone; \
-             break Alice 1 64 2; tick 2; assert_msg hi there; quit Alice",
+             break Alice 1 64 2; grant_perm Alice sunrise.admin; \
+             assert_perm Alice sunrise.admin true; \
+             spawn_entity 1.5 64 -2 zombie; tick 2; assert_msg hi there; quit Alice",
         )
         .unwrap_or_default();
-        let main = render_harness_main("my_plugin", "MyPlugin", &actions);
+        let main = render_harness_main(&HarnessSpec {
+            crate_ident: "my_plugin",
+            struct_name: "MyPlugin",
+            case_name: "basic-case",
+            actions: &actions,
+            bridge_strict: true,
+        });
         assert!(main.starts_with("#![forbid(unsafe_code)]"));
         assert!(main.contains("use my_plugin::MyPlugin;"));
-        assert!(main.contains("(\"join\", \"Alice\", \"\")"));
-        assert!(main.contains("(\"cmd\", \"Alice\", \"/say hi\")"));
-        assert!(main.contains("(\"place\", \"Alice\", \"1 64 2 stone world\")"));
-        assert!(main.contains("(\"break\", \"Alice\", \"1 64 2 world\")"));
-        assert!(main.contains("(\"tick\", \"2\", \"\")"));
-        assert!(main.contains("(\"assert_msg\", \"hi there\", \"\")"));
-        assert!(main.contains("(\"quit\", \"Alice\", \"\")"));
-        assert!(main.contains("BlockPlaceEvent {"));
-        assert!(main.contains("BlockBreakEvent {"));
-        assert!(main.contains("assert_msg failed: no captured message contains"));
-
-        let extra = parse_actions(
-            "console_cmd /say hi; op Alice; perm Alice sunrise.admin; \
-             tp Alice 1.5 64 -2 nether; reload; crash_restart; \
-             assert_block 1 64 -2 stone; assert_no_msg nope",
-        )
-        .unwrap_or_default();
-        let strict_main = render_harness_main_with_host(
-            "my_plugin",
-            "MyPlugin",
-            &extra,
-            SimHostMode::BridgeStrict,
+        assert!(main.contains("const CASE_NAME: &str = \"basic-case\";"));
+        assert!(main.contains("const BRIDGE_STRICT: bool = true;"));
+        assert!(main.contains("&[\"join\", \"Alice\"]"));
+        assert!(main.contains("&[\"cmd\", \"Alice\", \"/say hi\"]"));
+        assert!(
+            main.contains("&[\"place\", \"Alice\", \"1\", \"64\", \"2\", \"stone\", \"world\"]")
         );
-        assert!(strict_main.contains("const BRIDGE_STRICT: bool = true;"));
-        assert!(strict_main.contains("(\"console_cmd\", \"/say hi\", \"\")"));
-        assert!(strict_main.contains("(\"op\", \"Alice\", \"\")"));
-        assert!(strict_main.contains("(\"perm\", \"Alice\", \"sunrise.admin\")"));
-        assert!(strict_main.contains("(\"tp\", \"Alice\", \"1.5 64 -2 nether\")"));
-        assert!(strict_main.contains("(\"reload\", \"\", \"\")"));
-        assert!(strict_main.contains("(\"crash_restart\", \"\", \"\")"));
-        assert!(strict_main.contains("(\"assert_block\", \"\", \"1 64 -2 stone world\")"));
-        assert!(strict_main.contains("(\"assert_no_msg\", \"nope\", \"\")"));
-        assert!(strict_main.contains("assert_no_msg failed: captured message"));
-        assert!(strict_main.contains("bridge_strict_capability_gaps"));
-        assert!(!strict_main.contains("__BRIDGE_STRICT__"));
+        assert!(main.contains("&[\"break\", \"Alice\", \"1\", \"64\", \"2\", \"world\"]"));
+        assert!(main.contains("&[\"grant_perm\", \"Alice\", \"sunrise.admin\"]"));
+        assert!(main.contains("&[\"assert_perm\", \"Alice\", \"sunrise.admin\", \"true\"]"));
+        assert!(
+            main.contains("&[\"spawn_entity\", \"1.5\", \"64\", \"-2\", \"zombie\", \"world\"]")
+        );
+        assert!(main.contains("&[\"tick\", \"2\"]"));
+        assert!(main.contains("&[\"assert_msg\", \"hi there\"]"));
+        assert!(main.contains("&[\"quit\", \"Alice\"]"));
+        assert!(main.contains("bridge_strict_capability_gaps"));
+    }
+
+    #[test]
+    fn aggregates_case_results() {
+        let first = SimCaseResult {
+            name: "first".to_owned(),
+            enabled: true,
+            disabled: true,
+            actions_executed: 2,
+            ticks_advanced: 3,
+            command_results: vec![CommandOutcome {
+                player: "Alice".to_owned(),
+                command: "/hello".to_owned(),
+                ok: true,
+                result: "ok".to_owned(),
+                messages: vec!["hello".to_owned()],
+            }],
+            errors: vec!["first error".to_owned()],
+            error_frames: vec![SimErrorFrame {
+                case: "first".to_owned(),
+                action_index: 1,
+                action: "assert_msg".to_owned(),
+                code: "assertion_failed".to_owned(),
+                message: "first error".to_owned(),
+                hint: None,
+            }],
+            bridge_strict_mode: false,
+        };
+        let second = SimCaseResult {
+            name: "second".to_owned(),
+            enabled: true,
+            disabled: true,
+            actions_executed: 1,
+            ticks_advanced: 4,
+            command_results: vec![],
+            errors: vec!["second error".to_owned()],
+            error_frames: vec![],
+            bridge_strict_mode: true,
+        };
+        let result = aggregate_case_results(vec![first, second]);
+        assert!(result.enabled);
+        assert!(result.disabled);
+        assert_eq!(result.actions_executed, 3);
+        assert_eq!(result.ticks_advanced, 7);
+        assert_eq!(result.command_results.len(), 1);
+        assert_eq!(result.errors, vec!["first error", "second error"]);
+        assert_eq!(result.error_frames.len(), 1);
+        assert!(result.bridge_strict_mode);
+        assert_eq!(result.cases.len(), 2);
     }
 
     #[test]
@@ -1990,17 +1414,52 @@ actions = [
         assert_eq!(scenario.plugin_type.as_deref(), Some("DemoPlugin"));
         assert_eq!(
             scenario.actions,
-            vec![
+            Some(vec![
                 "join Alice".to_owned(),
                 "cmd Alice /hello there".to_owned(),
                 "tick 3".to_owned(),
                 "quit Alice".to_owned(),
-            ]
+            ])
         );
+        assert!(scenario.cases.is_none());
 
         let inferred = parse_sim_scenario("actions = [\"join Alice\"]")
             .unwrap_or_else(|err| panic!("scenario without plugin_type should parse: {err}"));
         assert_eq!(inferred.plugin_type, None);
+    }
+
+    #[test]
+    fn parses_multi_case_sim_scenarios() {
+        let scenario = parse_sim_scenario(
+            r#"
+plugin_type = "DemoPlugin"
+
+[[cases]]
+name = "granted"
+actions = ["join Alice", "grant_perm Alice demo.use", "assert_perm Alice demo.use true"]
+
+[[cases]]
+name = "strict-denied"
+host = "bridge-strict"
+timeout_secs = 30
+actions = ["join Alice", "deny_perm Alice demo.use", "assert_perm Alice demo.use false"]
+"#,
+        )
+        .unwrap_or_else(|err| panic!("multi-case scenario should parse: {err}"));
+        assert_eq!(scenario.plugin_type.as_deref(), Some("DemoPlugin"));
+        assert!(scenario.actions.is_none());
+        let cases = scenario
+            .cases
+            .clone()
+            .unwrap_or_else(|| panic!("cases should exist"));
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[0].name, "granted");
+        assert_eq!(cases[0].actions.len(), 3);
+        assert_eq!(cases[0].host, None);
+        assert_eq!(cases[0].timeout_secs, None);
+        assert_eq!(cases[1].name, "strict-denied");
+        assert_eq!(cases[1].host.as_deref(), Some("bridge-strict"));
+        assert_eq!(cases[1].timeout_secs, Some(30));
     }
 
     #[test]
@@ -2012,5 +1471,78 @@ actions = [
         assert!(parse_sim_scenario("actions = [\"join Alice\", \"\"]").is_err());
         assert!(parse_sim_scenario("actions = \"join Alice\"").is_err());
         assert!(parse_sim_scenario("actions = [\"join Alice\"\n").is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_multi_case_sim_scenarios() {
+        assert!(
+            parse_sim_scenario(
+                "actions = [\"join Alice\"]\n\
+                 [[cases]]\n\
+                 name = \"one\"\n\
+                 actions = [\"join Alice\"]\n",
+            )
+            .is_err()
+        );
+        assert!(parse_sim_scenario("cases = []\n").is_err());
+        assert!(
+            parse_sim_scenario(
+                "[[cases]]\n\
+                 name = \"\"\n\
+                 actions = [\"join Alice\"]\n",
+            )
+            .is_err()
+        );
+        assert!(
+            parse_sim_scenario(
+                "[[cases]]\n\
+                 name = \"   \"\n\
+                 actions = [\"join Alice\"]\n",
+            )
+            .is_err()
+        );
+        assert!(
+            parse_sim_scenario(
+                "[[cases]]\n\
+                 name = \"one\"\n\
+                 actions = []\n",
+            )
+            .is_err()
+        );
+        assert!(
+            parse_sim_scenario(
+                "[[cases]]\n\
+                 name = \"one\"\n\
+                 actions = [\"join Alice\", \"\"]\n",
+            )
+            .is_err()
+        );
+        assert!(
+            parse_sim_scenario(
+                "[[cases]]\n\
+                 name = \"one\"\n\
+                 host = \"bogus\"\n\
+                 actions = [\"join Alice\"]\n",
+            )
+            .is_err()
+        );
+        assert!(
+            parse_sim_scenario(
+                "[[cases]]\n\
+                 name = \"one\"\n\
+                 timeout_secs = 0\n\
+                 actions = [\"join Alice\"]\n",
+            )
+            .is_err()
+        );
+        assert!(
+            parse_sim_scenario(
+                "[[cases]]\n\
+                 name = \"one\"\n\
+                 actions = [\"join Alice\"]\n\
+                 unknown_key = true\n",
+            )
+            .is_err()
+        );
     }
 }

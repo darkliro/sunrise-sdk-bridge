@@ -2,9 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs;
-use std::path::{Path, PathBuf};
-
 use sunrise_plugin_sdk::prelude::*;
 
 pub const PLUGIN_NAME: &str = "plugin_starter";
@@ -22,7 +19,6 @@ pub fn plugin_meta() -> PluginMeta {
 pub struct StarterPlugin {
     meta: PluginMeta,
     greeting: String,
-    state_file: Option<PathBuf>,
 }
 
 impl StarterPlugin {
@@ -31,7 +27,6 @@ impl StarterPlugin {
         Self {
             meta: plugin_meta(),
             greeting: DEFAULT_GREETING.to_owned(),
-            state_file: None,
         }
     }
 }
@@ -51,15 +46,10 @@ impl Plugin for StarterPlugin {
         let config = load_or_default_raw(&ctx.config(), CONFIG_FILE, DEFAULT_GREETING)?;
         self.greeting = greeting_from(&config).to_owned();
 
-        let data_dir = ctx.data_dir();
-        let state_file = data_dir.join(STATE_FILE);
-        fs::create_dir_all(&data_dir).map_err(|err| io_error("create", &data_dir, err))?;
-        fs::write(
-            &state_file,
-            format!("{PLUGIN_NAME} {}\n", env!("CARGO_PKG_VERSION")),
-        )
-        .map_err(|err| io_error("write", &state_file, err))?;
-        self.state_file = Some(state_file);
+        ctx.config().save_raw(
+            STATE_FILE,
+            &format!("{PLUGIN_NAME} {}\n", env!("CARGO_PKG_VERSION")),
+        )?;
 
         ctx.logger()
             .info(PLUGIN_NAME, &format!("enabled v{}", self.meta.version));
@@ -95,16 +85,7 @@ impl Plugin for StarterPlugin {
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-        if let Some(state_file) = self.state_file.take() {
-            match fs::remove_file(&state_file) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(io_error("remove", &state_file, err)),
-            }
-            if let Some(data_dir) = state_file.parent() {
-                let _ = fs::remove_dir(data_dir);
-            }
-        }
+        ctx.config().delete(STATE_FILE)?;
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
     }
@@ -119,10 +100,6 @@ fn greeting_from(config: &str) -> &str {
         .unwrap_or(DEFAULT_GREETING)
 }
 
-fn io_error(action: &str, path: &Path, err: std::io::Error) -> SdkError {
-    SdkError::PluginError(format!("failed to {action} {}: {err}", path.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,13 +112,6 @@ mod tests {
         manager
     }
 
-    fn scratch_dir(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "sunrise-{PLUGIN_NAME}-test-{label}-{}",
-            std::process::id()
-        ))
-    }
-
     #[test]
     fn meta_negotiates_api_version() {
         let meta = plugin_meta();
@@ -152,17 +122,20 @@ mod tests {
     }
 
     #[test]
-    fn enable_registers_command_and_disable_cleans_up() {
-        let data_dir = scratch_dir("lifecycle");
-        let _ = fs::remove_dir_all(&data_dir);
-
+    fn enable_registers_command_and_disable_cleans_up() -> SdkResult<()> {
         let mut host = LiveServerHost::new();
-        host.server_mut().set_data_dir(&data_dir);
+        host.server_mut().set_data_dir("srv/plugins");
 
         let mut manager = enable(&mut host);
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Enabled));
         assert_eq!(host.commands().command_count(), 1);
-        assert!(data_dir.join(PLUGIN_NAME).join(STATE_FILE).is_file());
+        assert_eq!(
+            host.server()
+                .config()
+                .load_raw("plugin_starter/state.txt")?
+                .as_deref(),
+            Some(format!("{PLUGIN_NAME} {}\n", env!("CARGO_PKG_VERSION")).as_str())
+        );
 
         let commands = std::mem::take(host.commands_mut());
         let mut sink = VecMessageSink::new();
@@ -179,8 +152,38 @@ mod tests {
         assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
         assert_eq!(manager.state(PLUGIN_NAME), Some(&PluginState::Disabled));
         assert_eq!(host.commands().command_count(), 0);
-        assert!(!data_dir.join(PLUGIN_NAME).join(STATE_FILE).exists());
+        assert_eq!(
+            host.server()
+                .config()
+                .load_raw("plugin_starter/state.txt")?,
+            None
+        );
 
-        let _ = fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_greeting_comes_from_config_store() -> SdkResult<()> {
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir("srv/plugins");
+        host.server_mut()
+            .config_mut()
+            .save_raw("plugin_starter/config.txt", "Hello from config\n")?;
+
+        let mut manager = enable(&mut host);
+        let commands = std::mem::take(host.commands_mut());
+        let mut sink = VecMessageSink::new();
+        let dispatch = commands.dispatch(
+            &CommandActor::console(),
+            &mut host,
+            &format!("/{COMMAND_NAME} hello"),
+            &mut sink,
+        );
+        assert_eq!(dispatch.ok(), Some(CommandResult::Ok(None)));
+        assert_eq!(sink.messages(), ["Hello from config hello"]);
+
+        *host.commands_mut() = commands;
+        assert!(manager.disable_plugin(PLUGIN_NAME, &mut host).is_ok());
+        Ok(())
     }
 }

@@ -1,0 +1,10 @@
+plugin_type = "StarterPlugin"
+host = "live"
+
+actions = [
+    "join TestPlayer",
+    "cmd TestPlayer /plugin_starter hello",
+    "assert_msg Welcome to Sunrise! hello",
+    "tick 5",
+    "quit TestPlayer",
+]

@@ -1,7 +1,8 @@
 //! Builds a plugin library and packages it as a `.smod` zip archive in pure Rust.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,19 +11,19 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::contracts::{
+    ArchiveFile, LauncherCheck, LauncherReport, SmodArchiveReport, StructuredDiagnostic,
+};
+
+const MAX_ARCHIVE_ENTRIES: usize = 4096;
+const MAX_ARCHIVE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ARCHIVE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestInfo {
     pub id: String,
     pub version: String,
     pub side: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LauncherCheck {
-    pub name: String,
-    pub passed: bool,
-    pub warning: bool,
-    pub detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,15 +58,21 @@ pub fn pack_plugin_with_options(
             plugin_dir.join("Cargo.lock").display()
         ));
     }
-    let launcher_errors = launcher_readiness_errors(&validate_launcher_readiness(plugin_dir));
-    if !launcher_errors.is_empty() {
-        return Err(format!(
-            "launcher readiness validation failed:\n{}",
-            launcher_errors.join("\n")
-        ));
-    }
+    validate_project_report(plugin_dir)?;
     let artifact = run_cargo_build_lib(plugin_dir, release, locked)?;
     pack_with_artifact(plugin_dir, out_path, manifest, &artifact)
+}
+
+fn validate_project_report(plugin_dir: &Path) -> Result<(), String> {
+    let report: LauncherReport = crate::launcher::validate_project(plugin_dir);
+    if report.ok() {
+        Ok(())
+    } else {
+        Err(format!(
+            "launcher readiness validation failed:\n{}",
+            report.errors().join("\n")
+        ))
+    }
 }
 
 pub fn read_manifest(plugin_dir: &Path) -> Result<ManifestInfo, String> {
@@ -81,38 +88,18 @@ pub fn read_manifest(plugin_dir: &Path) -> Result<ManifestInfo, String> {
 }
 
 pub fn parse_manifest(content: &str) -> Result<ManifestInfo, String> {
-    let parsed = toml::from_str::<toml::Value>(content)
-        .map_err(|err| format!("sunrise-mod.toml: invalid TOML: {err}"))?;
-    let table = parsed
-        .as_table()
-        .ok_or_else(|| "sunrise-mod.toml: root must be a TOML table".to_owned())?;
-    let id = required_string(table, "id")?;
-    let version = required_string(table, "version")?;
-    let side = required_string(table, "side")?;
-    if side != "server" {
-        return Err(format!(
-            "sunrise-mod.toml: side must be \"server\" for SDK plugins (found \"{side}\")"
-        ));
-    }
-    Ok(ManifestInfo { id, version, side })
-}
-
-fn required_string(table: &toml::Table, key: &str) -> Result<String, String> {
-    let value = table
-        .get(key)
-        .ok_or_else(|| format!("sunrise-mod.toml: missing required field `{key}`"))?;
-    let toml::Value::String(value) = value else {
-        return Err(format!(
-            "sunrise-mod.toml: required field `{key}` must be a string (found {})",
-            value.type_str()
-        ));
-    };
-    if value.trim().is_empty() {
-        return Err(format!(
-            "sunrise-mod.toml: required field `{key}` must not be empty"
-        ));
-    }
-    Ok(value.clone())
+    let manifest = crate::launcher::parse_launcher_manifest(content).map_err(|diagnostics| {
+        diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
+    Ok(ManifestInfo {
+        id: manifest.id,
+        version: manifest.version,
+        side: manifest.side,
+    })
 }
 
 fn run_cargo_build_lib(plugin_dir: &Path, release: bool, locked: bool) -> Result<PathBuf, String> {
@@ -230,6 +217,7 @@ fn pack_with_artifact(
             plugin_dir.display()
         ));
     }
+    validate_project_report(plugin_dir)?;
     let manifest_path = plugin_dir.join("sunrise-mod.toml");
     if !manifest_path.is_file() {
         return Err(format!(
@@ -254,13 +242,6 @@ fn pack_with_artifact(
             artifact.display()
         ));
     }
-    let launcher_errors = launcher_readiness_errors(&validate_launcher_readiness(plugin_dir));
-    if !launcher_errors.is_empty() {
-        return Err(format!(
-            "launcher readiness validation failed:\n{}",
-            launcher_errors.join("\n")
-        ));
-    }
     let artifact_name = artifact
         .file_name()
         .and_then(|name| name.to_str())
@@ -275,10 +256,14 @@ fn pack_with_artifact(
     }
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let license_path = plugin_dir.join("LICENSE");
+    let readme_path = plugin_dir.join("README.md");
     let base_files = [
         ("sunrise-mod.toml", &manifest_path),
         ("Cargo.toml", &cargo_toml),
         ("Cargo.lock", &cargo_lock),
+        ("LICENSE", &license_path),
+        ("README.md", &readme_path),
     ];
     for (name, path) in base_files {
         let data =
@@ -296,15 +281,18 @@ fn pack_with_artifact(
             .and_then(|value| value.to_str())
             .ok_or_else(|| format!("invalid license file name {}", license.display()))?
             .to_owned();
+        if name == "LICENSE" {
+            continue;
+        }
         let data = fs::read(&license)
             .map_err(|err| format!("failed to read {}: {err}", license.display()))?;
         entries.push((name, data));
     }
-    let readme = plugin_dir.join("README.md");
-    if readme.is_file() {
-        let data = fs::read(&readme)
-            .map_err(|err| format!("failed to read {}: {err}", readme.display()))?;
-        entries.push(("README.md".to_owned(), data));
+    let sim_toml = plugin_dir.join("sim.toml");
+    if sim_toml.is_file() {
+        let data = fs::read(&sim_toml)
+            .map_err(|err| format!("failed to read {}: {err}", sim_toml.display()))?;
+        entries.push(("sim.toml".to_owned(), data));
     }
     let resources_dir = plugin_dir.join("resources");
     if resources_dir.is_dir() {
@@ -335,6 +323,31 @@ fn pack_with_artifact(
     if let Err(err) = replace_output(&tmp_path, out_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
+    }
+
+    let report = match inspect_smod_archive(out_path) {
+        Ok(report) => report,
+        Err(err) => {
+            let _ = fs::remove_file(out_path);
+            return Err(format!(
+                "packed .smod verification failed for {}: {err}",
+                out_path.display()
+            ));
+        }
+    };
+    if !checks_passed(&report.checks) {
+        let failures = report
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| format!("{}: {}", check.name, check.detail))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _ = fs::remove_file(out_path);
+        return Err(format!(
+            "packed .smod verification failed for {}:\n{failures}",
+            out_path.display()
+        ));
     }
 
     let files: Vec<String> = entries.iter().map(|(name, _)| name.clone()).collect();
@@ -402,7 +415,7 @@ fn license_files(plugin_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-pub fn inspect_smod_archive(path: &Path) -> Result<Vec<String>, String> {
+pub fn inspect_smod_archive(path: &Path) -> Result<SmodArchiveReport, String> {
     if !path.is_file() {
         return Err(format!("archive {} does not exist", path.display()));
     }
@@ -411,566 +424,178 @@ pub fn inspect_smod_archive(path: &Path) -> Result<Vec<String>, String> {
     if metadata.len() == 0 {
         return Err(format!("{} is empty", path.display()));
     }
+    reject_duplicate_entries(path)?;
     let file =
         File::open(path).map_err(|err| format!("unable to open {}: {err}", path.display()))?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|err| format!("{} is not a valid zip archive: {err}", path.display()))?;
-    let mut names = Vec::new();
-    for index in 0..archive.len() {
-        let entry = archive
-            .by_index(index)
-            .map_err(|err| format!("failed to read entry {index} in {}: {err}", path.display()))?;
-        names.push(entry.name().to_owned());
-    }
-    if names.is_empty() {
-        return Err(format!("{} contains no files", path.display()));
-    }
-    let mut missing = Vec::new();
-    for required in ["sunrise-mod.toml", "Cargo.toml", "src/lib.rs"] {
-        if !names.iter().any(|name| name == required) {
-            missing.push(required);
-        }
-    }
-    if !names
-        .iter()
-        .any(|name| LICENSE_FILE_NAMES.contains(&name.as_str()))
-    {
-        missing.push("LICENSE");
-    }
-    if !missing.is_empty() {
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err(format!(
-            "{} is missing required archive entries: {}",
+            "{} contains too many entries ({} > {MAX_ARCHIVE_ENTRIES})",
             path.display(),
-            missing.join(", ")
+            archive.len()
         ));
     }
-    names.sort();
-    Ok(names)
-}
-
-pub fn validate_launcher_readiness(dir: &Path) -> Vec<LauncherCheck> {
-    let cargo_content = fs::read_to_string(dir.join("Cargo.toml")).ok();
-    let cargo_parsed = cargo_content
-        .as_deref()
-        .and_then(|content| toml::from_str::<toml::Value>(content).ok());
-
-    let manifest_path = dir.join("sunrise-mod.toml");
-    let manifest_content = fs::read_to_string(&manifest_path).ok();
-    let manifest_result = match manifest_content.as_deref() {
-        Some(content) => parse_manifest(content),
-        None => Err(format!(
-            "missing sunrise-mod.toml at {}",
-            manifest_path.display()
-        )),
-    };
-
-    let manifest_check = match &manifest_result {
-        Ok(_) => LauncherCheck {
-            name: "manifest".to_owned(),
-            passed: true,
-            warning: false,
-            detail: format!("validated {}", manifest_path.display()),
-        },
-        Err(err) => LauncherCheck {
-            name: "manifest".to_owned(),
-            passed: false,
-            warning: false,
-            detail: format!("sunrise-mod.toml validation failed: {err}"),
-        },
-    };
-
-    let native_check = check_native_section(manifest_content.as_deref());
-    let sdk_check = check_sdk_dependency(cargo_parsed.as_ref());
-    let license_check = check_license(dir);
-    let lock_check = check_cargo_lock_file(dir);
-    let forbid_check = check_forbid_unsafe(dir);
-    let rust_version_check = check_rust_version(cargo_parsed.as_ref());
-    let (sleep_findings, fs_findings, unwrap_findings) = scan_lifecycle_patterns(dir);
-    let tick_passed = sleep_findings.is_empty() && fs_findings.is_empty();
-    let tick_detail = if tick_passed {
-        "no blocking sleep/fs calls found in tick/lifecycle code".to_owned()
-    } else {
-        let mut findings = sleep_findings;
-        findings.extend(fs_findings);
-        format!("blocking tick-thread findings: {}", findings.join("; "))
-    };
-    let tick_check = LauncherCheck {
-        name: "blocking_tick_calls".to_owned(),
-        passed: tick_passed,
-        warning: true,
-        detail: tick_detail,
-    };
-    let unwrap_passed = unwrap_findings.is_empty();
-    let unwrap_detail = if unwrap_passed {
-        "no unwrap/expect calls found in lifecycle code".to_owned()
-    } else {
-        format!(
-            "unwrap/expect findings in lifecycle code: {}",
-            unwrap_findings.join("; ")
-        )
-    };
-    let unwrap_check = LauncherCheck {
-        name: "lifecycle_unwrap_expect".to_owned(),
-        passed: unwrap_passed,
-        warning: true,
-        detail: unwrap_detail,
-    };
-
-    vec![
-        manifest_check,
-        native_check,
-        sdk_check,
-        license_check,
-        lock_check,
-        forbid_check,
-        rust_version_check,
-        tick_check,
-        unwrap_check,
-    ]
-}
-
-pub fn launcher_readiness_errors(checks: &[LauncherCheck]) -> Vec<String> {
-    checks
-        .iter()
-        .filter(|check| !check.passed && !check.warning)
-        .map(|check| format!("{}: {}", check.name, check.detail))
-        .collect()
-}
-
-fn check_native_section(manifest_content: Option<&str>) -> LauncherCheck {
-    let Some(content) = manifest_content else {
-        return LauncherCheck {
-            name: "native_section".to_owned(),
-            passed: false,
-            warning: false,
-            detail: "missing sunrise-mod.toml; cannot verify [native] section".to_owned(),
-        };
-    };
-    let parsed = toml::from_str::<toml::Value>(content);
-    let valid = parsed
-        .ok()
-        .and_then(|value| {
-            value
-                .as_table()
-                .and_then(|root| root.get("native").cloned())
-        })
-        .and_then(|native| native.as_table().cloned())
-        .is_some_and(|native| {
-            !native.is_empty()
-                && ["entry", "crate"].iter().all(|key| match native.get(*key) {
-                    Some(toml::Value::String(value)) => !value.trim().is_empty(),
-                    Some(_) => false,
-                    None => true,
-                })
-        });
-    LauncherCheck {
-        name: "native_section".to_owned(),
-        passed: valid,
-        warning: false,
-        detail: if valid {
-            "sunrise-mod.toml declares a valid [native] section".to_owned()
-        } else {
-            "sunrise-mod.toml must declare a non-empty [native] section (entry/crate or native table)"
-                .to_owned()
-        },
-    }
-}
-
-fn check_sdk_dependency(parsed: Option<&toml::Value>) -> LauncherCheck {
-    let Some(parsed) = parsed else {
-        return LauncherCheck {
-            name: "sdk_pin".to_owned(),
-            passed: false,
-            warning: false,
-            detail: "Cargo.toml is unavailable; cannot verify sunrise-plugin-sdk pin".to_owned(),
-        };
-    };
-    let dependency = parsed
-        .as_table()
-        .and_then(|table| table.get("dependencies"))
-        .and_then(toml::Value::as_table)
-        .and_then(|deps| deps.get("sunrise-plugin-sdk"));
-    let Some(dependency) = dependency else {
-        return LauncherCheck {
-            name: "sdk_pin".to_owned(),
-            passed: false,
-            warning: false,
-            detail: "missing [dependencies] sunrise-plugin-sdk (expected git = ... and tag = \"v8.1.2\")"
-                .to_owned(),
-        };
-    };
-    let toml::Value::Table(table) = dependency else {
-        return LauncherCheck {
-            name: "sdk_pin".to_owned(),
-            passed: false,
-            warning: false,
-            detail: format!(
-                "sunrise-plugin-sdk must use git + tag = \"v8.1.2\", found unsupported type {}",
-                dependency.type_str()
-            ),
-        };
-    };
-    if table.contains_key("path") {
-        return LauncherCheck {
-            name: "sdk_pin".to_owned(),
-            passed: false,
-            warning: false,
-            detail: "sunrise-plugin-sdk must not use `path =`; use git = ... and tag = \"v8.1.2\" (SDK 8.x)".to_owned(),
-        };
-    }
-    let git = table
-        .get("git")
-        .and_then(toml::Value::as_str)
-        .filter(|value| !value.trim().is_empty());
-    let tag = table.get("tag").and_then(toml::Value::as_str);
-    if git.is_none() {
-        return LauncherCheck {
-            name: "sdk_pin".to_owned(),
-            passed: false,
-            warning: false,
-            detail:
-                "sunrise-plugin-sdk must specify `git = ...` and exact `tag = \"v8.1.2\"` (SDK 8.x)"
-                    .to_owned(),
-        };
-    }
-    if tag != Some("v8.1.2") {
-        return LauncherCheck {
-            name: "sdk_pin".to_owned(),
-            passed: false,
-            warning: false,
-            detail: format!(
-                "sunrise-plugin-sdk must require exact `tag = \"v8.1.2\"` (SDK 8.x), found {tag:?}"
-            ),
-        };
-    }
-    LauncherCheck {
-        name: "sdk_pin".to_owned(),
-        passed: true,
-        warning: false,
-        detail: "sunrise-plugin-sdk pinned via git tag v8.1.2".to_owned(),
-    }
-}
-
-fn check_license(dir: &Path) -> LauncherCheck {
-    let found = license_files(dir);
-    let passed = !found.is_empty();
-    LauncherCheck {
-        name: "license".to_owned(),
-        passed,
-        warning: false,
-        detail: if passed {
-            format!(
-                "found license file {}",
-                found
-                    .first()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_default()
-            )
-        } else {
-            format!(
-                "missing LICENSE file at {} (expected LICENSE, LICENSE.md, LICENSE-MIT, or LICENSE-APACHE)",
-                dir.display()
-            )
-        },
-    }
-}
-
-fn check_cargo_lock_file(dir: &Path) -> LauncherCheck {
-    let path = dir.join("Cargo.lock");
-    let passed = path.is_file();
-    LauncherCheck {
-        name: "cargo_lock".to_owned(),
-        passed,
-        warning: false,
-        detail: if passed {
-            format!("found {}", path.display())
-        } else {
-            format!(
-                "missing {}; run `cargo generate-lockfile` before packing",
+    let mut files = Vec::with_capacity(archive.len());
+    let mut entries = Vec::with_capacity(archive.len());
+    let mut seen = HashSet::new();
+    let mut total_bytes = 0u64;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|err| format!("failed to read entry {index} in {}: {err}", path.display()))?;
+        let name = entry.name().to_owned();
+        if entry.is_dir() {
+            validate_archive_entry_name(path, name.trim_end_matches('/'))?;
+            continue;
+        }
+        validate_archive_entry_name(path, &name)?;
+        if !seen.insert(name.clone()) {
+            return Err(format!(
+                "{} contains duplicate archive entry `{name}`",
                 path.display()
-            )
-        },
+            ));
+        }
+        if entry.size() > MAX_ARCHIVE_ENTRY_BYTES {
+            return Err(format!(
+                "{} entry `{name}` is too large ({} bytes > {MAX_ARCHIVE_ENTRY_BYTES})",
+                path.display(),
+                entry.size()
+            ));
+        }
+        let mut bytes = Vec::new();
+        let mut limited = (&mut entry).take(MAX_ARCHIVE_ENTRY_BYTES + 1);
+        limited
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("failed to read entry `{name}` in {}: {err}", path.display()))?;
+        if bytes.len() as u64 > MAX_ARCHIVE_ENTRY_BYTES {
+            return Err(format!(
+                "{} entry `{name}` exceeds {MAX_ARCHIVE_ENTRY_BYTES} bytes",
+                path.display()
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
+            return Err(format!(
+                "{} exceeds the total archive size limit of {MAX_ARCHIVE_TOTAL_BYTES} bytes",
+                path.display()
+            ));
+        }
+        entries.push(name.clone());
+        files.push(ArchiveFile { name, bytes });
     }
+    if files.is_empty() {
+        return Err(format!("{} contains no files", path.display()));
+    }
+    entries.sort();
+    let report = crate::launcher::validate_archive(&files);
+    let diagnostics: Vec<StructuredDiagnostic> = report.diagnostics;
+    Ok(SmodArchiveReport {
+        path: path.display().to_string(),
+        entries,
+        checks: report.checks,
+        diagnostics,
+    })
 }
 
-fn check_forbid_unsafe(dir: &Path) -> LauncherCheck {
-    let lib_path = dir.join("src/lib.rs");
-    let source = fs::read_to_string(&lib_path).ok();
-    let passed = source.as_deref().is_some_and(|source| {
-        let compact: String = strip_rust_noise(source)
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .collect();
-        compact.contains("#![forbid(unsafe_code)]")
-    });
-    LauncherCheck {
-        name: "forbid_unsafe_code".to_owned(),
-        passed,
-        warning: false,
-        detail: if passed {
-            "src/lib.rs declares #![forbid(unsafe_code)]".to_owned()
-        } else {
-            format!(
-                "src/lib.rs at {} must declare #![forbid(unsafe_code)]",
-                lib_path.display()
-            )
-        },
-    }
-}
-
-fn check_rust_version(parsed: Option<&toml::Value>) -> LauncherCheck {
-    let version = parsed
-        .and_then(toml::Value::as_table)
-        .and_then(|table| table.get("package"))
-        .and_then(toml::Value::as_table)
-        .and_then(|package| package.get("rust-version"))
-        .and_then(toml::Value::as_str);
-    let Some(version) = version else {
-        return LauncherCheck {
-            name: "rust_version".to_owned(),
-            passed: false,
-            warning: false,
-            detail: "Cargo.toml [package] must declare rust-version = \"1.88\" or newer".to_owned(),
-        };
+fn reject_duplicate_entries(path: &Path) -> Result<(), String> {
+    let mut file =
+        File::open(path).map_err(|err| format!("unable to open {}: {err}", path.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|err| format!("unable to stat {}: {err}", path.display()))?
+        .len();
+    let tail_len = len.min(65_557);
+    file.seek(SeekFrom::Start(len - tail_len))
+        .map_err(|err| format!("unable to seek {}: {err}", path.display()))?;
+    let mut tail = vec![0u8; tail_len as usize];
+    file.read_exact(&mut tail)
+        .map_err(|err| format!("unable to read {}: {err}", path.display()))?;
+    let Some(eocd_rel) = tail
+        .windows(4)
+        .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+    else {
+        return Ok(());
     };
-    let supported = parse_major_minor(version).is_some_and(|parsed| parsed >= (1, 88));
-    LauncherCheck {
-        name: "rust_version".to_owned(),
-        passed: supported,
-        warning: false,
-        detail: if supported {
-            format!("rust-version {version}")
-        } else {
-            format!("rust-version \"{version}\" must be >= 1.88")
-        },
+    if eocd_rel + 22 > tail.len() {
+        return Ok(());
     }
-}
-
-fn parse_major_minor(version: &str) -> Option<(u32, u32)> {
-    let mut parts = version.trim().split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    Some((major, minor))
-}
-
-fn strip_rust_noise(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index..].starts_with(b"//") {
-            index += 2;
-            while index < bytes.len() && bytes[index] != b'\n' {
-                index += 1;
-            }
-            continue;
-        }
-        if bytes[index..].starts_with(b"/*") {
-            index += 2;
-            let mut depth = 1u32;
-            while index < bytes.len() && depth > 0 {
-                if bytes[index..].starts_with(b"/*") {
-                    depth += 1;
-                    index += 2;
-                } else if bytes[index..].starts_with(b"*/") {
-                    depth -= 1;
-                    index += 2;
-                } else {
-                    if bytes[index] == b'\n' {
-                        out.push(b'\n');
-                    }
-                    index += 1;
-                }
-            }
-            out.push(b' ');
-            continue;
-        }
-        if bytes[index] == b'"' {
-            index += 1;
-            while index < bytes.len() {
-                match bytes[index] {
-                    b'\\' => {
-                        if index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
-                            out.push(b'\n');
-                        }
-                        index = (index + 2).min(bytes.len());
-                    }
-                    b'"' => {
-                        index += 1;
-                        break;
-                    }
-                    b'\n' => {
-                        out.push(b'\n');
-                        index += 1;
-                    }
-                    _ => index += 1,
-                }
-            }
-            out.push(b' ');
-            continue;
-        }
-        out.push(bytes[index]);
-        index += 1;
+    let eocd = &tail[eocd_rel..];
+    let entries = usize::from(u16::from_le_bytes([eocd[10], eocd[11]]));
+    let central_size = u64::from(u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]));
+    let central_offset = u64::from(u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]));
+    if entries == usize::from(u16::MAX)
+        || central_size == u64::from(u32::MAX)
+        || central_offset == u64::from(u32::MAX)
+        || central_offset.saturating_add(central_size) > len
+    {
+        return Ok(());
     }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-struct FnSpan {
-    name: String,
-    start_line: usize,
-    end_line: usize,
-}
-
-fn find_fn_spans(stripped: &str) -> Vec<FnSpan> {
-    let bytes = stripped.as_bytes();
-    let mut spans = Vec::new();
-    let mut index = 0;
-    while index + 3 < bytes.len() {
-        if !stripped[index..].starts_with("fn ") {
-            index += 1;
-            continue;
-        }
-        let before_ok =
-            index == 0 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
-        if !before_ok {
-            index += 3;
-            continue;
-        }
-        let name_start = index + 3;
-        let mut name_end = name_start;
-        while name_end < bytes.len()
-            && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'_')
-        {
-            name_end += 1;
-        }
-        let name = &stripped[name_start..name_end];
-        if name.is_empty() {
-            index += 3;
-            continue;
-        }
-        let Some(open_rel) = stripped[name_end..].find('{') else {
-            index = name_end;
-            continue;
-        };
-        let open = name_end + open_rel;
-        let mut depth = 0usize;
-        let mut end = None;
-        for (offset, ch) in stripped[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        end = Some(open + offset);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(close) = end else {
-            index = open + 1;
-            continue;
-        };
-        let start_line = stripped[..index]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count()
-            + 1;
-        let end_line = stripped[..close]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count()
-            + 1;
-        spans.push(FnSpan {
-            name: name.to_owned(),
-            start_line,
-            end_line,
-        });
-        index = close + 1;
+    if entries > MAX_ARCHIVE_ENTRIES {
+        return Err(format!(
+            "{} contains too many entries ({entries} > {MAX_ARCHIVE_ENTRIES})",
+            path.display()
+        ));
     }
-    spans
+    file.seek(SeekFrom::Start(central_offset))
+        .map_err(|err| format!("unable to seek {}: {err}", path.display()))?;
+    let mut central = vec![0u8; central_size as usize];
+    file.read_exact(&mut central)
+        .map_err(|err| format!("unable to read {}: {err}", path.display()))?;
+    let mut pos = 0usize;
+    let mut seen = HashSet::new();
+    for _ in 0..entries {
+        if pos + 46 > central.len() || central[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            return Ok(());
+        }
+        let name_len = usize::from(u16::from_le_bytes([central[pos + 28], central[pos + 29]]));
+        let extra_len = usize::from(u16::from_le_bytes([central[pos + 30], central[pos + 31]]));
+        let comment_len = usize::from(u16::from_le_bytes([central[pos + 32], central[pos + 33]]));
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        let record_end = name_end + extra_len + comment_len;
+        if record_end > central.len() {
+            return Ok(());
+        }
+        let name = String::from_utf8_lossy(&central[name_start..name_end]).into_owned();
+        if !seen.insert(name.clone()) {
+            return Err(format!(
+                "{} contains duplicate archive entry `{name}`",
+                path.display()
+            ));
+        }
+        pos = record_end;
+    }
+    Ok(())
 }
 
-fn is_lifecycle_fn(name: &str) -> bool {
-    name.starts_with("on_")
-        || name.contains("tick")
-        || matches!(
-            name,
-            "server_stopping" | "player_logged_in" | "register_commands" | "enable" | "disable"
+fn checks_passed(checks: &[LauncherCheck]) -> bool {
+    checks.iter().all(|check| check.passed)
+}
+
+fn validate_archive_entry_name(path: &Path, name: &str) -> Result<(), String> {
+    let unsafe_path = || {
+        format!(
+            "{} contains unsafe archive entry path {name:?}",
+            path.display()
         )
-}
-
-fn scan_lifecycle_patterns(dir: &Path) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut files = Vec::new();
-    let src_dir = dir.join("src");
-    if src_dir.is_dir() {
-        collect_rs_files_for_scan(&src_dir, &src_dir, &mut files);
-    }
-    let mut sleep_findings = Vec::new();
-    let mut fs_findings = Vec::new();
-    let mut unwrap_findings = Vec::new();
-    for (relative, path) in files {
-        let Ok(source) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let stripped = strip_rust_noise(&source);
-        let spans = find_fn_spans(&stripped);
-        for (line_index, line) in stripped.lines().enumerate() {
-            let line_no = line_index + 1;
-            if line.contains("std::thread::sleep") || line.contains("thread::sleep") {
-                sleep_findings.push(format!(
-                    "{relative}:{line_no}: blocking std::thread::sleep call"
-                ));
-            }
-            let enclosing = spans
-                .iter()
-                .find(|span| span.start_line <= line_no && line_no <= span.end_line);
-            let Some(span) = enclosing else {
-                continue;
-            };
-            if span.name.contains("tick") && (line.contains("fs::") || line.contains("File::")) {
-                fs_findings.push(format!(
-                    "{relative}:{line_no}: blocking filesystem call in {}",
-                    span.name
-                ));
-            }
-            if is_lifecycle_fn(&span.name)
-                && (line.contains(".unwrap()") || line.contains(".expect("))
-            {
-                unwrap_findings.push(format!(
-                    "{relative}:{line_no}: unwrap/expect in lifecycle fn {}",
-                    span.name
-                ));
-            }
-        }
-    }
-    (sleep_findings, fs_findings, unwrap_findings)
-}
-
-fn collect_rs_files_for_scan(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
     };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .collect();
-    paths.sort();
-    for path in paths {
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if metadata.is_dir() {
-            collect_rs_files_for_scan(base, &path, out);
-        } else if metadata.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
-            let relative = path
-                .strip_prefix(base)
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| path.display().to_string());
-            out.push((relative, path));
-        }
+    if name.is_empty() || name.contains('\0') || name.contains('\\') {
+        return Err(unsafe_path());
     }
+    let bytes = name.as_bytes();
+    if bytes.first() == Some(&b'/')
+        || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
+    {
+        return Err(unsafe_path());
+    }
+    if name
+        .split('/')
+        .any(|component| component.is_empty() || component == "." || component == "..")
+    {
+        return Err(unsafe_path());
+    }
+    Ok(())
 }
 
 static TEMP_OUTPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1031,10 +656,71 @@ fn write_zip_archive(file: File, path: &Path, entries: &[(String, Vec<u8>)]) -> 
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+
+    const VALID_MANIFEST: &str = r#"id = "demo_plugin"
+name = "Demo Plugin"
+version = "0.1.0"
+side = "server"
+api = "0.2"
+license = "MIT"
+description = "Clean-room demo plugin"
+authors = ["Sunrise"]
+
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+sunrise = "72f9a5b6c515ff687ef9df646bb2b897d59b4f8c"
+"#;
+
+    const VALID_CARGO: &str = r#"[package]
+name = "demo_plugin"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[workspace]
+
+[dependencies]
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2" }
+"#;
+
+    const VALID_LOCK: &str = r#"# This file is automatically @generated by Cargo.
+version = 4
+
+[[package]]
+name = "sunrise-plugin-sdk"
+version = "8.1.2"
+source = "git+https://github.com/darkliro/sunrise-plugin-sdk?tag=v8.1.2#8b8ff298440acf096fef69845c4f9f19e2d97e90"
+"#;
+
+    const VALID_LICENSE: &str = r#"MIT License
+
+Copyright (c) 2026 Sunrise SDK Bridge contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software.
+"#;
+
+    const VALID_README: &str = r#"# Demo Plugin
+
+A clean-room Sunrise plugin with zero upstream Java code.
+"#;
+
+    const VALID_LIB: &str = r#"#![forbid(unsafe_code)]
+
+pub fn on_enable() {}
+"#;
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -1065,84 +751,140 @@ mod tests {
         }
     }
 
+    fn write_plugin_project(plugin: &Path) {
+        fs::create_dir_all(plugin.join("src")).unwrap_or_default();
+        fs::write(plugin.join("sunrise-mod.toml"), VALID_MANIFEST).unwrap_or_default();
+        fs::write(plugin.join("Cargo.toml"), VALID_CARGO).unwrap_or_default();
+        fs::write(plugin.join("Cargo.lock"), VALID_LOCK).unwrap_or_default();
+        fs::write(plugin.join("LICENSE"), VALID_LICENSE).unwrap_or_default();
+        fs::write(plugin.join("README.md"), VALID_README).unwrap_or_default();
+        fs::write(plugin.join("src/lib.rs"), VALID_LIB).unwrap_or_default();
+    }
+
+    fn archive_file(name: &str, content: &str) -> ArchiveFile {
+        ArchiveFile {
+            name: name.to_owned(),
+            bytes: content.as_bytes().to_vec(),
+        }
+    }
+
+    fn valid_archive_files() -> Vec<ArchiveFile> {
+        vec![
+            archive_file("sunrise-mod.toml", VALID_MANIFEST),
+            archive_file("Cargo.toml", VALID_CARGO),
+            archive_file("Cargo.lock", VALID_LOCK),
+            archive_file("LICENSE", VALID_LICENSE),
+            archive_file("README.md", VALID_README),
+            archive_file("src/lib.rs", VALID_LIB),
+            ArchiveFile {
+                name: "libdemo_plugin.so".to_owned(),
+                bytes: b"fake-cdylib-bytes".to_vec(),
+            },
+        ]
+    }
+
+    fn replace_file(files: &mut Vec<ArchiveFile>, name: &str, content: &str) {
+        for file in files.iter_mut() {
+            if file.name == name {
+                file.bytes = content.as_bytes().to_vec();
+                return;
+            }
+        }
+        files.push(archive_file(name, content));
+    }
+
+    fn write_archive(path: &Path, files: &[ArchiveFile]) {
+        let file = File::create(path).unwrap_or_else(|err| panic!("{err}"));
+        let mut zip = ZipWriter::new(file);
+        for entry in files {
+            zip.start_file(entry.name.as_str(), SimpleFileOptions::default())
+                .unwrap_or_else(|err| panic!("{err}"));
+            zip.write_all(&entry.bytes)
+                .unwrap_or_else(|err| panic!("{err}"));
+        }
+        zip.finish().unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    fn inspect_files(temp: &TempDir, label: &str, files: &[ArchiveFile]) -> SmodArchiveReport {
+        let path = temp.path().join(format!("{label}.smod"));
+        write_archive(&path, files);
+        inspect_smod_archive(&path).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    fn failed_check_names(report: &SmodArchiveReport) -> Vec<&str> {
+        report
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| check.name.as_str())
+            .collect()
+    }
+
     #[test]
-    fn parse_manifest_requires_id_version_and_server_side() {
-        let manifest = parse_manifest(
-            "id = \"demo_plugin\" # comment\nversion = \"0.1.0\"\nside = \"server\"\n[native]\ngame = \"26.3\"\n",
-        )
-        .unwrap_or_else(|err| panic!("{err}"));
+    fn parse_manifest_requires_valid_launcher_manifest() {
+        let manifest = parse_manifest(VALID_MANIFEST).unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(manifest.id, "demo_plugin");
         assert_eq!(manifest.version, "0.1.0");
         assert_eq!(manifest.side, "server");
 
-        let missing_id = parse_manifest("version = \"0.1.0\"\nside = \"server\"\n")
+        let missing_id = parse_manifest(&VALID_MANIFEST.replace("id = \"demo_plugin\"\n", ""))
             .err()
             .unwrap_or_default();
-        assert!(missing_id.contains("missing required field `id`"));
+        assert!(missing_id.contains("id"), "error: {missing_id}");
 
-        let missing_version = parse_manifest("id = \"demo\"\nside = \"server\"\n")
+        let missing_version = parse_manifest(&VALID_MANIFEST.replace("version = \"0.1.0\"\n", ""))
             .err()
             .unwrap_or_default();
-        assert!(missing_version.contains("missing required field `version`"));
+        assert!(
+            missing_version.contains("version"),
+            "error: {missing_version}"
+        );
 
-        let wrong_side = parse_manifest("id = \"demo\"\nversion = \"0.1.0\"\nside = \"client\"\n")
-            .err()
-            .unwrap_or_default();
-        assert!(wrong_side.contains("side must be \"server\""));
+        let wrong_side =
+            parse_manifest(&VALID_MANIFEST.replace("side = \"server\"", "side = \"client\""))
+                .err()
+                .unwrap_or_default();
+        assert!(wrong_side.contains("side"), "error: {wrong_side}");
     }
 
     #[test]
     fn parse_manifest_rejects_malformed_toml_and_wrong_types() {
-        let manifest = parse_manifest(
-            "id = \"demo_plugin\"\nversion = \"0.1.0\"\nside = \"server\"\n[native] # trailing comment\nfoo = \"bar\" # inline\n",
-        )
-        .unwrap_or_else(|err| panic!("{err}"));
+        let manifest = parse_manifest(&format!("{VALID_MANIFEST}\n# trailing comment\n"))
+            .unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(manifest.id, "demo_plugin");
 
-        let malformed = parse_manifest(
-            "id = \"demo_plugin\"\nversion = \"0.1.0\"\nside = \"server\"\nbroken = [\n",
-        )
-        .err()
-        .unwrap_or_default();
+        let malformed = parse_manifest("id = \"demo_plugin\"\nbroken = [\n")
+            .err()
+            .unwrap_or_default();
         assert!(
-            malformed.contains("invalid TOML"),
+            malformed.contains("invalid sunrise-mod.toml"),
             "unexpected: {malformed}"
         );
 
-        let wrong_type = parse_manifest("id = 42\nversion = \"0.1.0\"\nside = \"server\"\n")
+        let wrong_type = parse_manifest(&VALID_MANIFEST.replace("id = \"demo_plugin\"", "id = 42"))
             .err()
             .unwrap_or_default();
         assert!(
-            wrong_type.contains("must be a string"),
+            wrong_type.contains("id") || wrong_type.contains("invalid type"),
             "unexpected: {wrong_type}"
         );
 
-        let empty = parse_manifest("id = \"\"\nversion = \"0.1.0\"\nside = \"server\"\n")
+        let empty = parse_manifest(&VALID_MANIFEST.replace("id = \"demo_plugin\"", "id = \"\""))
             .err()
             .unwrap_or_default();
-        assert!(empty.contains("must not be empty"));
+        assert!(empty.contains("must match"), "unexpected: {empty}");
     }
 
     #[test]
-    fn archive_contains_manifest_lock_sources_and_cdylib() {
+    fn archive_contains_manifest_lock_sources_resources_and_cdylib() {
         let temp = TempDir::new("archive");
         let plugin = temp.path().join("demo-plugin");
+        write_plugin_project(&plugin);
         fs::create_dir_all(plugin.join("src/nested")).unwrap_or_default();
-        let manifest_text = "id = \"demo_plugin\"\nname = \"Demo\"\nversion = \"0.1.0\"\nside = \"server\"\n[native]\ngame = \"26.3\"\n";
-        fs::write(plugin.join("sunrise-mod.toml"), manifest_text).unwrap_or_default();
-        fs::write(
-            plugin.join("Cargo.toml"),
-            "[package]\nname = \"demo-plugin\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n\n[dependencies]\nsunrise-plugin-sdk = { git = \"https://github.com/darkliro/sunrise-plugin-sdk\", tag = \"v8.1.2\" }\n",
-        )
-        .unwrap_or_default();
-        fs::write(plugin.join("Cargo.lock"), "version = 4\n").unwrap_or_default();
-        fs::write(plugin.join("LICENSE"), "MIT\n").unwrap_or_default();
-        fs::write(
-            plugin.join("src/lib.rs"),
-            "#![forbid(unsafe_code)]\npub const X: u8 = 1;\n",
-        )
-        .unwrap_or_default();
         fs::write(plugin.join("src/nested/mod.rs"), "pub const Y: u8 = 2;\n").unwrap_or_default();
+        fs::write(plugin.join("sim.toml"), "[scenario]\nname = \"demo\"\n").unwrap_or_default();
+        fs::create_dir_all(plugin.join("resources")).unwrap_or_default();
+        fs::write(plugin.join("resources/data.txt"), b"resource").unwrap_or_default();
         let artifact = plugin.join("libdemo_plugin.so");
         fs::write(&artifact, b"fake-cdylib-bytes").unwrap_or_default();
 
@@ -1159,36 +901,42 @@ mod tests {
             .collect();
         assert_eq!(dist_entries, vec!["demo.smod"]);
 
-        let file = File::open(&out).unwrap_or_else(|err| panic!("{err}"));
-        let mut archive = zip::ZipArchive::new(file).unwrap_or_else(|err| panic!("{err}"));
-        let mut names = Vec::new();
-        for index in 0..archive.len() {
-            if let Ok(entry) = archive.by_index(index) {
-                names.push(entry.name().to_owned());
-            }
-        }
-        names.sort();
+        let inspected = inspect_smod_archive(&out).unwrap_or_else(|err| panic!("{err}"));
+        assert!(inspected.checks.iter().all(|check| check.passed));
+        assert!(inspected.diagnostics.is_empty());
+        assert_eq!(inspected.path, out.display().to_string());
         assert_eq!(
-            names,
+            inspected.entries,
             vec![
                 "Cargo.lock",
                 "Cargo.toml",
                 "LICENSE",
+                "README.md",
                 "libdemo_plugin.so",
+                "resources/data.txt",
+                "sim.toml",
                 "src/lib.rs",
                 "src/nested/mod.rs",
                 "sunrise-mod.toml",
             ]
         );
-        let inspected = inspect_smod_archive(&out).unwrap_or_else(|err| panic!("{err}"));
-        assert!(inspected.contains(&"LICENSE".to_owned()));
+        assert!(inspected.entries.contains(&"LICENSE".to_owned()));
+        assert!(
+            inspected
+                .checks
+                .iter()
+                .any(|check| check.name == "rust_analysis")
+        );
+
+        let file = File::open(&out).unwrap_or_else(|err| panic!("{err}"));
+        let mut archive = zip::ZipArchive::new(file).unwrap_or_else(|err| panic!("{err}"));
         let mut archived_manifest = String::new();
         archive
             .by_name("sunrise-mod.toml")
             .unwrap_or_else(|err| panic!("{err}"))
             .read_to_string(&mut archived_manifest)
             .unwrap_or_default();
-        assert_eq!(archived_manifest, manifest_text);
+        assert_eq!(archived_manifest, VALID_MANIFEST);
         let mut archived_artifact = Vec::new();
         archive
             .by_name("libdemo_plugin.so")
@@ -1196,6 +944,141 @@ mod tests {
             .read_to_end(&mut archived_artifact)
             .unwrap_or_default();
         assert_eq!(archived_artifact, b"fake-cdylib-bytes");
+    }
+
+    #[test]
+    fn inspect_archive_rejects_empty_license_and_missing_clean_room_readme() {
+        let temp = TempDir::new("invalid-docs");
+        let mut files = valid_archive_files();
+        replace_file(&mut files, "LICENSE", "");
+        let report = inspect_files(&temp, "empty-license", &files);
+        assert!(!report.checks.iter().all(|check| check.passed));
+        assert!(failed_check_names(&report).contains(&"license"));
+        assert!(report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code.as_deref() == Some("E_LAUNCHER_LICENSE_INVALID")
+        }));
+
+        let mut files = valid_archive_files();
+        replace_file(&mut files, "README.md", "# Demo Plugin\n");
+        let report = inspect_files(&temp, "bad-readme", &files);
+        assert!(!report.checks.iter().all(|check| check.passed));
+        assert!(failed_check_names(&report).contains(&"readme_clean_room"));
+        assert!(report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code.as_deref() == Some("E_LAUNCHER_README_CLEAN_ROOM")
+        }));
+
+        let mut files = valid_archive_files();
+        files.retain(|file| file.name != "README.md");
+        let report = inspect_files(&temp, "missing-readme", &files);
+        assert!(failed_check_names(&report).contains(&"archive_entries"));
+        assert!(failed_check_names(&report).contains(&"readme_clean_room"));
+    }
+
+    #[test]
+    fn inspect_archive_rejects_wrong_manifest_and_path_dependency() {
+        let temp = TempDir::new("invalid-manifest");
+        let mut files = valid_archive_files();
+        replace_file(
+            &mut files,
+            "sunrise-mod.toml",
+            &VALID_MANIFEST.replace("api = \"0.2\"", "api = \"0.3\""),
+        );
+        let report = inspect_files(&temp, "wrong-api", &files);
+        assert!(!report.checks.iter().all(|check| check.passed));
+        assert!(failed_check_names(&report).contains(&"manifest_schema"));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| { diagnostic.code.as_deref() == Some("E_LAUNCHER_API") })
+        );
+
+        let mut files = valid_archive_files();
+        replace_file(
+            &mut files,
+            "Cargo.toml",
+            &VALID_CARGO.replace(
+                "{ git = \"https://github.com/darkliro/sunrise-plugin-sdk\", tag = \"v8.1.2\" }",
+                "{ path = \"../sunrise-plugin-sdk\" }",
+            ),
+        );
+        let report = inspect_files(&temp, "path-dep", &files);
+        assert!(!report.checks.iter().all(|check| check.passed));
+        assert!(failed_check_names(&report).contains(&"sdk_pin"));
+        assert!(report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code.as_deref() == Some("E_LAUNCHER_DEPENDENCY_PATH")
+        }));
+    }
+
+    #[test]
+    fn inspect_archive_rejects_unsafe_and_unwrap_ast() {
+        let temp = TempDir::new("invalid-ast");
+        let mut files = valid_archive_files();
+        replace_file(
+            &mut files,
+            "src/lib.rs",
+            "#![forbid(unsafe_code)]\n\npub fn bad() {\n    unsafe {}\n}\n",
+        );
+        let report = inspect_files(&temp, "unsafe", &files);
+        assert!(!report.checks.iter().all(|check| check.passed));
+        assert!(failed_check_names(&report).contains(&"rust_analysis"));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_deref() == Some("E_UNSAFE_CODE"))
+        );
+
+        let mut files = valid_archive_files();
+        replace_file(
+            &mut files,
+            "src/lib.rs",
+            "#![forbid(unsafe_code)]\n\npub fn on_enable() {\n    let value = Some(1);\n    value.unwrap();\n}\n",
+        );
+        let report = inspect_files(&temp, "unwrap", &files);
+        assert!(!report.checks.iter().all(|check| check.passed));
+        assert!(failed_check_names(&report).contains(&"rust_analysis"));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_deref() == Some("E_LIFECYCLE_UNWRAP"))
+        );
+    }
+
+    #[test]
+    fn inspect_archive_rejects_unsafe_traversal_and_duplicate_entries() {
+        let temp = TempDir::new("unsafe-paths");
+        let traversal = temp.path().join("traversal.smod");
+        let file = File::create(&traversal).unwrap_or_else(|err| panic!("{err}"));
+        let mut zip = ZipWriter::new(file);
+        zip.start_file("../escape.txt", SimpleFileOptions::default())
+            .unwrap_or_else(|err| panic!("{err}"));
+        zip.write_all(b"bad").unwrap_or_default();
+        zip.start_file("sunrise-mod.toml", SimpleFileOptions::default())
+            .unwrap_or_else(|err| panic!("{err}"));
+        zip.write_all(VALID_MANIFEST.as_bytes()).unwrap_or_default();
+        zip.finish().unwrap_or_else(|err| panic!("{err}"));
+        let err = inspect_smod_archive(&traversal).err().unwrap_or_default();
+        assert!(err.contains("unsafe archive entry path"), "error: {err}");
+
+        let duplicate = temp.path().join("duplicate.smod");
+        let mut files = valid_archive_files();
+        files.push(archive_file("LICENSS", VALID_LICENSE));
+        write_archive(&duplicate, &files);
+        let bytes = fs::read(&duplicate).unwrap_or_default();
+        let mut patched = bytes.clone();
+        let mut replaced = false;
+        for index in 0..=patched.len().saturating_sub(7) {
+            if &patched[index..index + 7] == b"LICENSS" {
+                patched[index..index + 7].copy_from_slice(b"LICENSE");
+                replaced = true;
+            }
+        }
+        assert!(replaced);
+        fs::write(&duplicate, &patched).unwrap_or_default();
+        let err = inspect_smod_archive(&duplicate).err().unwrap_or_default();
+        assert!(err.contains("duplicate archive entry"), "error: {err}");
     }
 
     #[test]
@@ -1272,34 +1155,42 @@ mod tests {
         assert!(error.contains("missing sunrise-mod.toml"));
 
         let plugin = temp.path().join("plugin");
-        fs::create_dir_all(plugin.join("src")).unwrap_or_default();
-        fs::write(
-            plugin.join("sunrise-mod.toml"),
-            "id = \"p\"\nversion = \"0.1.0\"\nside = \"server\"\n",
-        )
-        .unwrap_or_default();
-        fs::write(plugin.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap_or_default();
-        fs::write(plugin.join("src/lib.rs"), "").unwrap_or_default();
-        let artifact = temp.path().join("libp.so");
+        write_plugin_project(&plugin);
+        fs::remove_file(plugin.join("Cargo.lock")).unwrap_or_default();
+        let artifact = plugin.join("libp.so");
         fs::write(&artifact, b"x").unwrap_or_default();
         let manifest = read_manifest(&plugin).unwrap_or_else(|err| panic!("{err}"));
         let error = pack_with_artifact(&plugin, &temp.path().join("p.smod"), manifest, &artifact)
             .err()
             .unwrap_or_default();
-        assert!(error.contains("missing Cargo.lock"));
+        assert!(error.contains("missing Cargo.lock"), "error: {error}");
+        assert!(!temp.path().join("p.smod").exists());
+    }
+
+    #[test]
+    fn pack_with_artifact_rejects_launcher_violations_before_writing() {
+        let temp = TempDir::new("violations");
+        let plugin = temp.path().join("plugin");
+        write_plugin_project(&plugin);
+        fs::write(plugin.join("LICENSE"), "").unwrap_or_default();
+        let artifact = plugin.join("libdemo_plugin.so");
+        fs::write(&artifact, b"x").unwrap_or_default();
+        let manifest = read_manifest(&plugin).unwrap_or_else(|err| panic!("{err}"));
+        let out = temp.path().join("out.smod");
+        let error = pack_with_artifact(&plugin, &out, manifest, &artifact)
+            .err()
+            .unwrap_or_default();
+        assert!(error.contains("launcher readiness validation failed"));
+        assert!(error.contains("license"), "error: {error}");
+        assert!(!out.exists());
     }
 
     #[test]
     fn pack_with_locked_checks_lockfile_before_cargo_build() {
         let temp = TempDir::new("locked-missing");
         let plugin = temp.path().join("plugin");
-        fs::create_dir_all(&plugin).unwrap_or_default();
-        fs::write(
-            plugin.join("sunrise-mod.toml"),
-            "id = \"p\"\nversion = \"0.1.0\"\nside = \"server\"\n",
-        )
-        .unwrap_or_default();
-        fs::write(plugin.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap_or_default();
+        write_plugin_project(&plugin);
+        fs::remove_file(plugin.join("Cargo.lock")).unwrap_or_default();
         let error = pack_plugin_with_options(&plugin, &temp.path().join("p.smod"), false, true)
             .err()
             .unwrap_or_default();

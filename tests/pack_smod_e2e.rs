@@ -64,7 +64,15 @@ fn pack_smod_script_builds_bundle_with_manifest_and_lock() {
     let names: Vec<String> = (0..archive.len())
         .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
         .collect();
-    for required in ["sunrise-mod.toml", "Cargo.lock", "Cargo.toml", "src/lib.rs"] {
+    for required in [
+        "sunrise-mod.toml",
+        "Cargo.toml",
+        "Cargo.lock",
+        "src/lib.rs",
+        "LICENSE",
+        "README.md",
+        "sim.toml",
+    ] {
         assert!(
             names.iter().any(|name| name == required),
             "missing {required} in {names:?}"

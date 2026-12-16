@@ -1,10 +1,12 @@
 //! Static and optional cargo validation for scaffolded Sunrise plugins.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
+
+pub use crate::contracts::StructuredDiagnostic;
+use crate::contracts::{LauncherCheck, LauncherReport};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckItem {
@@ -23,16 +25,6 @@ pub struct CommandReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StructuredDiagnostic {
-    pub level: String,
-    pub code: Option<String>,
-    pub file: Option<String>,
-    pub line: Option<u32>,
-    pub message: String,
-    pub hint: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckReport {
     pub path: String,
     pub ok: bool,
@@ -43,94 +35,9 @@ pub struct CheckReport {
 }
 
 pub fn check_plugin(path: &Path, run_cargo: bool) -> Result<CheckReport, String> {
-    let (root, src_dir) = resolve_root_and_src(path)?;
-    let (sources, file_count) = load_sources(&src_dir)?;
-    let stripped: String = sources
-        .iter()
-        .map(|source| strip_comments_and_literals(source))
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let compact: String = stripped.chars().filter(|ch| !ch.is_whitespace()).collect();
-    let has_api_version = compact.contains("ApiVersion::new(8,0)");
-    let normalized = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-    let has_on_disable = normalized.contains("fn on_disable");
-    let has_unsafe = contains_keyword(&stripped, "unsafe");
-    let has_fixed_rate = contains_keyword(&stripped, "run_at_fixed_rate");
-    let on_disable_body = find_on_disable_body(&stripped);
-    let cancels_fixed_rate = on_disable_body.is_some_and(|body| {
-        body.split_whitespace()
-            .collect::<String>()
-            .contains("cancel(")
-    });
-    let repeating_passed = !has_fixed_rate || cancels_fixed_rate;
-    let repeating_detail = if !has_fixed_rate {
-        format!(
-            "no run_at_fixed_rate repeating tasks found across {file_count} Rust source file(s)"
-        )
-    } else if cancels_fixed_rate {
-        "found run_at_fixed_rate with cancel(...) in on_disable".to_owned()
-    } else {
-        "found run_at_fixed_rate in src/ but on_disable does not call cancel(...); Folia repeating tasks will leak after disable".to_owned()
-    };
-
-    let mut diagnostics = Vec::new();
-    let mut checks = vec![
-        CheckItem {
-            name: "api_version".to_owned(),
-            passed: has_api_version,
-            detail: if has_api_version {
-                format!("found ApiVersion::new(8, 0) across {file_count} Rust source file(s)")
-            } else {
-                "missing ApiVersion::new(8, 0); declare ApiVersion::new(8, 0) in PluginMeta"
-                    .to_owned()
-            },
-        },
-        CheckItem {
-            name: "on_disable".to_owned(),
-            passed: has_on_disable,
-            detail: if has_on_disable {
-                format!("found fn on_disable across {file_count} Rust source file(s)")
-            } else {
-                "missing fn on_disable; implement Plugin::on_disable to clean up owned state"
-                    .to_owned()
-            },
-        },
-        CheckItem {
-            name: "no_unsafe".to_owned(),
-            passed: !has_unsafe,
-            detail: if has_unsafe {
-                "found an unsafe keyword in src/; plugins must be safe Rust".to_owned()
-            } else {
-                format!("no unsafe keyword found across {file_count} Rust source file(s)")
-            },
-        },
-        CheckItem {
-            name: "repeating_task_cleanup".to_owned(),
-            passed: repeating_passed,
-            detail: repeating_detail,
-        },
-        check_cdylib_crate_type(&root),
-    ];
-    for launcher in crate::pack::validate_launcher_readiness(&root) {
-        if launcher.warning && !launcher.passed {
-            for finding in launcher.detail.split(": ").skip(1) {
-                diagnostics.push(StructuredDiagnostic {
-                    level: "warning".to_owned(),
-                    code: Some(launcher.name.clone()),
-                    file: None,
-                    line: None,
-                    message: finding.to_owned(),
-                    hint: None,
-                });
-            }
-        }
-        checks.push(CheckItem {
-            name: launcher.name,
-            passed: launcher.passed || launcher.warning,
-            detail: launcher.detail,
-        });
-    }
+    let root = resolve_root(path)?;
+    let (checks, mut diagnostics) =
+        launcher_report_checks(crate::launcher::validate_project(&root));
 
     let mut cargo_test = None;
     let mut cargo_clippy = None;
@@ -168,73 +75,26 @@ pub fn check_plugin(path: &Path, run_cargo: bool) -> Result<CheckReport, String>
     })
 }
 
-fn find_on_disable_body(stripped: &str) -> Option<&str> {
-    let start = stripped.find("fn on_disable")?;
-    let rest = &stripped[start..];
-    let open = rest.find('{')?;
-    let mut depth = 0usize;
-    for (offset, ch) in rest[open..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(&rest[open..open + offset + 1]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn check_cdylib_crate_type(root: &Path) -> CheckItem {
-    let cargo_path = root.join("Cargo.toml");
-    let content = match fs::read_to_string(&cargo_path) {
-        Ok(content) => content,
-        Err(err) => {
-            return CheckItem {
-                name: "cdylib_crate_type".to_owned(),
-                passed: false,
-                detail: format!(
-                    "unable to read {}: {err}; [lib] crate-type = [\"cdylib\"] is required for pack_smod",
-                    cargo_path.display()
-                ),
-            };
-        }
-    };
-    let parsed: toml::Value = match toml::from_str(&content) {
-        Ok(value) => value,
-        Err(err) => {
-            return CheckItem {
-                name: "cdylib_crate_type".to_owned(),
-                passed: false,
-                detail: format!("Cargo.toml is not valid TOML: {err}"),
-            };
-        }
-    };
-    let has_cdylib = parsed
-        .as_table()
-        .and_then(|table| table.get("lib"))
-        .and_then(toml::Value::as_table)
-        .and_then(|lib| lib.get("crate-type"))
-        .and_then(toml::Value::as_array)
-        .is_some_and(|types| types.iter().any(|kind| kind.as_str() == Some("cdylib")));
+fn launcher_check_item(check: LauncherCheck) -> CheckItem {
     CheckItem {
-        name: "cdylib_crate_type".to_owned(),
-        passed: has_cdylib,
-        detail: if has_cdylib {
-            "Cargo.toml [lib] crate-type includes \"cdylib\"".to_owned()
-        } else {
-            "Cargo.toml [lib] crate-type must include \"cdylib\" so pack_smod can locate the compiled library"
-                .to_owned()
-        },
+        name: check.name,
+        passed: check.passed,
+        detail: check.detail,
     }
 }
 
-fn resolve_root_and_src(path: &Path) -> Result<(PathBuf, PathBuf), String> {
+fn launcher_report_checks(report: LauncherReport) -> (Vec<CheckItem>, Vec<StructuredDiagnostic>) {
+    let checks = report
+        .checks
+        .into_iter()
+        .map(launcher_check_item)
+        .collect::<Vec<_>>();
+    (checks, report.diagnostics)
+}
+
+fn resolve_root(path: &Path) -> Result<PathBuf, String> {
     if path.join("src").is_dir() {
-        return Ok((path.to_path_buf(), path.join("src")));
+        return Ok(path.to_path_buf());
     }
     if path.is_dir() && path.file_name().and_then(|name| name.to_str()) == Some("src") {
         let root = path
@@ -242,107 +102,12 @@ fn resolve_root_and_src(path: &Path) -> Result<(PathBuf, PathBuf), String> {
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        return Ok((root, path.to_path_buf()));
+        return Ok(root);
     }
     Err(format!(
         "no src directory found for plugin path {}",
         path.display()
     ))
-}
-
-fn load_sources(src_dir: &Path) -> Result<(Vec<String>, usize), String> {
-    let mut files = Vec::new();
-    collect_rs_files(src_dir, &mut files)?;
-    if files.is_empty() {
-        return Err(format!(
-            "no Rust source files found under {}",
-            src_dir.display()
-        ));
-    }
-    let mut sources = Vec::with_capacity(files.len());
-    for file in &files {
-        let source = fs::read_to_string(file)
-            .map_err(|err| format!("failed to read {}: {err}", file.display()))?;
-        sources.push(source);
-    }
-    let count = files.len();
-    Ok((sources, count))
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let mut entries = Vec::new();
-    for entry in
-        fs::read_dir(dir).map_err(|err| format!("failed to read {}: {err}", dir.display()))?
-    {
-        let entry = entry.map_err(|err| format!("failed to read {}: {err}", dir.display()))?;
-        entries.push(entry.path());
-    }
-    entries.sort();
-    for path in entries {
-        let metadata = fs::metadata(&path)
-            .map_err(|err| format!("failed to inspect {}: {err}", path.display()))?;
-        if metadata.is_dir() {
-            collect_rs_files(&path, out)?;
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn strip_comments_and_literals(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index..].starts_with(b"//") {
-            index += 2;
-            while index < bytes.len() && bytes[index] != b'\n' {
-                index += 1;
-            }
-            continue;
-        }
-        if bytes[index..].starts_with(b"/*") {
-            index += 2;
-            let mut depth = 1u32;
-            while index < bytes.len() && depth > 0 {
-                if bytes[index..].starts_with(b"/*") {
-                    depth += 1;
-                    index += 2;
-                } else if bytes[index..].starts_with(b"*/") {
-                    depth -= 1;
-                    index += 2;
-                } else {
-                    index += 1;
-                }
-            }
-            out.push(b' ');
-            continue;
-        }
-        if bytes[index] == b'"' {
-            index += 1;
-            while index < bytes.len() {
-                match bytes[index] {
-                    b'\\' => index = (index + 2).min(bytes.len()),
-                    b'"' => {
-                        index += 1;
-                        break;
-                    }
-                    _ => index += 1,
-                }
-            }
-            out.push(b' ');
-            continue;
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn contains_keyword(code: &str, keyword: &str) -> bool {
-    code.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-        .any(|token| token == keyword)
 }
 
 fn parse_compiler_diagnostics(stdout: &str) -> Vec<StructuredDiagnostic> {
@@ -391,12 +156,17 @@ fn parse_compiler_diagnostic(line: &str) -> Option<StructuredDiagnostic> {
         .and_then(|span| span.get("line_start"))
         .and_then(serde_json::Value::as_u64)
         .and_then(|number| u32::try_from(number).ok());
+    let column = primary
+        .and_then(|span| span.get("column_start"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|number| u32::try_from(number).ok());
     let hint = diagnostic_hint(code.as_deref(), &text);
     Some(StructuredDiagnostic {
         level,
         code,
         file,
         line,
+        column,
         message: text,
         hint,
     })
@@ -456,6 +226,7 @@ fn run_command(root: &Path, label: &str, args: &[&str]) -> Result<CommandReport,
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
@@ -489,23 +260,74 @@ mod tests {
         }
     }
 
+    const VALID_CARGO_TOML: &str = r#"[package]
+name = "demo"
+version = "0.1.0"
+rust-version = "1.88"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2" }
+"#;
+
+    const VALID_CARGO_LOCK: &str = r#"version = 4
+
+[[package]]
+name = "sunrise-plugin-sdk"
+version = "8.1.2"
+"#;
+
+    const VALID_LICENSE: &str = "MIT License\n\nCopyright (c) 2026 Sunrise Plugin Authors\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction.\n";
+
+    const VALID_README: &str = "# Demo\n\nThis plugin is a clean-room implementation and contains zero upstream Java code.\n";
+
+    const VALID_MANIFEST: &str = "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nside = \"server\"\napi = \"0.2\"\nlicense = \"MIT\"\ncapabilities = [\"registries\"]\n\n[native]\ngame = \"26.3\"\nsunrise = \"72f9a5b6c515ff687ef9df646bb2b897d59b4f8c\"\n";
+
+    const VALID_BASE_SOURCE: &str = "#![forbid(unsafe_code)]\nfn on_disable() {}\n";
+
+    fn write_valid_fixture(temp: &TempDir, source: &str) {
+        fs::write(temp.path().join("Cargo.toml"), VALID_CARGO_TOML).unwrap_or_default();
+        fs::write(temp.path().join("Cargo.lock"), VALID_CARGO_LOCK).unwrap_or_default();
+        fs::write(temp.path().join("LICENSE"), VALID_LICENSE).unwrap_or_default();
+        fs::write(temp.path().join("README.md"), VALID_README).unwrap_or_default();
+        fs::write(temp.path().join("sunrise-mod.toml"), VALID_MANIFEST).unwrap_or_default();
+        fs::write(temp.path().join("src/lib.rs"), source).unwrap_or_default();
+    }
+
+    fn check_item<'a>(report: &'a CheckReport, name: &str) -> &'a CheckItem {
+        report
+            .checks
+            .iter()
+            .find(|item| item.name == name)
+            .unwrap_or_else(|| panic!("missing check {name}"))
+    }
+
+    fn assert_check_fails(
+        label: &str,
+        check_name: &str,
+        mutate: impl FnOnce(&Path),
+    ) -> CheckReport {
+        let temp = TempDir::new(label);
+        write_valid_fixture(&temp, VALID_BASE_SOURCE);
+        mutate(temp.path());
+        let report = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
+        assert!(!report.ok, "report should fail: {report:?}");
+        assert!(
+            !check_item(&report, check_name).passed,
+            "check {check_name} should fail: {}",
+            check_item(&report, check_name).detail
+        );
+        report
+    }
+
     #[test]
     fn valid_plugin_passes_static_checks_without_running_cargo() {
         let temp = TempDir::new("valid");
-        let source = r#"#![forbid(unsafe_code)]
-use sunrise_plugin_sdk::prelude::*;
-// No unsafe keyword here.
-fn meta() -> PluginMeta {
-    PluginMeta::new("valid", "0.1.0").with_api_version(ApiVersion::new(8, 0))
-}
-impl Plugin for ValidPlugin {
-    fn meta(&self) -> &PluginMeta { &self.meta }
-    fn on_disable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> { Ok(()) }
-}
-"#;
-        write_valid_fixture(&temp, source);
+        write_valid_fixture(&temp, VALID_BASE_SOURCE);
         let report = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
-        assert!(report.ok);
+        assert!(report.ok, "report: {report:?}");
         assert!(report.cargo_test.is_none());
         assert!(report.cargo_clippy.is_none());
         assert!(report.checks.iter().all(|item| item.passed));
@@ -517,20 +339,15 @@ impl Plugin for ValidPlugin {
         assert_eq!(
             names,
             vec![
-                "api_version",
-                "on_disable",
-                "no_unsafe",
-                "repeating_task_cleanup",
-                "cdylib_crate_type",
-                "manifest",
+                "manifest_schema",
                 "native_section",
                 "sdk_pin",
-                "license",
                 "cargo_lock",
-                "forbid_unsafe_code",
+                "license",
+                "readme_clean_room",
                 "rust_version",
-                "blocking_tick_calls",
-                "lifecycle_unwrap_expect"
+                "cdylib_crate_type",
+                "rust_analysis"
             ]
         );
         let json = serde_json::to_string(&report).unwrap_or_default();
@@ -538,52 +355,133 @@ impl Plugin for ValidPlugin {
     }
 
     #[test]
-    fn missing_hooks_and_unsafe_code_fail_with_diagnostics() {
-        let temp = TempDir::new("invalid");
-        let source = r#"pub fn bad() {
-    unsafe { core::hint::unreachable_unchecked() }
-}
-"#;
-        fs::write(temp.path().join("src/lib.rs"), source).unwrap_or_default();
-        let report = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
-        assert!(!report.ok);
-        let failed: Vec<&str> = report
-            .checks
-            .iter()
-            .filter(|item| !item.passed)
-            .map(|item| item.name.as_str())
-            .collect();
-        assert_eq!(
-            failed,
-            vec![
-                "api_version",
-                "on_disable",
-                "no_unsafe",
-                "cdylib_crate_type",
-                "manifest",
-                "native_section",
-                "sdk_pin",
-                "license",
-                "cargo_lock",
-                "forbid_unsafe_code",
-                "rust_version"
-            ]
-        );
-    }
-
-    #[test]
-    fn unsafe_in_strings_or_comments_is_ignored_and_equivalent_spacing_is_accepted() {
+    fn unsafe_in_comments_and_strings_is_ignored() {
         let temp = TempDir::new("noise");
         let source = r#"#![forbid(unsafe_code)]
 // unsafe is not allowed here
 const _NOTE: &str = "unsafe";
 fn on_disable() {}
-fn meta() -> ApiVersion { ApiVersion::new(8,0) }
 "#;
         write_valid_fixture(&temp, source);
         let report = check_plugin(temp.path().join("src").as_path(), false)
             .unwrap_or_else(|err| panic!("{err}"));
         assert!(report.ok, "report: {report:?}");
+    }
+
+    #[test]
+    fn unsafe_code_fails_and_reports_file_line_diagnostics() {
+        let temp = TempDir::new("unsafe");
+        let source = r#"#![forbid(unsafe_code)]
+fn on_enable() {
+    unsafe { core::hint::unreachable_unchecked() }
+}
+"#;
+        write_valid_fixture(&temp, source);
+        let report = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
+        assert!(!report.ok);
+        assert!(!check_item(&report, "rust_analysis").passed);
+        let diagnostic = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code.as_deref() == Some("E_UNSAFE_CODE"))
+            .unwrap_or_else(|| panic!("missing E_UNSAFE_CODE: {:?}", report.diagnostics));
+        assert_eq!(diagnostic.file.as_deref(), Some("src/lib.rs"));
+        assert_eq!(diagnostic.line, Some(3));
+    }
+
+    #[test]
+    fn empty_license_fails() {
+        let report = assert_check_fails("empty-license", "license", |root| {
+            fs::write(root.join("LICENSE"), " \n").unwrap_or_default();
+        });
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_deref() == Some("E_LAUNCHER_LICENSE_INVALID")),
+            "diagnostics: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn missing_clean_room_readme_fails() {
+        let temp = TempDir::new("missing-readme");
+        write_valid_fixture(&temp, VALID_BASE_SOURCE);
+        fs::remove_file(temp.path().join("README.md")).unwrap_or_default();
+        let report = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
+        assert!(!report.ok);
+        assert!(!check_item(&report, "readme_clean_room").passed);
+
+        let temp = TempDir::new("non-clean-readme");
+        write_valid_fixture(&temp, VALID_BASE_SOURCE);
+        fs::write(temp.path().join("README.md"), "# Demo\n\nA plugin.\n").unwrap_or_default();
+        let report = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
+        assert!(!report.ok);
+        assert!(!check_item(&report, "readme_clean_room").passed);
+    }
+
+    #[test]
+    fn path_dependency_fails_with_exact_diagnostic_location() {
+        let report = assert_check_fails("path-dep", "sdk_pin", |root| {
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { path = \"../sdk\", version = \"8.1.2\" }\n",
+            )
+            .unwrap_or_default();
+        });
+        let diagnostic = report
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code.as_deref() == Some("E_LAUNCHER_DEPENDENCY_PATH"))
+            .unwrap_or_else(|| panic!("missing path diagnostic: {:?}", report.diagnostics));
+        assert_eq!(diagnostic.file.as_deref(), Some("Cargo.toml"));
+        assert!(diagnostic.line.is_some(), "line: {:?}", diagnostic.line);
+    }
+
+    #[test]
+    fn wrong_native_section_fails() {
+        let report = assert_check_fails("wrong-native", "native_section", |root| {
+            fs::write(
+                root.join("sunrise-mod.toml"),
+                "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nside = \"server\"\napi = \"0.2\"\nlicense = \"MIT\"\ncapabilities = [\"registries\"]\n\n[native]\ngame = \"26.3\"\nsunrise = \"not-a-full-revision\"\n",
+            )
+            .unwrap_or_default();
+        });
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_deref() == Some("E_LAUNCHER_NATIVE_SUNRISE")),
+            "diagnostics: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn lifecycle_unwrap_and_std_fs_fail() {
+        let report = assert_check_fails("lifecycle", "rust_analysis", |root| {
+            fs::write(
+                root.join("src/lib.rs"),
+                "#![forbid(unsafe_code)]\nfn on_enable() {\n    let _ = Some(1).unwrap();\n    let _ = std::fs::read_to_string(\"state.txt\");\n}\n",
+            )
+            .unwrap_or_default();
+        });
+        let codes: Vec<&str> = report
+            .diagnostics
+            .iter()
+            .filter_map(|diagnostic| diagnostic.code.as_deref())
+            .collect();
+        assert!(codes.contains(&"E_LIFECYCLE_UNWRAP"), "codes: {codes:?}");
+        assert!(codes.contains(&"E_BLOCKING_FS"), "codes: {codes:?}");
+        for diagnostic in report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code.as_deref() == Some("E_LIFECYCLE_UNWRAP"))
+        {
+            assert_eq!(diagnostic.file.as_deref(), Some("src/lib.rs"));
+            assert_eq!(diagnostic.line, Some(3));
+        }
     }
 
     #[test]
@@ -594,117 +492,66 @@ fn meta() -> ApiVersion { ApiVersion::new(8,0) }
         assert!(error.contains("no src directory found"));
     }
 
-    fn check_item<'a>(report: &'a CheckReport, name: &str) -> &'a CheckItem {
-        report
-            .checks
-            .iter()
-            .find(|item| item.name == name)
-            .unwrap_or_else(|| panic!("missing check {name}"))
-    }
-
-    fn write_valid_fixture(temp: &TempDir, source: &str) {
-        fs::write(
-            temp.path().join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { git = \"https://github.com/darkliro/sunrise-plugin-sdk\", tag = \"v8.1.2\" }\n",
-        )
-        .unwrap_or_default();
-        fs::write(temp.path().join("Cargo.lock"), "version = 4\n").unwrap_or_default();
-        fs::write(temp.path().join("LICENSE"), "MIT\n").unwrap_or_default();
-        fs::write(
-            temp.path().join("sunrise-mod.toml"),
-            "id = \"demo\"\nversion = \"0.1.0\"\nside = \"server\"\n\n[native]\ngame = \"26.3\"\n",
-        )
-        .unwrap_or_default();
-        fs::write(temp.path().join("src/lib.rs"), source).unwrap_or_default();
-    }
-
-    const VALID_BASE_SOURCE: &str = r#"#![forbid(unsafe_code)]
-fn meta() -> PluginMeta {
-    PluginMeta::new("demo", "0.1.0").with_api_version(ApiVersion::new(8, 0))
-}
-"#;
-
-    #[test]
-    fn repeating_task_without_cancel_fails_and_cancel_passes() {
-        let temp = TempDir::new("fixed-rate-leak");
-        let leaking = format!(
-            "{VALID_BASE_SOURCE}fn on_disable(&mut self) {{ let _ = self.ticks; }}\nfn start(&mut self) {{ self.run_at_fixed_rate(1); }}\n"
-        );
-        write_valid_fixture(&temp, &leaking);
-        let report = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
-        assert!(!report.ok);
-        let item = check_item(&report, "repeating_task_cleanup");
-        assert!(!item.passed);
-        assert!(item.detail.contains("cancel"), "detail: {}", item.detail);
-
-        let temp = TempDir::new("fixed-rate-clean");
-        let clean = format!(
-            "{VALID_BASE_SOURCE}fn on_disable(&mut self) {{ self.task.cancel(); }}\nfn start(&mut self) {{ self.run_at_fixed_rate(1); }}\n"
-        );
-        write_valid_fixture(&temp, &clean);
-        let report = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
-        assert!(report.ok, "report: {report:?}");
-        assert!(check_item(&report, "repeating_task_cleanup").passed);
-    }
-
     #[test]
     fn cdylib_crate_type_check_flags_missing_or_invalid_cargo_toml() {
         let temp = TempDir::new("cdylib-missing");
-        let source = format!("{VALID_BASE_SOURCE}fn on_disable(&mut self) {{}}\n");
-        fs::write(temp.path().join("src/lib.rs"), &source).unwrap_or_default();
+        write_valid_fixture(&temp, VALID_BASE_SOURCE);
+        fs::remove_file(temp.path().join("Cargo.toml")).unwrap_or_default();
         let report = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
         let item = check_item(&report, "cdylib_crate_type");
         assert!(!item.passed);
-        assert!(item.detail.contains("cdylib"), "detail: {}", item.detail);
+        assert!(!report.ok);
 
         fs::write(
             temp.path().join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lib]\ncrate-type = [\"rlib\"]\n",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n\n[lib]\ncrate-type = [\"rlib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { git = \"https://github.com/darkliro/sunrise-plugin-sdk\", tag = \"v8.1.2\" }\n",
         )
         .unwrap_or_default();
         let report = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
         let item = check_item(&report, "cdylib_crate_type");
         assert!(!item.passed);
         assert!(item.detail.contains("cdylib"), "detail: {}", item.detail);
+        assert!(!report.ok);
 
         fs::write(temp.path().join("Cargo.toml"), "not = [valid toml\n").unwrap_or_default();
         let report = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
         let item = check_item(&report, "cdylib_crate_type");
         assert!(!item.passed);
+        assert!(!report.ok);
         assert!(
-            item.detail.contains("not valid TOML"),
-            "detail: {}",
-            item.detail
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_deref() == Some("E_LAUNCHER_CARGO_TOML")),
+            "diagnostics: {:?}",
+            report.diagnostics
         );
     }
 
     #[test]
     fn manifest_check_validates_existing_sunrise_mod_toml() {
         let temp = TempDir::new("manifest-validation");
-        let source = format!("{VALID_BASE_SOURCE}fn on_disable(&mut self) {{}}\n");
-        write_valid_fixture(&temp, &source);
+        write_valid_fixture(&temp, VALID_BASE_SOURCE);
 
         fs::remove_file(temp.path().join("sunrise-mod.toml")).unwrap_or_default();
         let absent = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
-        assert!(!check_item(&absent, "manifest").passed);
+        assert!(!check_item(&absent, "manifest_schema").passed);
+        assert!(!check_item(&absent, "native_section").passed);
         assert!(!absent.ok);
 
-        fs::write(
-            temp.path().join("sunrise-mod.toml"),
-            "id = \"demo\"\nversion = \"0.1.0\"\nside = \"server\"\n\n[native]\ngame = \"26.3\"\n",
-        )
-        .unwrap_or_default();
+        fs::write(temp.path().join("sunrise-mod.toml"), VALID_MANIFEST).unwrap_or_default();
         let valid = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
-        assert!(check_item(&valid, "manifest").passed);
+        assert!(check_item(&valid, "manifest_schema").passed);
         assert!(check_item(&valid, "native_section").passed);
+        assert!(valid.ok);
 
         fs::write(
             temp.path().join("sunrise-mod.toml"),
-            "id = \"demo\"\nversion = \"0.1.0\"\nside = \"client\"\n\n[native]\ngame = \"26.3\"\n",
+            "id = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nside = \"client\"\napi = \"0.2\"\nlicense = \"MIT\"\ncapabilities = [\"registries\"]\n\n[native]\ngame = \"26.3\"\nsunrise = \"72f9a5b6c515ff687ef9df646bb2b897d59b4f8c\"\n",
         )
         .unwrap_or_default();
         let invalid = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
-        let item = check_item(&invalid, "manifest");
+        let item = check_item(&invalid, "manifest_schema");
         assert!(!item.passed);
         assert!(!invalid.ok);
         assert!(

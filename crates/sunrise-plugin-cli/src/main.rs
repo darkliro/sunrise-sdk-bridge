@@ -2,12 +2,21 @@
 
 mod capabilities;
 mod check;
+mod codegen;
+mod contracts;
 mod doctor;
 mod java_audit;
+mod java_project;
+mod java_syntax;
+mod launcher;
 mod mcp;
+mod mcp_budget;
+mod mcp_schema;
 mod pack;
+mod rust_analysis;
 mod scaffold;
 mod sim;
+mod sim_harness;
 mod verify;
 
 use std::path::Path;
@@ -37,7 +46,7 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "-V" | "--version" => {
-            println!("sunrise-plugin {}", env!("CARGO_PKG_VERSION"));
+            println!("sunrise-plugin {}", contracts::CLI_VERSION);
             Ok(ExitCode::SUCCESS)
         }
         "scaffold" => cmd_scaffold(&args[1..]),
@@ -68,6 +77,7 @@ fn cmd_scaffold(args: &[String]) -> Result<ExitCode, String> {
     let mut capabilities_csv: Option<String> = None;
     let mut variant_raw: Option<String> = None;
     let mut from_audit: Option<String> = None;
+    let mut java_dir: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
@@ -111,6 +121,16 @@ fn cmd_scaffold(args: &[String]) -> Result<ExitCode, String> {
         } else if let Some(value) = arg.strip_prefix("--from-audit=") {
             from_audit = Some(value.to_owned());
             index += 1;
+        } else if arg == "--java-dir" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--java-dir requires a Java plugin directory".to_owned());
+            };
+            java_dir = Some(value.clone());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--java-dir=") {
+            java_dir = Some(value.to_owned());
+            index += 1;
         } else if arg == "-h" || arg == "--help" {
             print_usage();
             return Ok(ExitCode::SUCCESS);
@@ -123,32 +143,94 @@ fn cmd_scaffold(args: &[String]) -> Result<ExitCode, String> {
             return Err(format!("unexpected argument '{arg}'"));
         }
     }
-    let name = name.ok_or_else(|| "scaffold requires <name>".to_owned())?;
+    if from_audit.is_some() && java_dir.is_some() {
+        return Err("--from-audit cannot be combined with --java-dir".to_owned());
+    }
+    if name.is_none() && from_audit.is_none() && java_dir.is_none() {
+        return Err(
+            "scaffold requires <name> unless --from-audit or --java-dir is provided".to_owned(),
+        );
+    }
     let variant = match variant_raw {
         Some(raw) => Some(scaffold::ScaffoldVariant::parse(&raw)?),
         None => None,
     };
-    let result = if let Some(audit_path) = from_audit {
-        let output_dir = out.unwrap_or_else(|| name.clone());
-        scaffold::scaffold_from_audit_with_variant(
+    let capabilities = match capabilities_csv {
+        Some(csv) => Some(scaffold::parse_capability_csv(&csv)?),
+        None => None,
+    };
+    let result = if let Some(java_dir) = java_dir {
+        let java_path = Path::new(&java_dir);
+        let output_dir = match (&out, &name) {
+            (Some(out), _) => out.clone(),
+            (None, Some(name)) => name.clone(),
+            (None, None) => {
+                let report = java_audit::audit_java_plugin(java_path)?;
+                audit_output_dir(&report)?
+            }
+        };
+        scaffold::scaffold_from_java_dir(
             Path::new(&output_dir),
-            Path::new(&audit_path),
+            java_path,
+            name.as_deref(),
+            capabilities.as_deref(),
+            variant,
+        )?
+    } else if let Some(audit_path) = from_audit {
+        let raw = std::fs::read_to_string(&audit_path)
+            .map_err(|err| format!("failed to read {audit_path}: {err}"))?;
+        let report: contracts::JavaAuditReport = serde_json::from_str(&raw)
+            .map_err(|err| format!("invalid audit JSON in {audit_path}: {err}"))?;
+        let output_dir = match (&out, &name) {
+            (Some(out), _) => out.clone(),
+            (None, Some(name)) => name.clone(),
+            (None, None) => audit_output_dir(&report)?,
+        };
+        scaffold::scaffold_from_report_with_variant(
+            Path::new(&output_dir),
+            &report,
+            name.as_deref(),
+            capabilities.as_deref(),
             variant,
         )?
     } else {
-        let selected = match capabilities_csv {
-            Some(csv) => scaffold::parse_capability_csv(&csv)?,
-            None => Vec::new(),
-        };
+        let name = name.expect("name checked above");
         scaffold::scaffold_plugin_with_variant(
             &name,
             out.as_deref().map(Path::new),
-            &selected,
+            &capabilities.unwrap_or_default(),
             variant.unwrap_or(scaffold::ScaffoldVariant::Standard),
         )?
     };
     print_json(&result)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn audit_output_dir(report: &contracts::JavaAuditReport) -> Result<String, String> {
+    let raw = report
+        .plugin_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "audit report is missing plugin_name; provide <name> or --out".to_owned())?;
+    let mut sanitized = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            sanitized.push(ch);
+        } else if (ch.is_ascii_whitespace() || ch == '.')
+            && !sanitized.is_empty()
+            && !sanitized.ends_with('-')
+        {
+            sanitized.push('-');
+        }
+    }
+    let trimmed = sanitized.trim_matches('-');
+    if trimmed.is_empty() {
+        return Err(format!(
+            "audit plugin_name '{raw}' cannot be converted into a valid plugin name"
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn cmd_lookup(args: &[String]) -> Result<ExitCode, String> {
@@ -458,10 +540,10 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
 
 fn print_usage() {
     println!(
-        "sunrise-plugin - Sunrise SDK 8.1.2 plugin toolkit v0.5.0\n\
+        "sunrise-plugin - Sunrise SDK 8.1.2 plugin toolkit v0.6.0\n\
 \n\
 USAGE:\n\
-    sunrise-plugin scaffold <name> [--capabilities <csv>] [--variant minimal|standard|storage] [--from-audit <audit.json>] [--out <dir>]\n\
+    sunrise-plugin scaffold [name] [--capabilities <csv>] [--variant minimal|standard|storage] [--from-audit <audit.json> | --java-dir <java_dir>] [--out <dir>]\n\
     sunrise-plugin lookup <capability|list> | --search <query>\n\
     sunrise-plugin compat\n\
     sunrise-plugin doctor [path]\n\
@@ -473,15 +555,19 @@ USAGE:\n\
     sunrise-plugin mcp\n\
 \n\
 COMMANDS:\n\
-    scaffold    Create a standalone SDK 8.1.2 plugin crate (optionally from audit JSON and variant)\n\
+    scaffold    Create a standalone SDK 8.1.2 plugin crate (optionally from audit JSON, Java sources, and variant)\n\
     lookup      Print SDK metadata and a snippet for one capability or recipe, list all, or search by query\n\
     compat      Print the SDK capability compatibility matrix\n\
     doctor      Print JSON diagnostics about the local environment and toolchain\n\
-    verify      Verify a plugin directory and print JSON results\n\
+    verify      Verify a plugin directory (including the strict launcher contract) and print JSON results\n\
     check       Statically inspect src/, Cargo.toml, and manifest; --cargo also runs cargo test and clippy\n\
     pack        Build the cdylib and write a .smod zip archive\n\
-    sim         Boot a plugin in a temporary harness and run scripted actions\n\
-                (join, cmd, place, break, tick, assert_msg, quit) or a .sim.toml scenario;\n\
+    sim         Boot a plugin in a temporary harness (Sim v3) and run scripted actions\n\
+                (join, cmd, console_cmd, op, perm, grant_perm, deny_perm, assert_perm, tp,\n\
+                place, break, assert_block, spawn_entity, open_container, give_item,\n\
+                assert_inventory, assert_entity_count, tick, reload, crash_restart,\n\
+                assert_msg, assert_no_msg, quit) or a .sim.toml scenario with actions or\n\
+                multi-case [[cases]]; permission nodes stay fail-closed unless granted;\n\
                 --host bridge-strict exposes only live host stubs to catch bridge gaps\n\
     audit-java  Audit a Java plugin directory and print JSON results, or Markdown migration plan with --markdown\n\
     mcp         Run the line-delimited JSON-RPC 2.0 MCP server over stdio\n\

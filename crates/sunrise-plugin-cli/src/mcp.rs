@@ -1,21 +1,35 @@
+#![forbid(unsafe_code)]
 //! Line-delimited JSON-RPC 2.0 MCP server exposing the plugin toolkit tools.
 
 use std::io::{self, BufRead, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::{capabilities, check, pack, scaffold, sim};
+use crate::contracts::{JavaAuditReport, ScaffoldVariant, StructuredDiagnostic};
+use crate::mcp_budget::{TruncationInfo, bound_json};
+use crate::mcp_schema::{ToolName, tool_specs};
+use crate::sim::{SimHostMode, run_sim_scenario, sim_plugin, sim_plugin_with_host};
+use crate::{capabilities, check, doctor, java_audit, pack, scaffold, verify};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2024-11-05"];
 const SKILL_MD: &str = include_str!("../../../skills/sunrise-plugin/SKILL.md");
 const LLMS_TXT: &str = include_str!("../../../llms.txt");
+const MAX_STRUCTURED_BYTES: usize = 32 * 1024;
+const MAX_LEGACY_TEXT_BYTES: usize = 32 * 1024;
+const MAX_SUMMARY_BYTES: usize = 8 * 1024;
 
 enum ToolError {
     InvalidParams(String),
     Execution(String),
     NotFound(String),
+}
+
+impl ToolError {
+    fn execution(message: impl Into<String>) -> Self {
+        Self::Execution(message.into())
+    }
 }
 
 pub struct McpServer {
@@ -109,10 +123,10 @@ impl McpServer {
         };
         let include_structured = self.negotiated_version == "2025-06-18";
         match call_tool(name, &arguments) {
-            Ok(value) => ok_response(id, tool_success(value, include_structured)),
+            Ok(value) => ok_response(id, tool_success(name, value, include_structured)),
             Err(ToolError::InvalidParams(message)) => error_response(id, -32602, &message),
             Err(ToolError::Execution(message)) => {
-                ok_response(id, tool_error(name, &message, include_structured))
+                ok_response(id, tool_error(name, &message, &[], include_structured))
             }
             Err(ToolError::NotFound(message)) => error_response(id, -32002, &message),
         }
@@ -437,11 +451,10 @@ fn build_plugin_prompt(plugin_name: &str, selected: &str) -> String {
 fn port_java_plugin_prompt(java_path: &str, plugin_name: &str) -> String {
     format!(
         "Port the Java plugin at `{java_path}` to the Sunrise SDK 8.1.2 plugin `{plugin_name}`.\n\
-1. Call `audit_java_plugin` with `path` = \"{java_path}\" to inspect commands, API usage, blockers, and the migration plan (or read `sunrise://compat` for live_host vs bridge stub status).\n\
-2. Save the audit JSON and call `scaffold_plugin` with `name` = \"{plugin_name}\", `from_audit` = \"<audit.json>\", and an optional `variant` (minimal, standard, or storage) to generate the Rust crate and selected capabilities.\n\
-3. Call `check_plugin` on the generated plugin path (use `run_cargo` = true when cargo is available) and fix every diagnostic.\n\
-4. Implement the ported behavior and verify it with `sim_plugin` scripted actions (or a .sim.toml scenario); use `host` = \"bridge-strict\" to detect reliance on bridge-gap capabilities.\n\
-5. Call `verify_plugin` on the ported crate and resolve every remaining issue before packing with `pack_smod`."
+1. Call `port_java_to_scaffold` with `java_dir` = \"{java_path}\" and `name` = \"{plugin_name}\" to audit the Java plugin and generate the clean-room Rust crate in one step (optionally pass `variant`, `capabilities`, or `out_dir`; call `audit_java_plugin` first only if you want to inspect the report or pass it as inline `audit_report` JSON).\n\
+2. Call `check_plugin` on the generated plugin path (use `run_cargo` = true when cargo is available) and fix every diagnostic.\n\
+3. Implement the ported behavior and verify it with `sim_plugin` scripted actions (or a .sim.toml scenario); use `host` = \"bridge-strict\" to detect reliance on bridge-gap capabilities.\n\
+4. Call `verify_plugin` on the ported crate and resolve every remaining issue before packing with `pack_smod`."
     )
 }
 
@@ -457,197 +470,19 @@ fn fix_diagnostics_prompt(plugin_path: &str) -> String {
 }
 
 fn tool_definitions() -> Value {
-    let capability_ids = capabilities::host_ids();
-    json!([
-        {
-            "name": "scaffold_plugin",
-            "description": "Create a standalone Sunrise SDK 8.1.2 plugin crate with selected host capability owner tokens wired into the lifecycle hooks.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "description": "Plugin/crate name using ASCII letters, digits, '-' or '_' (for example my-plugin)."
-                    },
-                    "out": {
-                        "type": "string",
-                        "description": "Exact output directory for the crate (defaults to ./<name>). Must be absent or empty."
-                    },
-                    "capabilities": {
-                        "type": "array",
-                        "items": {
-                            "type": "string",
-                            "enum": capability_ids
-                        },
-                        "description": "Optional host capability ids to wire into PluginContext owner minting and on_disable teardown (recipes are lookup-only)."
-                    },
-                    "variant": {
-                        "type": "string",
-                        "enum": ["minimal", "standard", "storage"],
-                        "description": "Scaffold template variant (defaults to standard)."
-                    },
-                    "from_audit": {
-                        "type": "string",
-                        "description": "Path to a Java audit JSON report; derives the plugin name, capabilities, and default variant from the audit."
-                    }
-                },
-                "required": ["name"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "lookup_capability",
-            "description": "Return exact SDK 8.1.2 host trait, ServerContext accessor, PluginContext owner method, cleanup contract, and a 15-line snippet for one host capability or production recipe, list all 11 capabilities and 3 recipes, or search capabilities with a query.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "capability": {
-                        "type": "string",
-                        "description": "Capability or recipe id such as batch, display, effect, or multitick_scheduler; use \"list\" or omit to list all."
-                    },
-                    "search": {
-                        "type": "string",
-                        "description": "Case-insensitive search query matched against capability id, host trait, description, and accessor."
-                    }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "check_plugin",
-            "description": "Statically inspect a plugin's src/ for ApiVersion::new(8, 0), on_disable, absence of unsafe, Folia repeating-task cleanup, Cargo.toml cdylib crate-type, and sunrise-mod.toml validity; optionally run cargo test and clippy -D warnings.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Path to the plugin crate root (or its src directory)."
-                    },
-                    "run_cargo": {
-                        "type": "boolean",
-                        "description": "Run cargo test and cargo clippy --all-targets -- -D warnings in the plugin directory.",
-                        "default": false
-                    }
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "pack_smod",
-            "description": "Validate sunrise-mod.toml, run cargo build --lib, locate the compiled cdylib, and write a .smod zip containing the manifest, Cargo files, src/**, and cdylib.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "plugin_dir": {
-                        "type": "string",
-                        "description": "Path to the plugin crate directory."
-                    },
-                    "out": {
-                        "type": "string",
-                        "description": "Output path for the .smod archive (for example my-plugin.smod)."
-                    },
-                    "release": {
-                        "type": "boolean",
-                        "description": "Build with cargo --release.",
-                        "default": false
-                    },
-                    "locked": {
-                        "type": "boolean",
-                        "description": "Require an existing Cargo.lock and pass --locked to cargo build.",
-                        "default": false
-                    }
-                },
-                "required": ["plugin_dir", "out"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "sim_plugin",
-            "description": "Boot a plugin in a temporary in-process harness, run scripted actions or a .sim.toml scenario, disable it cleanly, and return a JSON summary.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Path to the plugin crate directory."
-                    },
-                    "scenario": {
-                        "type": "string",
-                        "description": "Path to a .sim.toml scenario file to run instead of scripted actions."
-                    },
-                    "plugin_type": {
-                        "type": "string",
-                        "description": "Plugin struct name (for example FooPlugin); auto-detected from src/lib.rs when omitted."
-                    },
-                    "actions": {
-                        "type": "string",
-                        "description": "Semicolon-separated action script using join <player>, cmd <player> <command>, tick <count>, place <player> <x> <y> <z> <material> [world], break <player> <x> <y> <z> [world], assert_msg <substring>, quit <player> (default: \"join TestPlayer; tick 5; quit TestPlayer\")."
-                    },
-                    "host": {
-                        "type": "string",
-                        "enum": ["live", "bridge-strict"],
-                        "description": "Host mode for the temporary harness (defaults to live; bridge-strict exposes only live host stubs to report bridge gaps)."
-                    }
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "doctor_plugin",
-            "description": "Diagnose the Sunrise SDK toolchain and workspace environment, optionally inspecting a plugin crate path, and return a JSON report.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Optional path to a plugin crate directory to include in diagnostics."
-                    }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "verify_plugin",
-            "description": "Verify a plugin crate end to end and return a JSON verification report with the checks and final status.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Path to the plugin crate directory."
-                    }
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "audit_java_plugin",
-            "description": "Audit a Java plugin directory and return a JSON report.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Path to the Java plugin directory."
-                    }
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "compat_matrix",
-            "description": "Return the truthful compatibility matrix comparing live_server_host support against sunrise-sdk-bridge status for all 11 host capabilities and 3 production recipes.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "additionalProperties": false
-            }
-        }
-    ])
+    let definitions: Vec<Value> = tool_specs()
+        .into_iter()
+        .map(|spec| {
+            json!({
+                "name": spec.tool_name,
+                "description": spec.description,
+                "inputSchema": spec.input_schema,
+                "outputSchema": spec.output_schema,
+                "annotations": serde_json::to_value(spec.annotations).unwrap_or_else(|_| json!({}))
+            })
+        })
+        .collect();
+    Value::Array(definitions)
 }
 
 fn reject_unknown_args(tool: &str, args: &Value, allowed: &[&str]) -> Result<(), ToolError> {
@@ -664,169 +499,450 @@ fn reject_unknown_args(tool: &str, args: &Value, allowed: &[&str]) -> Result<(),
 }
 
 fn call_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
-    match name {
-        "scaffold_plugin" => {
-            reject_unknown_args(
-                name,
-                args,
-                &["name", "out", "capabilities", "variant", "from_audit"],
-            )?;
-            let plugin_name = require_str(args, "name")?;
-            let out = optional_str(args, "out")?;
-            let variant = match optional_str(args, "variant")? {
-                Some(raw) => {
-                    Some(scaffold::ScaffoldVariant::parse(raw).map_err(ToolError::InvalidParams)?)
-                }
-                None => None,
-            };
-            let from_audit = optional_str(args, "from_audit")?;
-            let selected = parse_capabilities_arg(args)?;
-            let result = if let Some(audit_path) = from_audit {
-                let output_dir = out.unwrap_or(plugin_name);
-                scaffold::scaffold_from_audit_with_variant(
-                    Path::new(output_dir),
-                    Path::new(audit_path),
-                    variant,
-                )
-                .map_err(ToolError::Execution)?
-            } else {
-                scaffold::scaffold_plugin_with_variant(
-                    plugin_name,
-                    out.map(Path::new),
-                    &selected,
-                    variant.unwrap_or(scaffold::ScaffoldVariant::Standard),
-                )
-                .map_err(ToolError::Execution)?
-            };
-            serde_json::to_value(result).map_err(|err| ToolError::Execution(err.to_string()))
-        }
-        "lookup_capability" => {
-            reject_unknown_args(name, args, &["capability", "search"])?;
-            if let Some(query) = optional_str(args, "search")? {
-                if query.trim().is_empty() {
-                    return Err(ToolError::InvalidParams(
-                        "argument `search` must not be empty".to_owned(),
-                    ));
-                }
-                let matches = capabilities::search_capabilities(query);
-                return Ok(json!({ "query": query, "matches": matches }));
-            }
-            let requested = optional_str(args, "capability")?.unwrap_or("list");
-            if requested == "list" {
-                let summaries: Vec<Value> = capabilities::all()
-                    .iter()
-                    .map(|capability| {
-                        json!({
-                            "id": capability.id,
-                            "title": capability.title,
-                            "description": capability.description,
-                            "api_stability": capability.api_stability,
-                            "host_trait": capability.host_trait,
-                            "server_accessor": capability.server_accessor,
-                            "owner_method": capability.owner_method
-                        })
-                    })
-                    .collect();
-                Ok(json!({ "capabilities": summaries }))
-            } else if let Some(capability) = capabilities::find(requested) {
-                serde_json::to_value(capability)
-                    .map_err(|err| ToolError::Execution(err.to_string()))
-            } else {
-                Err(ToolError::InvalidParams(format!(
-                    "unknown capability '{requested}'; valid capabilities: {}",
-                    capabilities::ids().join(", ")
-                )))
-            }
-        }
-        "check_plugin" => {
-            reject_unknown_args(name, args, &["path", "run_cargo"])?;
-            let path = require_str(args, "path")?;
-            let run_cargo = optional_bool(args, "run_cargo")?.unwrap_or(false);
-            let report =
-                check::check_plugin(Path::new(path), run_cargo).map_err(ToolError::Execution)?;
-            serde_json::to_value(report).map_err(|err| ToolError::Execution(err.to_string()))
-        }
-        "pack_smod" => {
-            reject_unknown_args(name, args, &["plugin_dir", "out", "release", "locked"])?;
-            let plugin_dir = require_str(args, "plugin_dir")?;
-            let out = require_str(args, "out")?;
-            let release = optional_bool(args, "release")?.unwrap_or(false);
-            let locked = optional_bool(args, "locked")?.unwrap_or(false);
-            let result = pack::pack_plugin_with_options(
-                Path::new(plugin_dir),
-                Path::new(out),
-                release,
-                locked,
-            )
-            .map_err(ToolError::Execution)?;
-            serde_json::to_value(result).map_err(|err| ToolError::Execution(err.to_string()))
-        }
-        "sim_plugin" => {
-            reject_unknown_args(
-                name,
-                args,
-                &["path", "scenario", "plugin_type", "actions", "host"],
-            )?;
-            let path = require_str(args, "path")?;
-            let scenario = optional_str(args, "scenario")?;
-            let plugin_type = optional_str(args, "plugin_type")?;
-            let actions = optional_str(args, "actions")?;
-            let host = match optional_str(args, "host")? {
-                Some(raw) => Some(sim::SimHostMode::parse(raw).map_err(ToolError::InvalidParams)?),
-                None => None,
-            };
-            let result = if let Some(scenario) = scenario {
-                if plugin_type.is_some() || actions.is_some() {
-                    return Err(ToolError::InvalidParams(
-                        "Invalid params: `scenario` cannot be combined with `plugin_type` or `actions`"
-                            .to_owned(),
-                    ));
-                }
-                if host.is_some() {
-                    return Err(ToolError::InvalidParams(
-                        "Invalid params: `scenario` cannot be combined with `host`".to_owned(),
-                    ));
-                }
-                sim::run_sim_scenario(Path::new(path), Path::new(scenario))
-            } else if let Some(host_mode) = host {
-                sim::sim_plugin_with_host(
-                    Path::new(path),
-                    plugin_type,
-                    actions.unwrap_or("join TestPlayer; tick 5; quit TestPlayer"),
-                    host_mode,
-                )
-            } else {
-                sim::sim_plugin(Path::new(path), plugin_type, actions)
-            }
-            .map_err(ToolError::Execution)?;
-            serde_json::to_value(result).map_err(|err| ToolError::Execution(err.to_string()))
-        }
-        "doctor_plugin" => {
-            reject_unknown_args(name, args, &["path"])?;
-            let path = optional_str(args, "path")?;
-            let report = crate::doctor::run_doctor(path.map(Path::new));
-            serde_json::to_value(report).map_err(|err| ToolError::Execution(err.to_string()))
-        }
-        "verify_plugin" => {
-            reject_unknown_args(name, args, &["path"])?;
-            let path = require_str(args, "path")?;
-            let report =
-                crate::verify::run_verify(Path::new(path)).map_err(ToolError::Execution)?;
-            serde_json::to_value(report).map_err(|err| ToolError::Execution(err.to_string()))
-        }
-        "audit_java_plugin" => {
-            reject_unknown_args(name, args, &["path"])?;
-            let path = require_str(args, "path")?;
-            let report = crate::java_audit::audit_java_plugin(Path::new(path))
-                .map_err(ToolError::Execution)?;
-            serde_json::to_value(report).map_err(|err| ToolError::Execution(err.to_string()))
-        }
-        "compat_matrix" => {
+    let Some(tool) = ToolName::parse(name) else {
+        return Err(ToolError::InvalidParams(format!("unknown tool '{name}'")));
+    };
+    match tool {
+        ToolName::ScaffoldPlugin => call_scaffold_plugin(args),
+        ToolName::PortJavaToScaffold => call_port_java_to_scaffold(args),
+        ToolName::LookupCapability => call_lookup_capability(args),
+        ToolName::CheckPlugin => call_check_plugin(args),
+        ToolName::PackSmod => call_pack_smod(args),
+        ToolName::SimPlugin => call_sim_plugin(args),
+        ToolName::DoctorPlugin => call_doctor_plugin(args),
+        ToolName::VerifyPlugin => call_verify_plugin(args),
+        ToolName::AuditJavaPlugin => call_audit_java_plugin(args),
+        ToolName::CompatMatrix => {
             reject_unknown_args(name, args, &[])?;
-            Ok(capabilities::compat_matrix())
+            Ok(json!({ "matrix": capabilities::compat_matrix() }))
         }
-        _ => Err(ToolError::InvalidParams(format!("unknown tool '{name}'"))),
     }
+}
+
+fn call_scaffold_plugin(args: &Value) -> Result<Value, ToolError> {
+    let tool = ToolName::ScaffoldPlugin.as_str();
+    reject_unknown_args(
+        tool,
+        args,
+        &[
+            "name",
+            "out",
+            "capabilities",
+            "variant",
+            "from_audit",
+            "java_dir",
+            "audit_report",
+        ],
+    )?;
+    let name_override = optional_nonempty_str(args, "name")?;
+    let out = optional_nonempty_str(args, "out")?;
+    let variant = parse_optional_variant(args)?;
+    let capabilities_override = parse_optional_capabilities(args)?;
+    let from_audit = optional_nonempty_str(args, "from_audit")?;
+    let java_dir = optional_nonempty_str(args, "java_dir")?;
+    let audit_report_present = args
+        .get("audit_report")
+        .is_some_and(|value| !value.is_null());
+    let source_count = usize::from(from_audit.is_some())
+        + usize::from(java_dir.is_some())
+        + usize::from(audit_report_present);
+    if source_count > 1 {
+        return Err(ToolError::InvalidParams(
+            "Invalid params: provide only one of `from_audit`, `java_dir`, or `audit_report`"
+                .to_owned(),
+        ));
+    }
+    let result = if let Some(path) = from_audit {
+        let report = read_audit_report_path(path)?;
+        let output_dir =
+            resolve_output_dir(out, name_override, Some(&report)).map_err(ToolError::execution)?;
+        scaffold::scaffold_from_report_with_variant(
+            Path::new(&output_dir),
+            &report,
+            name_override,
+            capabilities_override.as_deref(),
+            variant,
+        )
+        .map_err(ToolError::execution)?
+    } else if let Some(java_dir) = java_dir {
+        return scaffold_from_java_dir_source(
+            java_dir,
+            out,
+            name_override,
+            capabilities_override.as_deref(),
+            variant,
+        );
+    } else if audit_report_present {
+        let report = parse_inline_audit_report(args.get("audit_report").unwrap_or(&Value::Null))?;
+        let output_dir =
+            resolve_output_dir(out, name_override, Some(&report)).map_err(ToolError::execution)?;
+        scaffold::scaffold_from_report_with_variant(
+            Path::new(&output_dir),
+            &report,
+            name_override,
+            capabilities_override.as_deref(),
+            variant,
+        )
+        .map_err(ToolError::execution)?
+    } else {
+        let name = name_override.ok_or_else(|| {
+            ToolError::InvalidParams(
+                "missing required argument `name` (or provide `from_audit`, `java_dir`, or `audit_report`)"
+                    .to_owned(),
+            )
+        })?;
+        scaffold::scaffold_plugin_with_variant(
+            name,
+            out.map(Path::new),
+            &capabilities_override.unwrap_or_default(),
+            variant.unwrap_or(ScaffoldVariant::Standard),
+        )
+        .map_err(ToolError::execution)?
+    };
+    serde_json::to_value(result).map_err(|err| ToolError::execution(err.to_string()))
+}
+
+fn call_port_java_to_scaffold(args: &Value) -> Result<Value, ToolError> {
+    let tool = ToolName::PortJavaToScaffold.as_str();
+    reject_unknown_args(
+        tool,
+        args,
+        &[
+            "java_dir",
+            "audit_report",
+            "name",
+            "out_dir",
+            "capabilities",
+            "variant",
+        ],
+    )?;
+    let name_override = optional_nonempty_str(args, "name")?;
+    let out_dir = optional_nonempty_str(args, "out_dir")?;
+    let variant = parse_optional_variant(args)?;
+    let capabilities_override = parse_optional_capabilities(args)?;
+    let java_dir = optional_nonempty_str(args, "java_dir")?;
+    let audit_report_present = args
+        .get("audit_report")
+        .is_some_and(|value| !value.is_null());
+    match (java_dir, audit_report_present) {
+        (Some(_), true) => Err(ToolError::InvalidParams(
+            "Invalid params: provide either `java_dir` or `audit_report`, not both".to_owned(),
+        )),
+        (None, false) => Err(ToolError::InvalidParams(
+            "missing required argument `java_dir` or `audit_report`".to_owned(),
+        )),
+        (Some(java_dir), false) => scaffold_from_java_dir_source(
+            java_dir,
+            out_dir,
+            name_override,
+            capabilities_override.as_deref(),
+            variant,
+        ),
+        (None, true) => {
+            let report =
+                parse_inline_audit_report(args.get("audit_report").unwrap_or(&Value::Null))?;
+            let output_dir = resolve_output_dir(out_dir, name_override, Some(&report))
+                .map_err(ToolError::execution)?;
+            let result = scaffold::scaffold_from_report_with_variant(
+                Path::new(&output_dir),
+                &report,
+                name_override,
+                capabilities_override.as_deref(),
+                variant,
+            )
+            .map_err(ToolError::execution)?;
+            serde_json::to_value(result).map_err(|err| ToolError::execution(err.to_string()))
+        }
+    }
+}
+
+fn scaffold_from_java_dir_source(
+    java_dir: &str,
+    out: Option<&str>,
+    name_override: Option<&str>,
+    capabilities_override: Option<&[String]>,
+    variant: Option<ScaffoldVariant>,
+) -> Result<Value, ToolError> {
+    let result = if let Some(out_dir) = out {
+        scaffold::scaffold_from_java_dir(
+            Path::new(out_dir),
+            Path::new(java_dir),
+            name_override,
+            capabilities_override,
+            variant,
+        )
+        .map_err(ToolError::execution)?
+    } else if let Some(name) = name_override {
+        scaffold::scaffold_from_java_dir(
+            Path::new(name),
+            Path::new(java_dir),
+            Some(name),
+            capabilities_override,
+            variant,
+        )
+        .map_err(ToolError::execution)?
+    } else {
+        let report =
+            java_audit::audit_java_plugin(Path::new(java_dir)).map_err(ToolError::execution)?;
+        let output_dir =
+            resolve_output_dir(None, None, Some(&report)).map_err(ToolError::execution)?;
+        scaffold::scaffold_from_report_with_variant(
+            Path::new(&output_dir),
+            &report,
+            None,
+            capabilities_override,
+            variant,
+        )
+        .map_err(ToolError::execution)?
+    };
+    serde_json::to_value(result).map_err(|err| ToolError::execution(err.to_string()))
+}
+
+fn resolve_output_dir(
+    out_dir: Option<&str>,
+    name_override: Option<&str>,
+    report: Option<&JavaAuditReport>,
+) -> Result<PathBuf, String> {
+    if let Some(out_dir) = out_dir {
+        return Ok(PathBuf::from(out_dir));
+    }
+    if let Some(name) = name_override {
+        return Ok(PathBuf::from(name));
+    }
+    let report = report.ok_or_else(|| "missing output directory".to_owned())?;
+    let raw = report
+        .plugin_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            "audit report is missing plugin_name; provide `name` or `out_dir`".to_owned()
+        })?;
+    Ok(PathBuf::from(sanitize_plugin_name(raw)?))
+}
+
+fn sanitize_plugin_name(raw: &str) -> Result<String, String> {
+    let mut sanitized = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            sanitized.push(ch);
+        } else if (ch.is_ascii_whitespace() || ch == '.')
+            && !sanitized.is_empty()
+            && !sanitized.ends_with('-')
+        {
+            sanitized.push('-');
+        }
+    }
+    let trimmed = sanitized.trim_matches('-');
+    if trimmed.is_empty() {
+        return Err(format!(
+            "audit plugin_name '{raw}' cannot be converted into a valid plugin name"
+        ));
+    }
+    let name = if trimmed
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+    {
+        trimmed.to_owned()
+    } else {
+        format!("plugin-{trimmed}")
+    };
+    scaffold::validate_plugin_name(&name)?;
+    Ok(name)
+}
+
+fn parse_optional_variant(args: &Value) -> Result<Option<ScaffoldVariant>, ToolError> {
+    match optional_str(args, "variant")? {
+        Some(raw) => ScaffoldVariant::parse(raw)
+            .map(Some)
+            .map_err(ToolError::InvalidParams),
+        None => Ok(None),
+    }
+}
+
+fn parse_optional_capabilities(args: &Value) -> Result<Option<Vec<String>>, ToolError> {
+    match args.get("capabilities") {
+        None | Some(Value::Null) => Ok(None),
+        _ => parse_capabilities_arg(args).map(Some),
+    }
+}
+
+fn read_audit_report_path(path: &str) -> Result<JavaAuditReport, ToolError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| ToolError::execution(format!("failed to read {path}: {err}")))?;
+    serde_json::from_str(&raw)
+        .map_err(|err| ToolError::execution(format!("invalid audit JSON in {path}: {err}")))
+}
+
+fn parse_inline_audit_report(raw: &Value) -> Result<JavaAuditReport, ToolError> {
+    match raw {
+        Value::Object(_) => serde_json::from_value(raw.clone()).map_err(|err| {
+            ToolError::execution(format!("invalid audit_report JSON object: {err}"))
+        }),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(ToolError::InvalidParams(
+                    "argument `audit_report` must not be empty".to_owned(),
+                ));
+            }
+            match serde_json::from_str::<JavaAuditReport>(trimmed) {
+                Ok(report) => Ok(report),
+                Err(parse_err) => {
+                    let path = Path::new(trimmed);
+                    if path.exists() {
+                        let content = std::fs::read_to_string(path).map_err(|err| {
+                            ToolError::execution(format!(
+                                "failed to read audit report {}: {err}",
+                                path.display()
+                            ))
+                        })?;
+                        serde_json::from_str::<JavaAuditReport>(&content).map_err(|err| {
+                            ToolError::execution(format!(
+                                "invalid audit JSON in {}: {err}",
+                                path.display()
+                            ))
+                        })
+                    } else {
+                        Err(ToolError::execution(format!(
+                            "invalid inline audit_report JSON: {parse_err}"
+                        )))
+                    }
+                }
+            }
+        }
+        _ => Err(ToolError::InvalidParams(
+            "argument `audit_report` must be a JSON object or a JSON string".to_owned(),
+        )),
+    }
+}
+
+fn call_lookup_capability(args: &Value) -> Result<Value, ToolError> {
+    let name = ToolName::LookupCapability.as_str();
+    reject_unknown_args(name, args, &["capability", "search"])?;
+    if let Some(query) = optional_str(args, "search")? {
+        if query.trim().is_empty() {
+            return Err(ToolError::InvalidParams(
+                "argument `search` must not be empty".to_owned(),
+            ));
+        }
+        let matches = capabilities::search_capabilities(query);
+        return Ok(json!({ "query": query, "matches": matches }));
+    }
+    let requested = optional_str(args, "capability")?.unwrap_or("list");
+    if requested == "list" {
+        let summaries: Vec<Value> = capabilities::all()
+            .iter()
+            .map(|capability| {
+                json!({
+                    "id": capability.id,
+                    "title": capability.title,
+                    "description": capability.description,
+                    "api_stability": capability.api_stability,
+                    "host_trait": capability.host_trait,
+                    "server_accessor": capability.server_accessor,
+                    "owner_method": capability.owner_method
+                })
+            })
+            .collect();
+        Ok(json!({ "capabilities": summaries }))
+    } else if let Some(capability) = capabilities::find(requested) {
+        serde_json::to_value(capability).map_err(|err| ToolError::execution(err.to_string()))
+    } else {
+        Err(ToolError::InvalidParams(format!(
+            "unknown capability '{requested}'; valid capabilities: {}",
+            capabilities::ids().join(", ")
+        )))
+    }
+}
+
+fn call_check_plugin(args: &Value) -> Result<Value, ToolError> {
+    let name = ToolName::CheckPlugin.as_str();
+    reject_unknown_args(name, args, &["path", "run_cargo"])?;
+    let path = require_str(args, "path")?;
+    let run_cargo = optional_bool(args, "run_cargo")?.unwrap_or(false);
+    let report = check::check_plugin(Path::new(path), run_cargo).map_err(ToolError::execution)?;
+    serde_json::to_value(report).map_err(|err| ToolError::execution(err.to_string()))
+}
+
+fn call_pack_smod(args: &Value) -> Result<Value, ToolError> {
+    let name = ToolName::PackSmod.as_str();
+    reject_unknown_args(name, args, &["plugin_dir", "out", "release", "locked"])?;
+    let plugin_dir = require_str(args, "plugin_dir")?;
+    let out = require_str(args, "out")?;
+    let release = optional_bool(args, "release")?.unwrap_or(false);
+    let locked = optional_bool(args, "locked")?.unwrap_or(false);
+    let result =
+        pack::pack_plugin_with_options(Path::new(plugin_dir), Path::new(out), release, locked)
+            .map_err(ToolError::execution)?;
+    serde_json::to_value(result).map_err(|err| ToolError::execution(err.to_string()))
+}
+
+fn call_sim_plugin(args: &Value) -> Result<Value, ToolError> {
+    let name = ToolName::SimPlugin.as_str();
+    reject_unknown_args(
+        name,
+        args,
+        &["path", "scenario", "plugin_type", "actions", "host"],
+    )?;
+    let path = require_str(args, "path")?;
+    let scenario = optional_str(args, "scenario")?;
+    let plugin_type = optional_str(args, "plugin_type")?;
+    let actions = optional_str(args, "actions")?;
+    let host = match optional_str(args, "host")? {
+        Some(raw) => Some(SimHostMode::parse(raw).map_err(ToolError::InvalidParams)?),
+        None => None,
+    };
+    let result = if let Some(scenario) = scenario {
+        if plugin_type.is_some() || actions.is_some() {
+            return Err(ToolError::InvalidParams(
+                "Invalid params: `scenario` cannot be combined with `plugin_type` or `actions`"
+                    .to_owned(),
+            ));
+        }
+        if host.is_some() {
+            return Err(ToolError::InvalidParams(
+                "Invalid params: `scenario` cannot be combined with `host`".to_owned(),
+            ));
+        }
+        run_sim_scenario(Path::new(path), Path::new(scenario))
+    } else if let Some(host_mode) = host {
+        sim_plugin_with_host(
+            Path::new(path),
+            plugin_type,
+            actions.unwrap_or("join TestPlayer; tick 5; quit TestPlayer"),
+            host_mode,
+        )
+    } else {
+        sim_plugin(Path::new(path), plugin_type, actions)
+    }
+    .map_err(ToolError::execution)?;
+    serde_json::to_value(result).map_err(|err| ToolError::execution(err.to_string()))
+}
+
+fn call_doctor_plugin(args: &Value) -> Result<Value, ToolError> {
+    let name = ToolName::DoctorPlugin.as_str();
+    reject_unknown_args(name, args, &["path"])?;
+    let path = optional_str(args, "path")?;
+    let report = doctor::run_doctor(path.map(Path::new));
+    serde_json::to_value(report).map_err(|err| ToolError::execution(err.to_string()))
+}
+
+fn call_verify_plugin(args: &Value) -> Result<Value, ToolError> {
+    let name = ToolName::VerifyPlugin.as_str();
+    reject_unknown_args(name, args, &["path"])?;
+    let path = require_str(args, "path")?;
+    let report = verify::run_verify(Path::new(path)).map_err(ToolError::execution)?;
+    serde_json::to_value(report).map_err(|err| ToolError::execution(err.to_string()))
+}
+
+fn call_audit_java_plugin(args: &Value) -> Result<Value, ToolError> {
+    let name = ToolName::AuditJavaPlugin.as_str();
+    reject_unknown_args(name, args, &["path"])?;
+    let path = require_str(args, "path")?;
+    let report = java_audit::audit_java_plugin(Path::new(path)).map_err(ToolError::execution)?;
+    serde_json::to_value(report).map_err(|err| ToolError::execution(err.to_string()))
 }
 
 fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
@@ -847,6 +963,15 @@ fn optional_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, ToolE
         Some(_) => Err(ToolError::InvalidParams(format!(
             "argument `{key}` must be a string"
         ))),
+    }
+}
+
+fn optional_nonempty_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, ToolError> {
+    match optional_str(args, key)? {
+        Some(value) if value.trim().is_empty() => Err(ToolError::InvalidParams(format!(
+            "argument `{key}` must not be empty"
+        ))),
+        other => Ok(other),
     }
 }
 
@@ -907,81 +1032,245 @@ fn error_response(id: Value, code: i32, message: &str) -> Value {
     })
 }
 
-const MAX_MCP_OUTPUT_BYTES: usize = 32 * 1024;
+fn tool_success(tool: &str, value: Value, include_structured: bool) -> Value {
+    let (bounded, info) = bound_json(value, MAX_STRUCTURED_BYTES);
+    if include_structured {
+        let summary = truncate_text(&concise_summary(tool, &bounded, &info), MAX_SUMMARY_BYTES);
+        json!({
+            "content": [
+                {
+                    "type": "text",
+                    "text": summary
+                }
+            ],
+            "structuredContent": bounded,
+            "isError": false
+        })
+    } else {
+        let text = serde_json::to_string(&bounded).unwrap_or_else(|_| bounded.to_string());
+        let text = truncate_text(&text, MAX_LEGACY_TEXT_BYTES);
+        json!({
+            "content": [
+                {
+                    "type": "text",
+                    "text": text
+                }
+            ],
+            "isError": false
+        })
+    }
+}
 
-fn truncate_output_fields(value: &mut Value) {
+fn concise_summary(tool: &str, value: &Value, info: &TruncationInfo) -> String {
+    let mut lines = vec![format!("{tool}: ok")];
     match value {
         Value::Object(map) => {
-            for (key, entry) in map.iter_mut() {
-                if (key.as_str() == "stdout" || key.as_str() == "stderr") && entry.is_string() {
-                    let text = entry.as_str().unwrap_or_default();
-                    let truncated = check::truncate_output(text, MAX_MCP_OUTPUT_BYTES);
-                    if truncated != text {
-                        *entry = Value::String(truncated);
+            for key in [
+                "ok",
+                "name",
+                "plugin_name",
+                "directory",
+                "path",
+                "variant",
+                "output",
+                "artifact",
+                "complexity",
+                "id",
+                "title",
+                "query",
+                "enabled",
+                "disabled",
+                "actions_executed",
+                "ticks_advanced",
+                "bridge_strict_mode",
+            ] {
+                if let Some(entry) = map.get(key) {
+                    if entry.is_string() || entry.is_boolean() || entry.is_number() {
+                        lines.push(format!("{key}: {}", scalar_text(entry)));
                     }
-                    continue;
                 }
-                truncate_output_fields(entry);
+            }
+            for key in [
+                "checks",
+                "errors",
+                "diagnostics",
+                "capabilities",
+                "files",
+                "matches",
+                "command_results",
+                "findings",
+                "phases",
+                "blockers",
+                "matrix",
+                "submodules",
+            ] {
+                if let Some(Value::Array(items)) = map.get(key) {
+                    let mut detail = format!("{key}: {} item(s)", items.len());
+                    if key == "checks" {
+                        let passed = items
+                            .iter()
+                            .filter(|item| item.get("passed") == Some(&Value::Bool(true)))
+                            .count();
+                        let failed = items.len().saturating_sub(passed);
+                        detail = format!("{detail} ({passed} passed, {failed} failed)");
+                    }
+                    lines.push(detail);
+                }
+            }
+            if let Some(Value::Array(items)) = map.get("errors") {
+                for error in items.iter().take(3) {
+                    lines.push(format!("error: {}", scalar_text(error)));
+                }
             }
         }
-        Value::Array(items) => {
-            for item in items {
-                truncate_output_fields(item);
-            }
-        }
-        _ => {}
+        Value::Array(items) => lines.push(format!("items: {}", items.len())),
+        other => lines.push(format!("value: {}", scalar_text(other))),
     }
+    if info.truncated {
+        lines.push(format!(
+            "truncated: {} -> {} bytes; full bounded result is in structuredContent",
+            info.original_bytes, info.returned_bytes
+        ));
+    } else {
+        lines.push(format!("result_bytes: {}", info.returned_bytes));
+    }
+    lines.push("Full structured result is in structuredContent.".to_owned());
+    truncate_text(&lines.join("\n"), MAX_SUMMARY_BYTES)
 }
 
-fn tool_success(mut value: Value, include_structured: bool) -> Value {
-    truncate_output_fields(&mut value);
-    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
-    let mut result = json!({
-        "content": [
-            {
-                "type": "text",
-                "text": text
-            }
-        ],
-        "isError": false
-    });
+fn scalar_text(value: &Value) -> String {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    truncate_text(&text, 256)
+}
+
+fn tool_error(
+    tool: &str,
+    message: &str,
+    diagnostics: &[StructuredDiagnostic],
+    include_structured: bool,
+) -> Value {
+    let hint = format!(
+        "Verify the arguments and target path for `{tool}` and retry; call doctor_plugin if the toolchain looks misconfigured."
+    );
+    let payload = structured_error_payload("execution_failed", tool, message, &hint, diagnostics);
     if include_structured {
-        result["structuredContent"] = value;
+        let summary = truncate_text(
+            &format!("{tool} failed (execution_failed): {message}\nHint: {hint}"),
+            MAX_SUMMARY_BYTES,
+        );
+        json!({
+            "content": [
+                {
+                    "type": "text",
+                    "text": summary
+                }
+            ],
+            "structuredContent": payload,
+            "isError": true
+        })
+    } else {
+        let text = serde_json::to_string(&payload).unwrap_or_else(|_| payload.to_string());
+        let text = truncate_text(&text, MAX_LEGACY_TEXT_BYTES);
+        json!({
+            "content": [
+                {
+                    "type": "text",
+                    "text": text
+                }
+            ],
+            "isError": true
+        })
     }
-    result
 }
 
-fn tool_error(tool: &str, message: &str, include_structured: bool) -> Value {
-    let payload = json!({
-        "code": "execution_failed",
-        "stage": tool,
+fn structured_error_payload(
+    code: &str,
+    stage: &str,
+    message: &str,
+    hint: &str,
+    diagnostics: &[StructuredDiagnostic],
+) -> Value {
+    json!({
+        "code": code,
+        "stage": stage,
         "message": message,
-        "hint": format!(
-            "Verify the arguments and target path for `{tool}` and retry; call doctor_plugin if the toolchain looks misconfigured."
-        )
-    });
-    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
-    let mut result = json!({
-        "content": [
-            {
-                "type": "text",
-                "text": text
-            }
-        ],
-        "isError": true
-    });
-    if include_structured {
-        result["structuredContent"] = payload;
+        "hint": hint,
+        "diagnostics": diagnostics
+    })
+}
+
+fn truncate_text(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
     }
-    result
+    let marker = "\n...[truncated]";
+    let keep = max_bytes.saturating_sub(marker.len());
+    let mut boundary = keep.min(text.len());
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    let mut out = text[..boundary].to_owned();
+    if out.len() + marker.len() <= max_bytes {
+        out.push_str(marker);
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     fn request(value: Value) -> Option<Value> {
         handle_line(&value.to_string())
+    }
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let pid = std::process::id();
+            let path = std::env::temp_dir().join(format!("sunrise-mcp-{tag}-{pid}-{id}"));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path)
+                .unwrap_or_else(|err| panic!("failed to create temp dir: {err}"));
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_java_plugin(root: &Path) {
+        let resources = root.join("src/main/resources");
+        fs::create_dir_all(&resources)
+            .unwrap_or_else(|err| panic!("failed to create java resources: {err}"));
+        fs::write(
+            resources.join("plugin.yml"),
+            "name: DemoPlugin\n\
+             version: 1.0.0\n\
+             main: com.example.Main\n\
+             commands:\n\
+             \x20 hello:\n\
+             \x20   description: Greet a player\n",
+        )
+        .unwrap_or_else(|err| panic!("failed to write plugin.yml: {err}"));
     }
 
     #[test]
@@ -1085,7 +1374,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_all_nine_tools_with_object_schemas() {
+    fn tools_list_exposes_all_ten_tools_with_schemas_annotations_and_output_schemas() {
         let response = request(json!({
             "jsonrpc": "2.0",
             "id": "list-1",
@@ -1097,28 +1386,32 @@ mod tests {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), ToolName::ALL.len());
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        for expected in [
-            "scaffold_plugin",
-            "lookup_capability",
-            "check_plugin",
-            "pack_smod",
-            "sim_plugin",
-            "doctor_plugin",
-            "verify_plugin",
-            "audit_java_plugin",
-            "compat_matrix",
-        ] {
-            assert!(names.contains(&expected), "missing tool {expected}");
+        for spec in tool_specs() {
+            assert!(
+                names.contains(&spec.tool_name),
+                "missing tool {}",
+                spec.tool_name
+            );
         }
         for tool in &tools {
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            assert!(tool["inputSchema"]["properties"].is_object());
             assert!(tool["description"].as_str().is_some());
+            assert_eq!(tool["outputSchema"]["type"], "object");
+            assert!(
+                tool["outputSchema"]["properties"]
+                    .get("_truncation")
+                    .is_some()
+            );
+            assert!(tool["annotations"]["readOnlyHint"].is_boolean());
+            assert!(tool["annotations"]["destructiveHint"].is_boolean());
+            assert!(tool["annotations"]["idempotentHint"].is_boolean());
         }
         let doctor_tool = tools
             .iter()
@@ -1126,7 +1419,7 @@ mod tests {
             .cloned()
             .unwrap_or_else(|| panic!("doctor_plugin tool must exist"));
         assert!(doctor_tool["inputSchema"]["properties"]["path"].is_object());
-        assert!(doctor_tool["inputSchema"].get("required").is_none());
+        assert_eq!(doctor_tool["inputSchema"]["required"], json!([]));
         let verify_tool = tools
             .iter()
             .find(|tool| tool["name"] == "verify_plugin")
@@ -1142,6 +1435,26 @@ mod tests {
         let scaffold_properties = &scaffold_tool["inputSchema"]["properties"];
         assert!(scaffold_properties["variant"].is_object());
         assert!(scaffold_properties["from_audit"].is_object());
+        assert!(scaffold_properties["java_dir"].is_object());
+        assert!(scaffold_properties["audit_report"].is_object());
+        assert!(scaffold_tool["inputSchema"]["anyOf"].is_array());
+        let port_tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "port_java_to_scaffold")
+            .cloned()
+            .unwrap_or_else(|| panic!("port_java_to_scaffold tool must exist"));
+        let port_properties = &port_tool["inputSchema"]["properties"];
+        for key in [
+            "java_dir",
+            "audit_report",
+            "name",
+            "out_dir",
+            "capabilities",
+            "variant",
+        ] {
+            assert!(port_properties[key].is_object(), "port missing {key}");
+        }
+        assert!(port_properties["audit_report"]["oneOf"].is_array());
         let lookup_tool = tools
             .iter()
             .find(|tool| tool["name"] == "lookup_capability")
@@ -1165,7 +1478,7 @@ mod tests {
             .find(|tool| tool["name"] == "compat_matrix")
             .cloned()
             .unwrap_or_else(|| panic!("compat_matrix tool must exist"));
-        assert!(compat_tool["inputSchema"].get("required").is_none());
+        assert_eq!(compat_tool["inputSchema"]["required"], json!([]));
         assert_eq!(compat_tool["inputSchema"]["additionalProperties"], false);
         let audit_tool = tools
             .iter()
@@ -1257,31 +1570,28 @@ mod tests {
 
     #[test]
     fn tools_call_lookup_capability_returns_exact_contract() {
-        let response = request(json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "tools/call",
-            "params": {
-                "name": "lookup_capability",
-                "arguments": {"capability": "batch"}
-            }
-        }))
-        .unwrap_or_else(|| panic!("tools/call must respond"));
+        let mut modern = McpServer::new();
+        let response = modern
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lookup_capability",
+                        "arguments": {"capability": "batch"}
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap_or_else(|| panic!("tools/call must respond"));
         assert_eq!(response["id"], 7);
         assert_eq!(response["result"]["isError"], false);
-        let text = response["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default();
-        let capability: Value =
-            serde_json::from_str(text).unwrap_or_else(|err| panic!("invalid tool text: {err}"));
+        let capability = response["result"]["structuredContent"].clone();
         assert_eq!(capability["id"], "batch");
         assert_eq!(capability["host_trait"], "BatchHost");
         assert_eq!(capability["server_accessor"], "batch_host()");
         assert_eq!(capability["owner_method"], "batch_owner()");
-        assert_eq!(
-            response["result"]["structuredContent"], capability,
-            "structuredContent must mirror the JSON text payload"
-        );
         assert_eq!(
             capability["snippet"]
                 .as_str()
@@ -1290,6 +1600,53 @@ mod tests {
                 .count(),
             15
         );
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("lookup_capability"));
+        assert!(text.contains("id: batch"));
+        assert!(text.len() <= MAX_SUMMARY_BYTES);
+        assert!(!text.contains("\"snippet\""));
+        assert!(serde_json::from_str::<Value>(text).is_err());
+    }
+
+    #[test]
+    fn legacy_protocol_returns_bounded_json_text_without_structured_content() {
+        let mut legacy = McpServer::new();
+        legacy
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2024-11-05"}
+                })
+                .to_string(),
+            )
+            .unwrap_or_else(|| panic!("initialize must respond"));
+        let response = legacy
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lookup_capability",
+                        "arguments": {"capability": "batch"}
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap_or_else(|| panic!("tools/call must respond"));
+        assert!(response["result"].get("structuredContent").is_none());
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.len() <= MAX_LEGACY_TEXT_BYTES);
+        let capability: Value =
+            serde_json::from_str(text).unwrap_or_else(|err| panic!("invalid tool text: {err}"));
+        assert_eq!(capability["id"], "batch");
+        assert_eq!(capability["host_trait"], "BatchHost");
     }
 
     #[test]
@@ -1304,16 +1661,16 @@ mod tests {
             }
         }))
         .unwrap_or_else(|| panic!("tools/call must respond"));
-        let text = response["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default();
-        let value: Value =
-            serde_json::from_str(text).unwrap_or_else(|err| panic!("invalid tool text: {err}"));
+        let value = response["result"]["structuredContent"].clone();
         let listed = value["capabilities"]
             .as_array()
             .cloned()
             .unwrap_or_default();
         assert_eq!(listed.len(), 14);
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("capabilities: 14 item(s)"));
     }
 
     #[test]
@@ -1632,7 +1989,7 @@ mod tests {
         }))
         .unwrap_or_else(|| panic!("tools/call must respond"));
         assert_eq!(response["result"]["isError"], false);
-        let rows = response["result"]["structuredContent"]
+        let rows = response["result"]["structuredContent"]["matrix"]
             .as_array()
             .cloned()
             .unwrap_or_default();
@@ -1683,16 +2040,16 @@ mod tests {
         assert!(text.contains("/tmp/JavaPlugin"));
         assert!(text.contains("ported"));
         for tool in [
+            "port_java_to_scaffold",
             "audit_java_plugin",
-            "scaffold_plugin",
             "check_plugin",
             "sim_plugin",
             "verify_plugin",
+            "pack_smod",
         ] {
             assert!(text.contains(tool), "missing {tool} in prompt");
         }
-        assert!(text.find("audit_java_plugin") < text.find("scaffold_plugin"));
-        assert!(text.find("scaffold_plugin") < text.find("check_plugin"));
+        assert!(text.find("port_java_to_scaffold") < text.find("check_plugin"));
         assert!(text.find("check_plugin") < text.find("sim_plugin"));
         assert!(text.find("sim_plugin") < text.find("verify_plugin"));
 
@@ -1742,12 +2099,54 @@ mod tests {
                 .as_str()
                 .is_some_and(|hint| !hint.is_empty())
         );
+        assert_eq!(structured["diagnostics"], json!([]));
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("sim_plugin"));
+        assert!(text.contains("does not exist"));
+        assert!(text.len() <= MAX_SUMMARY_BYTES);
+        assert!(!text.contains("\"diagnostics\""));
+    }
+
+    #[test]
+    fn legacy_protocol_errors_return_bounded_json_without_structured_content() {
+        let mut legacy = McpServer::new();
+        legacy
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2024-11-05"}
+                })
+                .to_string(),
+            )
+            .unwrap_or_else(|| panic!("initialize must respond"));
+        let response = legacy
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "sim_plugin",
+                        "arguments": {"path": "/definitely/missing"}
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap_or_else(|| panic!("execution error response"));
+        assert_eq!(response["result"]["isError"], true);
+        assert!(response["result"].get("structuredContent").is_none());
         let text = response["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or_default();
         let parsed: Value =
             serde_json::from_str(text).unwrap_or_else(|err| panic!("invalid error JSON: {err}"));
-        assert_eq!(parsed, *structured);
+        assert_eq!(parsed["code"], "execution_failed");
+        assert_eq!(parsed["stage"], "sim_plugin");
+        assert_eq!(parsed["diagnostics"], json!([]));
     }
 
     #[test]
@@ -1817,15 +2216,280 @@ mod tests {
     }
 
     #[test]
-    fn tool_success_truncates_stdout_and_stderr_fields() {
-        let big = "x".repeat(MAX_MCP_OUTPUT_BYTES + 100);
-        let value = json!({"nested": {"stdout": big, "stderr": "ok"}});
-        let result = tool_success(value, true);
-        let stdout = result["structuredContent"]["nested"]["stdout"]
-            .as_str()
-            .unwrap_or_default();
-        assert!(stdout.len() < MAX_MCP_OUTPUT_BYTES + 100);
+    fn modern_tool_success_uses_bounded_structured_content_and_concise_summary() {
+        let big = "x".repeat(MAX_STRUCTURED_BYTES * 2);
+        let value = json!({
+            "ok": true,
+            "stdout": big,
+            "checks": [{"name": "api_version", "passed": true, "detail": "ok"}],
+            "errors": []
+        });
+        let result = tool_success("check_plugin", value, true);
+        assert_eq!(result["isError"], false);
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["_truncation"]["truncated"], true);
+        assert_eq!(structured["ok"], true);
+        assert_eq!(structured["checks"][0]["name"], "api_version");
+        assert_eq!(structured["errors"], json!([]));
+        assert!(
+            serde_json::to_string(structured).unwrap_or_default().len() <= MAX_STRUCTURED_BYTES
+        );
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.len() <= MAX_SUMMARY_BYTES);
+        assert!(text.contains("truncated"));
+        assert!(!text.contains(&"x".repeat(100)));
+        assert!(!text.contains("\"stdout\""));
+        assert!(!text.contains("\"structuredContent\""));
+    }
+
+    #[test]
+    fn legacy_tool_success_bounds_json_text_without_structured_content() {
+        let big = "y".repeat(MAX_LEGACY_TEXT_BYTES * 2);
+        let big_len = big.len();
+        let result = tool_success("check_plugin", json!({"ok": true, "stdout": big}), false);
+        assert!(result.get("structuredContent").is_none());
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.len() <= MAX_LEGACY_TEXT_BYTES);
+        let parsed: Value =
+            serde_json::from_str(text).unwrap_or_else(|err| panic!("invalid bounded JSON: {err}"));
+        assert_eq!(parsed["_truncation"]["truncated"], true);
+        let stdout = parsed["stdout"].as_str().unwrap_or_default();
+        assert!(stdout.len() < big_len);
         assert!(stdout.contains("truncated"));
-        assert_eq!(result["structuredContent"]["nested"]["stderr"], "ok");
+    }
+
+    #[test]
+    fn port_java_to_scaffold_accepts_java_dir_and_inline_audit_report() {
+        let temp = TempDir::new("port");
+        let java_dir = temp.path().join("java-plugin");
+        write_java_plugin(&java_dir);
+
+        let out_java_dir = temp.path().join("from-java-dir");
+        let response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 50,
+            "method": "tools/call",
+            "params": {
+                "name": "port_java_to_scaffold",
+                "arguments": {
+                    "java_dir": java_dir.to_string_lossy(),
+                    "out_dir": out_java_dir.to_string_lossy(),
+                    "name": "PortedPlugin"
+                }
+            }
+        }))
+        .unwrap_or_else(|| panic!("port response"));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        assert_eq!(
+            response["result"]["structuredContent"]["name"],
+            "PortedPlugin"
+        );
+        assert_eq!(
+            response["result"]["structuredContent"]["variant"],
+            "standard"
+        );
+        assert!(out_java_dir.join("src/lib.rs").is_file());
+
+        let report = java_audit::audit_java_plugin(&java_dir)
+            .unwrap_or_else(|err| panic!("audit failed: {err}"));
+        let report_value =
+            serde_json::to_value(&report).unwrap_or_else(|err| panic!("serialize: {err}"));
+
+        let out_object = temp.path().join("from-object");
+        let object_response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "tools/call",
+            "params": {
+                "name": "port_java_to_scaffold",
+                "arguments": {
+                    "audit_report": report_value.clone(),
+                    "out_dir": out_object.to_string_lossy()
+                }
+            }
+        }))
+        .unwrap_or_else(|| panic!("port object response"));
+        assert_eq!(
+            object_response["result"]["isError"], false,
+            "{object_response}"
+        );
+        assert_eq!(
+            object_response["result"]["structuredContent"]["name"],
+            "DemoPlugin"
+        );
+
+        let out_string = temp.path().join("from-string");
+        let string_response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 52,
+            "method": "tools/call",
+            "params": {
+                "name": "port_java_to_scaffold",
+                "arguments": {
+                    "audit_report": serde_json::to_string(&report).unwrap_or_default(),
+                    "out_dir": out_string.to_string_lossy(),
+                    "variant": "minimal"
+                }
+            }
+        }))
+        .unwrap_or_else(|| panic!("port string response"));
+        assert_eq!(string_response["result"]["isError"], false);
+        assert_eq!(
+            string_response["result"]["structuredContent"]["variant"],
+            "minimal"
+        );
+
+        let out_scaffold = temp.path().join("scaffold-inline");
+        let scaffold_response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 53,
+            "method": "tools/call",
+            "params": {
+                "name": "scaffold_plugin",
+                "arguments": {
+                    "audit_report": report_value.clone(),
+                    "out": out_scaffold.to_string_lossy(),
+                    "name": "InlineScaffold"
+                }
+            }
+        }))
+        .unwrap_or_else(|| panic!("scaffold inline response"));
+        assert_eq!(scaffold_response["result"]["isError"], false);
+        assert_eq!(
+            scaffold_response["result"]["structuredContent"]["name"],
+            "InlineScaffold"
+        );
+
+        let out_scaffold_java = temp.path().join("scaffold-java");
+        let scaffold_java_response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 54,
+            "method": "tools/call",
+            "params": {
+                "name": "scaffold_plugin",
+                "arguments": {
+                    "java_dir": java_dir.to_string_lossy(),
+                    "out": out_scaffold_java.to_string_lossy()
+                }
+            }
+        }))
+        .unwrap_or_else(|| panic!("scaffold java response"));
+        assert_eq!(scaffold_java_response["result"]["isError"], false);
+        assert_eq!(
+            scaffold_java_response["result"]["structuredContent"]["name"],
+            "DemoPlugin"
+        );
+
+        let missing_source = request(json!({
+            "jsonrpc": "2.0",
+            "id": 55,
+            "method": "tools/call",
+            "params": {"name": "port_java_to_scaffold", "arguments": {}}
+        }))
+        .unwrap_or_else(|| panic!("missing source response"));
+        assert_eq!(missing_source["error"]["code"], -32602);
+
+        let both_sources = request(json!({
+            "jsonrpc": "2.0",
+            "id": 56,
+            "method": "tools/call",
+            "params": {
+                "name": "port_java_to_scaffold",
+                "arguments": {
+                    "java_dir": java_dir.to_string_lossy(),
+                    "audit_report": {}
+                }
+            }
+        }))
+        .unwrap_or_else(|| panic!("both sources response"));
+        assert_eq!(both_sources["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn tools_call_covers_doctor_check_pack_verify_and_audit_dispatch() {
+        let doctor_response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 60,
+            "method": "tools/call",
+            "params": {"name": "doctor_plugin", "arguments": {}}
+        }))
+        .unwrap_or_else(|| panic!("doctor response"));
+        assert_eq!(doctor_response["result"]["isError"], false);
+        assert!(doctor_response["result"]["structuredContent"]["checks"].is_array());
+
+        for (id, tool, arguments) in [
+            (61, "check_plugin", json!({"path": "/definitely/missing"})),
+            (
+                62,
+                "pack_smod",
+                json!({"plugin_dir": "/definitely/missing", "out": "/tmp/never.smod"}),
+            ),
+            (63, "verify_plugin", json!({"path": "/definitely/missing"})),
+        ] {
+            let response = request(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments}
+            }))
+            .unwrap_or_else(|| panic!("{tool} response"));
+            assert_eq!(response["result"]["isError"], true, "tool {tool}");
+            assert_eq!(
+                response["result"]["structuredContent"]["stage"], tool,
+                "tool {tool}"
+            );
+            assert_eq!(
+                response["result"]["structuredContent"]["diagnostics"],
+                json!([]),
+                "tool {tool}"
+            );
+        }
+
+        let temp = TempDir::new("audit");
+        let java_dir = temp.path().join("java-plugin");
+        write_java_plugin(&java_dir);
+        let audit_response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 64,
+            "method": "tools/call",
+            "params": {
+                "name": "audit_java_plugin",
+                "arguments": {"path": java_dir.to_string_lossy()}
+            }
+        }))
+        .unwrap_or_else(|| panic!("audit response"));
+        assert_eq!(audit_response["result"]["isError"], false);
+        assert_eq!(
+            audit_response["result"]["structuredContent"]["plugin_name"],
+            "DemoPlugin"
+        );
+    }
+
+    #[test]
+    fn tools_call_rejects_unknown_tool_and_mutually_exclusive_scaffold_sources() {
+        let unknown = request(json!({
+            "jsonrpc": "2.0",
+            "id": 70,
+            "method": "tools/call",
+            "params": {"name": "not_a_tool", "arguments": {}}
+        }))
+        .unwrap_or_else(|| panic!("unknown tool response"));
+        assert_eq!(unknown["error"]["code"], -32602);
+
+        let conflict = request(json!({
+            "jsonrpc": "2.0",
+            "id": 71,
+            "method": "tools/call",
+            "params": {
+                "name": "scaffold_plugin",
+                "arguments": {
+                    "name": "demo",
+                    "from_audit": "/tmp/a.json",
+                    "java_dir": "/tmp/java"
+                }
+            }
+        }))
+        .unwrap_or_else(|| panic!("conflict response"));
+        assert_eq!(conflict["error"]["code"], -32602);
     }
 }

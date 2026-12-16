@@ -372,30 +372,30 @@ fn on_disable(state: &mut Scheduler, ctx: &mut PluginContext<'_>) -> SdkResult<(
         id: "crash_safe_persistence",
         bridge_status: "partial",
         title: "Crash-safe atomic persistence",
-        description: "Write a dirty-tracked state file through a temporary path, sync_all, and rename, flushing on PlayerQuitEvent and in on_disable.",
+        description: "Load and save dirty-tracked plugin state through ConfigStore::load_raw/save_raw (FileConfigStore writes atomically via a temporary file and rename), flushing on PlayerQuitEvent and in on_disable.",
         api_stability: "recipe",
         host_trait: "PluginContext",
         trait_path: "sunrise_plugin_sdk::manager::PluginContext",
-        server_accessor: "data_dir()",
+        server_accessor: "config()",
         owner_type: "EventOwner",
         owner_path: "sunrise_plugin_sdk::event::EventOwner",
         owner_method: "event_owner()",
-        cleanup_on_disable: "Flush the dirty store in on_disable so pending changes are atomically written, and flush again from the PlayerQuitEvent subscription; use the plugin data_dir for the target path.",
-        snippet: r#"use std::fs::File;
-use std::io::Write;
+        cleanup_on_disable: "Flush the dirty store in on_disable with ConfigStore::save_raw so pending changes are atomically written, and flush again from the PlayerQuitEvent subscription; sunrise-sdk-bridge's MemoryConfigStore is in-memory only, so use FileConfigStore for persistence across restarts.",
+        snippet: r#"use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
 use sunrise_plugin_sdk::prelude::*;
 
-struct Store { path: std::path::PathBuf, dirty: bool, error: Option<SdkError> }
-fn flush(store: &mut Store) -> SdkResult<()> {
+struct Store { path: String, dirty: bool, error: Option<SdkError> }
+fn flush(config: &dyn ConfigStore, store: &mut Store) -> SdkResult<()> {
     if !store.dirty { return Ok(()); }
-    let tmp = store.path.with_extension("tmp");
-    let mut file = File::create(&tmp).map_err(|err| SdkError::PluginError(err.to_string()))?;
-    file.write_all(b"state").and_then(|()| file.sync_all()).map_err(|err| SdkError::PluginError(err.to_string()))?;
-    std::fs::rename(&tmp, &store.path).map_err(|err| SdkError::PluginError(err.to_string()))?;
-    store.dirty = false; Ok(())
+    config.save_raw(&store.path, "state").map_err(|err| SdkError::PluginError(err.to_string()))?;
+    store.dirty = false;
+    Ok(())
 }
-fn on_enable(ctx: &mut PluginContext<'_>, store: std::sync::Arc<std::sync::Mutex<Store>>) { ctx.subscribe::<PlayerQuitEvent>(EventPriority::Normal, move |_, _| { if let Ok(mut store) = store.lock() { store.dirty = true; if let Err(err) = flush(&mut store) { store.error = Some(err); } } }); }
-fn on_disable(ctx: &mut PluginContext<'_>, store: &mut Store) -> SdkResult<()> { store.path = ctx.data_dir().join("state.json"); flush(store)?; match store.error.take() { Some(err) => Err(err), None => Ok(()) } }"#,
+fn on_enable(ctx: &mut PluginContext<'_>, store: std::sync::Arc<std::sync::Mutex<Store>>) -> SdkResult<()> {
+    let plugin = ctx.plugin_name().to_owned(); let _ = ctx.config().load_raw("state.json")?; if let Ok(mut store) = store.lock() { store.path = "state.json".to_owned(); }
+    ctx.subscribe::<PlayerQuitEvent>(EventPriority::Normal, move |_, server| { let config = ScopedConfigStore::new(server.config(), &plugin); if let Ok(mut store) = store.lock() { store.dirty = true; if let Err(err) = flush(&config, &mut store) { store.error = Some(err); } } }); Ok(())
+}
+fn on_disable(ctx: &mut PluginContext<'_>, store: &mut Store) -> SdkResult<()> { flush(&ctx.config(), store)?; match store.error.take() { Some(err) => Err(err), None => Ok(()) } }"#,
     },
     Capability {
         id: "world_uuid_guard",
@@ -622,7 +622,7 @@ mod tests {
         (
             "crash_safe_persistence",
             "PluginContext",
-            "data_dir()",
+            "config()",
             "EventOwner",
             "event_owner()",
             "recipe",
@@ -684,14 +684,23 @@ mod tests {
         let persistence = find("crash_safe_persistence")
             .unwrap_or_else(|| panic!("missing recipe"))
             .snippet;
-        assert!(persistence.contains("tmp"));
-        assert!(persistence.contains("sync_all()"));
-        assert!(persistence.contains("rename("));
+        assert!(persistence.contains("ConfigStore"));
+        assert!(persistence.contains("load_raw"));
+        assert!(persistence.contains("save_raw"));
         assert!(persistence.contains("dirty"));
         assert!(persistence.contains("PlayerQuitEvent"));
         assert!(persistence.contains("on_disable"));
         assert!(!persistence.contains("let _ = flush"));
         assert!(persistence.contains("store.error"));
+        assert!(!persistence.contains("std::fs"));
+        assert!(!persistence.contains("rename("));
+        let persistence_capability =
+            find("crash_safe_persistence").unwrap_or_else(|| panic!("missing recipe"));
+        assert!(
+            persistence_capability
+                .cleanup_on_disable
+                .contains("MemoryConfigStore")
+        );
         let guard = find("world_uuid_guard")
             .unwrap_or_else(|| panic!("missing recipe"))
             .snippet;

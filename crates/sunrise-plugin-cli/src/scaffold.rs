@@ -3,101 +3,33 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
 use crate::capabilities::{self, Capability};
-
-const SDK_DEPENDENCY: &str = "sunrise-plugin-sdk = { git = \"https://github.com/darkliro/sunrise-plugin-sdk\", tag = \"v8.1.2\" }";
-const NATIVE_GAME_VERSION: &str = "26.3";
-const NATIVE_SUNRISE_REVISION: &str = "72f9a5b6c515ff687ef9df646bb2b897d59b4f8c";
+use crate::codegen::{extra_cargo_deps, generate_plugin_files};
+use crate::contracts::{
+    JavaAuditReport, LAUNCHER_API, MigrationSpec, NATIVE_GAME, NATIVE_SUNRISE, SDK_TAG,
+    StructuredDiagnostic,
+};
+pub use crate::contracts::{ScaffoldResult, ScaffoldVariant};
+use crate::java_audit::audit_java_plugin;
 
 const MIT_LICENSE: &str = "MIT License\n\nCopyright (c) 2026 Sunrise SDK Bridge contributors\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ScaffoldVariant {
-    Minimal,
-    #[default]
-    Standard,
-    Storage,
-}
-
-impl ScaffoldVariant {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Minimal => "minimal",
-            Self::Standard => "standard",
-            Self::Storage => "storage",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "minimal" => Ok(Self::Minimal),
-            "standard" => Ok(Self::Standard),
-            "storage" => Ok(Self::Storage),
-            other => Err(format!(
-                "unknown scaffold variant '{other}'; valid variants: minimal, standard, storage"
-            )),
-        }
-    }
-}
-
-impl std::str::FromStr for ScaffoldVariant {
-    type Err = String;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Self::parse(raw)
-    }
-}
-
-impl std::fmt::Display for ScaffoldVariant {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ScaffoldResult {
-    pub name: String,
-    pub directory: String,
-    pub capabilities: Vec<String>,
-    pub variant: ScaffoldVariant,
-    pub files: Vec<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct AuditReport {
-    #[serde(default)]
-    plugin_name: Option<String>,
-    #[serde(default)]
-    java_files_scanned: usize,
-    #[serde(default)]
-    commands: Vec<String>,
-    #[serde(default)]
-    permissions: Vec<String>,
-    #[serde(default)]
-    findings: Vec<AuditFinding>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct AuditFinding {
-    #[serde(default)]
-    java_api: String,
-    #[serde(default)]
-    sunrise_equivalent: String,
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    occurrences: usize,
-    #[serde(default)]
-    note: String,
+#[derive(Debug, Clone, Copy, Default)]
+struct GeneratedModules {
+    config: bool,
+    commands: bool,
+    events: bool,
+    storage: bool,
 }
 
 pub fn validate_plugin_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("plugin name must not be empty".to_owned());
+    }
+    if name.len() > 64 {
+        return Err(format!(
+            "invalid plugin name '{name}': names must be at most 64 characters"
+        ));
     }
     if name == "." || name == ".." {
         return Err(format!(
@@ -155,7 +87,7 @@ pub fn scaffold_plugin_with_variant(
     selected: &[String],
     variant: ScaffoldVariant,
 ) -> Result<ScaffoldResult, String> {
-    scaffold_plugin_inner(name, out_dir, selected, variant, None)
+    scaffold_plugin_inner(name, out_dir, selected, variant, None, None)
 }
 
 #[cfg(test)]
@@ -166,6 +98,7 @@ pub fn scaffold_from_audit(
     scaffold_from_audit_with_variant(output_dir, audit_json_path, None)
 }
 
+#[cfg(test)]
 pub fn scaffold_from_audit_with_variant(
     output_dir: &Path,
     audit_json_path: &Path,
@@ -173,13 +106,67 @@ pub fn scaffold_from_audit_with_variant(
 ) -> Result<ScaffoldResult, String> {
     let raw = fs::read_to_string(audit_json_path)
         .map_err(|err| format!("failed to read {}: {err}", audit_json_path.display()))?;
-    let report: AuditReport = serde_json::from_str(&raw)
+    let report: JavaAuditReport = serde_json::from_str(&raw)
         .map_err(|err| format!("invalid audit JSON in {}: {err}", audit_json_path.display()))?;
-    let name = audit_plugin_name(&report, output_dir)?;
-    let selected = audit_capabilities(&report);
-    let variant = variant.unwrap_or_else(|| audit_variant(&report));
-    let notes = render_audit_notes(&report);
-    scaffold_plugin_inner(&name, Some(output_dir), &selected, variant, Some(&notes))
+    scaffold_from_report_with_variant(output_dir, &report, None, None, variant)
+}
+
+pub fn scaffold_from_report_with_variant(
+    output_dir: &Path,
+    report: &JavaAuditReport,
+    name_override: Option<&str>,
+    capabilities_override: Option<&[String]>,
+    variant: Option<ScaffoldVariant>,
+) -> Result<ScaffoldResult, String> {
+    let name = match name_override {
+        Some(raw) => {
+            validate_plugin_name(raw)?;
+            raw.to_owned()
+        }
+        None => audit_plugin_name(report, output_dir)?,
+    };
+    let selected = match capabilities_override {
+        Some(raw) => normalize_capabilities(raw)?,
+        None => report_capabilities(report),
+    };
+    let variant = variant.unwrap_or_else(|| audit_variant(report));
+    let spec = MigrationSpec {
+        plugin_name: name.clone(),
+        main_class: report.main_class.clone(),
+        commands: report.command_details.clone(),
+        permissions: report.permission_details.clone(),
+        event_handlers: report.structure.event_handlers.clone(),
+        config: report.structure.config.clone(),
+        sql: report.structure.sql.clone(),
+        capabilities: selected.clone(),
+        findings: report.findings.clone(),
+    };
+    let notes = render_audit_notes(report);
+    scaffold_plugin_inner(
+        &name,
+        Some(output_dir),
+        &selected,
+        variant,
+        Some(&notes),
+        Some(&spec),
+    )
+}
+
+pub fn scaffold_from_java_dir(
+    output_dir: &Path,
+    java_dir: &Path,
+    name_override: Option<&str>,
+    capabilities_override: Option<&[String]>,
+    variant: Option<ScaffoldVariant>,
+) -> Result<ScaffoldResult, String> {
+    let report = audit_java_plugin(java_dir)?;
+    scaffold_from_report_with_variant(
+        output_dir,
+        &report,
+        name_override,
+        capabilities_override,
+        variant,
+    )
 }
 
 fn scaffold_plugin_inner(
@@ -188,6 +175,7 @@ fn scaffold_plugin_inner(
     selected: &[String],
     variant: ScaffoldVariant,
     audit_notes: Option<&str>,
+    migration_spec: Option<&MigrationSpec>,
 ) -> Result<ScaffoldResult, String> {
     validate_plugin_name(name)?;
     let selected = normalize_capabilities(selected)?;
@@ -196,40 +184,69 @@ fn scaffold_plugin_inner(
         .filter_map(|id| capabilities::find(id))
         .collect();
 
+    let struct_name = plugin_struct_name(name);
+    let mut modules = GeneratedModules::default();
+    let mut generated_files = Vec::new();
+    let mut diagnostics: Vec<StructuredDiagnostic> = Vec::new();
+    let extra_deps = if let Some(spec) = migration_spec {
+        let output = generate_plugin_files(spec, name, &struct_name, variant);
+        for file in output.files {
+            match file.path.as_str() {
+                "src/config.rs" => modules.config = true,
+                "src/commands.rs" => modules.commands = true,
+                "src/events.rs" => modules.events = true,
+                "src/storage.rs" => modules.storage = true,
+                _ => {}
+            }
+            generated_files.push(file);
+        }
+        diagnostics = output.diagnostics;
+        extra_cargo_deps(spec)
+    } else {
+        Vec::new()
+    };
+
     let target = out_dir
         .filter(|path| !path.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from(name));
     prepare_output_dir(&target)?;
 
-    let struct_name = plugin_struct_name(name);
-    let files = vec![
+    let mut files = vec![
         "Cargo.toml".to_owned(),
         "sunrise-mod.toml".to_owned(),
         "src/lib.rs".to_owned(),
         "LICENSE".to_owned(),
         "README.md".to_owned(),
-        "sim.toml".to_owned(),
     ];
 
-    write_file(&target.join("Cargo.toml"), &render_cargo_toml(name))?;
     write_file(
-        &target.join("sunrise-mod.toml"),
-        &render_manifest(name, &selected),
+        &target.join("Cargo.toml"),
+        &render_cargo_toml(name, &extra_deps),
     )?;
+    write_file(&target.join("sunrise-mod.toml"), &render_manifest(name))?;
     write_file(
         &target.join("src/lib.rs"),
-        &render_lib_rs(name, &struct_name, &capabilities, variant),
+        &render_lib_rs(name, &struct_name, &capabilities, variant, modules),
     )?;
     write_file(&target.join("LICENSE"), MIT_LICENSE)?;
     write_file(
         &target.join("README.md"),
         &render_readme(name, variant, audit_notes),
     )?;
-    write_file(
-        &target.join("sim.toml"),
-        &render_sim_toml(name, &struct_name),
-    )?;
+
+    let codegen_has_sim = generated_files.iter().any(|file| file.path == "sim.toml");
+    if !codegen_has_sim {
+        write_file(
+            &target.join("sim.toml"),
+            &render_sim_toml(name, &struct_name),
+        )?;
+        files.push("sim.toml".to_owned());
+    }
+    for file in &generated_files {
+        write_file(&target.join(&file.path), &file.content)?;
+        files.push(file.path.clone());
+    }
 
     Ok(ScaffoldResult {
         name: name.to_owned(),
@@ -237,6 +254,7 @@ fn scaffold_plugin_inner(
         capabilities: selected,
         variant,
         files,
+        diagnostics,
     })
 }
 
@@ -247,10 +265,16 @@ fn normalize_capabilities(selected: &[String]) -> Result<Vec<String>, String> {
         if id.is_empty() {
             return Err("empty capability id in capability list".to_owned());
         }
-        if capabilities::find(id).is_none() {
+        let Some(capability) = capabilities::find(id) else {
             return Err(format!(
                 "unknown capability '{id}'; valid capabilities: {}",
                 capabilities::ids().join(", ")
+            ));
+        };
+        if capability.api_stability == "recipe" {
+            return Err(format!(
+                "recipe '{id}' is lookup-only and cannot be scaffolded; valid capabilities: {}",
+                capabilities::host_ids().join(", ")
             ));
         }
         if !normalized.iter().any(|existing| existing == id) {
@@ -287,6 +311,10 @@ fn prepare_output_dir(target: &Path) -> Result<(), String> {
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
     fs::write(path, content).map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
@@ -308,7 +336,12 @@ fn plugin_command_name(name: &str) -> String {
     name.replace('-', "_").to_ascii_lowercase()
 }
 
-fn render_cargo_toml(name: &str) -> String {
+fn render_cargo_toml(name: &str, extra_deps: &[String]) -> String {
+    let mut deps = vec![format!(
+        "sunrise-plugin-sdk = {{ git = \"https://github.com/darkliro/sunrise-plugin-sdk\", tag = \"{SDK_TAG}\" }}"
+    )];
+    deps.extend(extra_deps.iter().cloned());
+    let deps_block = deps.join("\n");
     format!(
         "[package]\n\
 name = \"{name}\"\n\
@@ -325,7 +358,7 @@ crate-type = [\"cdylib\", \"rlib\"]\n\
 [workspace]\n\
 \n\
 [dependencies]\n\
-{SDK_DEPENDENCY}\n\
+{deps_block}\n\
 \n\
 [lints.clippy]\n\
 unwrap_used = \"deny\"\n\
@@ -333,27 +366,21 @@ expect_used = \"deny\"\n"
     )
 }
 
-fn render_manifest(name: &str, selected: &[String]) -> String {
-    let id = name.replace('-', "_").to_ascii_lowercase();
-    let caps = if selected.is_empty() {
-        "[]".to_owned()
-    } else {
-        let items: Vec<String> = selected.iter().map(|id| format!("\"{id}\"")).collect();
-        format!("[{}]", items.join(", "))
-    };
+fn render_manifest(name: &str) -> String {
+    let id = plugin_command_name(name);
     format!(
         "id = \"{id}\"\n\
 name = \"{name}\"\n\
 version = \"0.1.0\"\n\
 description = \"A Sunrise Minecraft server plugin generated by sunrise-plugin\"\n\
 license = \"MIT\"\n\
-api = \"0.2\"\n\
+api = \"{LAUNCHER_API}\"\n\
 side = \"server\"\n\
-capabilities = {caps}\n\
+capabilities = [\"registries\"]\n\
 \n\
 [native]\n\
-game = \"{NATIVE_GAME_VERSION}\"\n\
-sunrise = \"{NATIVE_SUNRISE_REVISION}\"\n"
+game = \"{NATIVE_GAME}\"\n\
+sunrise = \"{NATIVE_SUNRISE}\"\n"
     )
 }
 
@@ -424,9 +451,10 @@ fn render_lib_rs(
     struct_name: &str,
     selected: &[&Capability],
     variant: ScaffoldVariant,
+    modules: GeneratedModules,
 ) -> String {
     let command_name = plugin_command_name(name);
-    let has_storage = variant == ScaffoldVariant::Storage;
+    let has_state_store = variant == ScaffoldVariant::Storage;
     let has_join_listener = variant != ScaffoldVariant::Minimal;
     let mut lines: Vec<String> = Vec::new();
     lines.push("#![forbid(unsafe_code)]".to_owned());
@@ -434,11 +462,25 @@ fn render_lib_rs(
         "//! {name} - a Sunrise SDK 8.1.2 plugin generated by sunrise-plugin."
     ));
     lines.push(String::new());
-    if has_storage {
-        lines.push("use std::fs::File;".to_owned());
-        lines.push("use std::io::Write;".to_owned());
-        lines.push("use std::path::PathBuf;".to_owned());
+    if modules.storage {
+        lines.push("#[allow(dead_code)]".to_owned());
+        lines.push("mod storage;".to_owned());
+    }
+    if modules.config {
+        lines.push("mod config;".to_owned());
+    }
+    if modules.commands {
+        lines.push("mod commands;".to_owned());
+    }
+    if modules.events {
+        lines.push("mod events;".to_owned());
+    }
+    if modules.storage || modules.config || modules.commands || modules.events {
+        lines.push(String::new());
+    }
+    if has_state_store {
         lines.push("use std::sync::{Arc, Mutex};".to_owned());
+        lines.push("use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};".to_owned());
         lines.push(String::new());
     }
     lines.push("use sunrise_plugin_sdk::prelude::*;".to_owned());
@@ -457,9 +499,9 @@ fn render_lib_rs(
     lines.push("        .with_api_version(ApiVersion::new(8, 0))".to_owned());
     lines.push("}".to_owned());
     lines.push(String::new());
-    if has_storage {
+    if has_state_store {
         lines.push("struct StateStore {".to_owned());
-        lines.push("    path: PathBuf,".to_owned());
+        lines.push("    path: String,".to_owned());
         lines.push("    dirty: bool,".to_owned());
         lines.push("    value: u64,".to_owned());
         lines.push("    error: Option<SdkError>,".to_owned());
@@ -468,7 +510,7 @@ fn render_lib_rs(
         lines.push("impl StateStore {".to_owned());
         lines.push("    fn new() -> Self {".to_owned());
         lines.push("        Self {".to_owned());
-        lines.push("            path: PathBuf::new(),".to_owned());
+        lines.push("            path: \"state.json\".to_owned(),".to_owned());
         lines.push("            dirty: false,".to_owned());
         lines.push("            value: 0,".to_owned());
         lines.push("            error: None,".to_owned());
@@ -480,35 +522,24 @@ fn render_lib_rs(
         lines.push("        self.value = self.value.wrapping_add(1);".to_owned());
         lines.push("    }".to_owned());
         lines.push(String::new());
-        lines.push("    fn flush(&mut self) -> SdkResult<()> {".to_owned());
+        lines.push(
+            "    fn flush(&mut self, config: &dyn ConfigStore) -> SdkResult<()> {".to_owned(),
+        );
         lines.push("        if !self.dirty {".to_owned());
         lines.push("            return Ok(());".to_owned());
         lines.push("        }".to_owned());
-        lines.push("        if let Some(parent) = self.path.parent() {".to_owned());
-        lines.push(
-            "            std::fs::create_dir_all(parent).map_err(|err| SdkError::PluginError(err.to_string()))?;"
-                .to_owned(),
-        );
-        lines.push("        }".to_owned());
-        lines.push("        let tmp = self.path.with_extension(\"tmp\");".to_owned());
-        lines.push(
-            "        let payload = format!(\"{{\\\"value\\\":{}}}\", self.value);".to_owned(),
-        );
-        lines.push(
-            "        let mut file = File::create(&tmp).map_err(|err| SdkError::PluginError(err.to_string()))?;"
-                .to_owned(),
-        );
-        lines.push(
-            "        file.write_all(payload.as_bytes()).and_then(|()| file.sync_all()).map_err(|err| SdkError::PluginError(err.to_string()))?;"
-                .to_owned(),
-        );
-        lines.push(
-            "        std::fs::rename(&tmp, &self.path).map_err(|err| SdkError::PluginError(err.to_string()))?;"
-                .to_owned(),
-        );
+        lines.push(r#"        let payload = format!("{{\"value\":{}}}", self.value);"#.to_owned());
+        lines.push("        config.save_raw(&self.path, &payload)?;".to_owned());
         lines.push("        self.dirty = false;".to_owned());
         lines.push("        Ok(())".to_owned());
         lines.push("    }".to_owned());
+        lines.push("}".to_owned());
+        lines.push(String::new());
+        lines.push("fn parse_state_value(raw: &str) -> Option<u64> {".to_owned());
+        lines.push("    raw.trim()".to_owned());
+        lines.push(r#"        .strip_prefix("{\"value\":")"#.to_owned());
+        lines.push("        .and_then(|rest| rest.strip_suffix('}'))".to_owned());
+        lines.push("        .and_then(|digits| digits.parse::<u64>().ok())".to_owned());
         lines.push("}".to_owned());
         lines.push(String::new());
     }
@@ -521,7 +552,7 @@ fn render_lib_rs(
             capability.owner_type
         ));
     }
-    if has_storage {
+    if has_state_store {
         lines.push("    store: Arc<Mutex<StateStore>>,".to_owned());
     }
     lines.push("}".to_owned());
@@ -534,7 +565,7 @@ fn render_lib_rs(
     for capability in selected {
         lines.push(format!("            {}: None,", owner_field(capability)));
     }
-    if has_storage {
+    if has_state_store {
         lines.push("            store: Arc::new(Mutex::new(StateStore::new())),".to_owned());
     }
     lines.push("        }".to_owned());
@@ -555,8 +586,9 @@ fn render_lib_rs(
     lines.push(
         "    fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {".to_owned(),
     );
-    if has_storage {
+    if has_state_store {
         lines.push("        {".to_owned());
+        lines.push("            let config = ctx.config();".to_owned());
         lines.push("            let mut store = self".to_owned());
         lines.push("                .store".to_owned());
         lines.push("                .lock()".to_owned());
@@ -564,16 +596,25 @@ fn render_lib_rs(
             "                .map_err(|_| SdkError::PluginError(\"state store lock poisoned\".to_owned()))?;"
                 .to_owned(),
         );
-        lines.push("            store.path = ctx.data_dir().join(\"state.json\");".to_owned());
+        lines.push("            if let Some(raw) = config.load_raw(&store.path)? {".to_owned());
+        lines.push("                if let Some(value) = parse_state_value(&raw) {".to_owned());
+        lines.push("                    store.value = value;".to_owned());
+        lines.push("                }".to_owned());
+        lines.push("            }".to_owned());
         lines.push("        }".to_owned());
+        lines.push("        let plugin = ctx.plugin_name().to_owned();".to_owned());
         lines.push("        let store = Arc::clone(&self.store);".to_owned());
         lines.push(
-            "        ctx.subscribe::<PlayerQuitEvent>(EventPriority::Normal, move |_event, _server| {"
+            "        ctx.subscribe::<PlayerQuitEvent>(EventPriority::Normal, move |_event, server| {"
                 .to_owned(),
         );
         lines.push("            if let Ok(mut store) = store.lock() {".to_owned());
         lines.push("                store.mark_dirty();".to_owned());
-        lines.push("                if let Err(err) = store.flush() {".to_owned());
+        lines.push(
+            "                let config = ScopedConfigStore::new(server.config(), &plugin);"
+                .to_owned(),
+        );
+        lines.push("                if let Err(err) = store.flush(&config) {".to_owned());
         lines.push("                    store.error = Some(err);".to_owned());
         lines.push("                }".to_owned());
         lines.push("            }".to_owned());
@@ -599,6 +640,25 @@ fn render_lib_rs(
         ));
         lines.push("        }".to_owned());
     }
+    if modules.config {
+        lines.push(
+            "        if let Some(raw) = ctx.config().load_raw(\"config.toml\")? {".to_owned(),
+        );
+        lines.push(
+            "            let _ = config::load_config(&raw).map_err(SdkError::PluginError)?;"
+                .to_owned(),
+        );
+        lines.push("        }".to_owned());
+    }
+    if modules.events {
+        lines.push("        events::register_events(ctx);".to_owned());
+    }
+    if modules.commands {
+        lines.push("        commands::register_commands(ctx)?;".to_owned());
+    }
+    if modules.storage {
+        lines.push("        let _ = storage::schema_sql();".to_owned());
+    }
     if has_join_listener {
         lines.push(
             "        ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, |event, _server| {"
@@ -610,17 +670,20 @@ fn render_lib_rs(
         );
         lines.push("        });".to_owned());
     }
-    lines.push("        ctx.register_command(".to_owned());
-    lines.push(format!(
-        "            CommandSpec::new(COMMAND_NAME).description(\"Greets the command sender\").usage(\"/{command_name}\"),"
-    ));
-    lines.push("            Box::new(|ctx, _server, sink| {".to_owned());
-    lines.push(
-        "                sink.send_message(&format!(\"Hello, {}!\", ctx.actor.name()));".to_owned(),
-    );
-    lines.push("                CommandResult::Ok(Some(\"ok\".to_owned()))".to_owned());
-    lines.push("            }),".to_owned());
-    lines.push("        )?;".to_owned());
+    if !modules.commands {
+        lines.push("        ctx.register_command(".to_owned());
+        lines.push(format!(
+            "            CommandSpec::new(COMMAND_NAME).description(\"Greets the command sender\").usage(\"/{command_name}\"),"
+        ));
+        lines.push("            Box::new(|ctx, _server, sink| {".to_owned());
+        lines.push(
+            "                sink.send_message(&format!(\"Hello, {}!\", ctx.actor.name()));"
+                .to_owned(),
+        );
+        lines.push("                CommandResult::Ok(Some(\"ok\".to_owned()))".to_owned());
+        lines.push("            }),".to_owned());
+        lines.push("        )?;".to_owned());
+    }
     lines.push("        ctx.logger().info(PLUGIN_NAME, \"enabled\");".to_owned());
     lines.push("        Ok(())".to_owned());
     lines.push("    }".to_owned());
@@ -628,7 +691,7 @@ fn render_lib_rs(
     lines.push(
         "    fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {".to_owned(),
     );
-    if selected.is_empty() && !has_storage {
+    if selected.is_empty() && !has_state_store {
         lines.push("        // Nothing capability-specific to release.".to_owned());
     }
     for capability in selected {
@@ -649,18 +712,21 @@ fn render_lib_rs(
             ));
         }
     }
-    if has_storage {
-        lines.push("        let flush_error = match self.store.lock() {".to_owned());
-        lines.push("            Ok(mut store) => {".to_owned());
-        lines.push("                if let Err(err) = store.flush() {".to_owned());
-        lines.push("                    store.error = Some(err);".to_owned());
+    if has_state_store {
+        lines.push("        let flush_error = {".to_owned());
+        lines.push("            let config = ctx.config();".to_owned());
+        lines.push("            match self.store.lock() {".to_owned());
+        lines.push("                Ok(mut store) => {".to_owned());
+        lines.push("                    if let Err(err) = store.flush(&config) {".to_owned());
+        lines.push("                        store.error = Some(err);".to_owned());
+        lines.push("                    }".to_owned());
+        lines.push("                    store.error.take()".to_owned());
         lines.push("                }".to_owned());
-        lines.push("                store.error.take()".to_owned());
-        lines.push("            }".to_owned());
         lines.push(
-            "            Err(_) => Some(SdkError::PluginError(\"state store lock poisoned\".to_owned())),"
+            "                Err(_) => Some(SdkError::PluginError(\"state store lock poisoned\".to_owned())),"
                 .to_owned(),
         );
+        lines.push("            }".to_owned());
         lines.push("        };".to_owned());
         lines.push("        ctx.logger().info(PLUGIN_NAME, \"disabled\");".to_owned());
         lines.push("        match flush_error {".to_owned());
@@ -714,7 +780,7 @@ fn render_lib_rs(
     lines.join("\n")
 }
 
-fn audit_plugin_name(report: &AuditReport, output_dir: &Path) -> Result<String, String> {
+fn audit_plugin_name(report: &JavaAuditReport, output_dir: &Path) -> Result<String, String> {
     let raw = report
         .plugin_name
         .as_deref()
@@ -759,60 +825,37 @@ fn audit_plugin_name(report: &AuditReport, output_dir: &Path) -> Result<String, 
     Ok(name)
 }
 
-fn audit_capabilities(report: &AuditReport) -> Vec<String> {
-    let mappings: [(&str, &str); 15] = [
-        ("displayhost", "display"),
-        ("scoreboard", "display"),
-        ("bossbar", "display"),
-        ("effecthost", "effect"),
-        ("spawnparticle", "effect"),
-        ("playsound", "effect"),
-        ("inventorytxhost", "inventory_tx"),
-        ("networkhost", "network"),
-        ("hologramhost", "hologram"),
-        ("textdisplay", "hologram"),
-        ("customentityhost", "custom_entity"),
-        ("advancementhost", "advancement"),
-        ("loothost", "loot"),
-        ("enchantmenthost", "enchantment"),
-        ("worlduuid", "chunk_world"),
-    ];
+fn report_capabilities(report: &JavaAuditReport) -> Vec<String> {
+    let mut raw: Vec<String> = report.migration_plan.recommended_capabilities.clone();
+    if raw.is_empty() {
+        for finding in &report.findings {
+            raw.extend(finding.capabilities.iter().cloned());
+        }
+    }
     let mut selected: Vec<String> = Vec::new();
-    for finding in &report.findings {
-        let haystack = format!(
-            "{} {} {}",
-            finding.java_api, finding.sunrise_equivalent, finding.note
-        )
-        .to_ascii_lowercase();
-        for (needle, id) in mappings {
-            if haystack.contains(needle)
-                && capabilities::find(id).is_some()
-                && !selected.iter().any(|existing| existing == id)
-            {
-                selected.push(id.to_owned());
-            }
+    for candidate in raw {
+        let id = candidate.trim();
+        let Some(capability) = capabilities::find(id) else {
+            continue;
+        };
+        if capability.api_stability == "recipe" {
+            continue;
         }
-        if (haystack.contains("batchhost") || haystack.contains("atomic block"))
-            && !selected.iter().any(|existing| existing == "batch")
-        {
-            selected.push("batch".to_owned());
-        }
-        if (haystack.contains("chunkworldhost")
-            || haystack.contains("chunk ticket")
-            || haystack.contains("world lifecycle"))
-            && !selected.iter().any(|existing| existing == "chunk_world")
-        {
-            selected.push("chunk_world".to_owned());
+        if !selected.iter().any(|existing| existing == id) {
+            selected.push(id.to_owned());
         }
     }
     selected
 }
 
-fn audit_variant(report: &AuditReport) -> ScaffoldVariant {
+fn audit_variant(report: &JavaAuditReport) -> ScaffoldVariant {
     let has_persistence = report.findings.iter().any(|finding| {
         let haystack = format!(
-            "{} {} {}",
-            finding.java_api, finding.sunrise_equivalent, finding.note
+            "{} {} {} {}",
+            finding.java_api,
+            finding.sunrise_equivalent,
+            finding.note,
+            finding.capabilities.join(" ")
         )
         .to_ascii_lowercase();
         haystack.contains("persistentdatacontainer")
@@ -826,7 +869,17 @@ fn audit_variant(report: &AuditReport) -> ScaffoldVariant {
     }
 }
 
-fn render_audit_notes(report: &AuditReport) -> String {
+fn target_status_label(status: crate::contracts::TargetStatus) -> &'static str {
+    use crate::contracts::TargetStatus;
+    match status {
+        TargetStatus::Supported => "supported",
+        TargetStatus::Recipe => "recipe",
+        TargetStatus::BridgeGap => "bridge-gap",
+        TargetStatus::Unsupported => "unsupported",
+    }
+}
+
+fn render_audit_notes(report: &JavaAuditReport) -> String {
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!(
         "- Java files scanned: {}",
@@ -849,7 +902,7 @@ fn render_audit_notes(report: &AuditReport) -> String {
                 "- {} -> {} ({}, {} occurrence(s)): {}",
                 finding.java_api,
                 finding.sunrise_equivalent,
-                finding.status,
+                target_status_label(finding.bridge_status),
                 finding.occurrences,
                 finding.note
             ));
@@ -875,6 +928,11 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+    use crate::contracts::{
+        CommandDecl, ConfigField, ConfigSchema, ConfigValueKind, EventHandlerSpec, JavaApiFinding,
+        JavaAuditSummary, JavaProjectStructure, MigrationPlan, PermissionDecl, SqlColumn,
+        SqlSchema, SqlTable, TargetStatus,
+    };
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -907,6 +965,132 @@ mod tests {
         }
     }
 
+    fn sample_report() -> JavaAuditReport {
+        JavaAuditReport {
+            schema_version: 3,
+            plugin_name: Some("My Plugin".to_owned()),
+            main_class: Some("com.example.MyPlugin".to_owned()),
+            version: Some("1.0.0".to_owned()),
+            api_version: Some("1.20".to_owned()),
+            folia_supported: false,
+            depend: Vec::new(),
+            softdepend: Vec::new(),
+            libraries: Vec::new(),
+            commands: vec!["hello".to_owned()],
+            permissions: vec!["my.plugin.use".to_owned()],
+            aliases: Vec::new(),
+            command_details: vec![CommandDecl {
+                name: "hello".to_owned(),
+                description: Some("Greet the sender".to_owned()),
+                aliases: vec!["hi".to_owned()],
+                permission: Some("my.plugin.use".to_owned()),
+                permission_message: None,
+                usage: Some("/hello".to_owned()),
+            }],
+            permission_details: vec![PermissionDecl {
+                node: "my.plugin.use".to_owned(),
+                description: Some("Use /hello".to_owned()),
+                default: Some("op".to_owned()),
+            }],
+            structure: JavaProjectStructure {
+                package: Some("com.example".to_owned()),
+                imports: Vec::new(),
+                types: Vec::new(),
+                event_handlers: vec![
+                    EventHandlerSpec {
+                        event_type: "PlayerJoinEvent".to_owned(),
+                        method_name: "onJoin".to_owned(),
+                        priority: "HIGH".to_owned(),
+                        ignore_cancelled: true,
+                        file: "src/main/java/com/example/MyPlugin.java".to_owned(),
+                        line: 10,
+                        sdk_event: Some("PlayerJoinEvent".to_owned()),
+                        supported: true,
+                    },
+                    EventHandlerSpec {
+                        event_type: "FutureEvent".to_owned(),
+                        method_name: "onFuture".to_owned(),
+                        priority: "NORMAL".to_owned(),
+                        ignore_cancelled: false,
+                        file: "src/main/java/com/example/MyPlugin.java".to_owned(),
+                        line: 20,
+                        sdk_event: None,
+                        supported: false,
+                    },
+                ],
+                config: Some(ConfigSchema {
+                    source_file: "config.yml".to_owned(),
+                    fields: vec![ConfigField {
+                        path: "greeting".to_owned(),
+                        key: "greeting".to_owned(),
+                        kind: ConfigValueKind::String,
+                        default: Some("Hello".to_owned()),
+                        children: Vec::new(),
+                        required: false,
+                    }],
+                }),
+                sql: Some(SqlSchema {
+                    tables: vec![SqlTable {
+                        name: "stats".to_owned(),
+                        columns: vec![SqlColumn {
+                            name: "player".to_owned(),
+                            sql_type: "TEXT".to_owned(),
+                            nullable: false,
+                            primary_key: true,
+                            default: None,
+                        }],
+                        create_sql: "CREATE TABLE IF NOT EXISTS stats (player TEXT PRIMARY KEY);"
+                            .to_owned(),
+                    }],
+                }),
+            },
+            build_system: Some("maven".to_owned()),
+            submodules: Vec::new(),
+            java_files_scanned: 4,
+            parse_diagnostics: Vec::new(),
+            findings: vec![
+                JavaApiFinding {
+                    java_api: "Scoreboard / BossBar".to_owned(),
+                    sunrise_equivalent: "DisplayHost".to_owned(),
+                    live_status: TargetStatus::Supported,
+                    bridge_status: TargetStatus::BridgeGap,
+                    occurrences: 2,
+                    total_occurrences: 2,
+                    locations: Vec::new(),
+                    location_limit: 20,
+                    locations_truncated: false,
+                    omitted_locations: 0,
+                    note: "Use DisplayHost.".to_owned(),
+                    capabilities: vec!["display".to_owned()],
+                },
+                JavaApiFinding {
+                    java_api: "PersistentDataContainer / NBT".to_owned(),
+                    sunrise_equivalent: "NbtCompound / crash_safe_persistence".to_owned(),
+                    live_status: TargetStatus::Supported,
+                    bridge_status: TargetStatus::Recipe,
+                    occurrences: 1,
+                    total_occurrences: 1,
+                    locations: Vec::new(),
+                    location_limit: 20,
+                    locations_truncated: false,
+                    omitted_locations: 0,
+                    note: "Use crash_safe_persistence.".to_owned(),
+                    capabilities: vec!["crash_safe_persistence".to_owned()],
+                },
+            ],
+            summary: JavaAuditSummary::default(),
+            migration_plan: MigrationPlan {
+                complexity: "medium".to_owned(),
+                blockers: Vec::new(),
+                recommended_capabilities: vec![
+                    "display".to_owned(),
+                    "crash_safe_persistence".to_owned(),
+                ],
+                phases: Vec::new(),
+            },
+        }
+    }
+
     #[test]
     fn plugin_name_validation_rejects_unsafe_names() {
         for valid in ["my-plugin", "Sunrise_Economy", "plug1"] {
@@ -924,6 +1108,8 @@ mod tests {
                 "{invalid:?} should be rejected"
             );
         }
+        let too_long = format!("a{}", "b".repeat(64));
+        assert!(validate_plugin_name(&too_long).is_err());
     }
 
     #[test]
@@ -939,6 +1125,7 @@ mod tests {
         assert_eq!(result.name, "test-plugin");
         assert_eq!(result.capabilities, vec!["display", "effect"]);
         assert_eq!(result.variant, ScaffoldVariant::Standard);
+        assert!(result.diagnostics.is_empty());
         assert_eq!(
             result.files,
             vec![
@@ -962,11 +1149,14 @@ mod tests {
         let manifest = fs::read_to_string(target.join("sunrise-mod.toml")).unwrap_or_default();
         assert!(manifest.contains("id = \"test_plugin\""));
         assert!(manifest.contains("side = \"server\""));
-        assert!(manifest.contains("capabilities = [\"display\", \"effect\"]"));
+        assert!(manifest.contains("api = \"0.2\""));
+        assert!(manifest.contains("capabilities = [\"registries\"]"));
+        assert!(!manifest.contains("display"));
+        assert!(!manifest.contains("effect"));
         assert!(manifest.contains("license = \"MIT\""));
         assert!(manifest.contains("[native]"));
         assert!(manifest.contains("game = \"26.3\""));
-        assert!(manifest.contains(NATIVE_SUNRISE_REVISION));
+        assert!(manifest.contains(NATIVE_SUNRISE));
 
         let lib = fs::read_to_string(target.join("src/lib.rs")).unwrap_or_default();
         assert!(lib.starts_with("#![forbid(unsafe_code)]"));
@@ -990,7 +1180,7 @@ mod tests {
         let readme = fs::read_to_string(target.join("README.md")).unwrap_or_default();
         assert!(readme.contains("independent Rust implementation for Sunrise SDK 8.1.2"));
         assert!(readme.contains("zero upstream Java code"));
-        assert!(readme.contains("Clean-room notice"));
+        assert!(readme.contains("Clean-room"));
 
         let sim = fs::read_to_string(target.join("sim.toml")).unwrap_or_default();
         assert!(sim.contains("join TestPlayer"));
@@ -1008,7 +1198,7 @@ mod tests {
         });
         assert!(result.capabilities.is_empty());
         let manifest = fs::read_to_string(target.join("sunrise-mod.toml")).unwrap_or_default();
-        assert!(manifest.contains("capabilities = []"));
+        assert!(manifest.contains("capabilities = [\"registries\"]"));
         assert!(manifest.contains("[native]"));
         let lib = fs::read_to_string(target.join("src/lib.rs")).unwrap_or_default();
         assert!(!lib.contains("_owner: Option<"));
@@ -1048,10 +1238,16 @@ mod tests {
             assert_eq!(lib.contains("PlayerJoinEvent"), expected_join);
             assert_eq!(lib.contains("StateStore"), expected_storage);
             assert!(lib.contains("ctx.register_command("));
+            assert!(!lib.contains("std::fs"));
+            assert!(!lib.contains(".unwrap()"));
+            assert!(!lib.contains("expect("));
+            assert!(!lib.contains("panic!"));
             if expected_storage {
                 assert!(lib.contains("PlayerQuitEvent"));
-                assert!(lib.contains("sync_all()"));
-                assert!(lib.contains("rename("));
+                assert!(lib.contains("ConfigStore"));
+                assert!(lib.contains("ScopedConfigStore"));
+                assert!(lib.contains("load_raw"));
+                assert!(lib.contains("save_raw"));
                 assert!(lib.contains("fn on_disable"));
             }
             assert!(target.join("LICENSE").is_file());
@@ -1064,29 +1260,134 @@ mod tests {
     fn scaffold_from_audit_derives_name_variant_and_capabilities() {
         let temp = TempDir::new("audit");
         let report_path = temp.path().join("audit.json");
-        let report = r#"{
-  "plugin_name": "My Plugin",
-  "java_files_scanned": 4,
-  "commands": ["hello"],
-  "permissions": ["my.plugin.use"],
-  "findings": [
-    {"java_api": "Scoreboard / BossBar", "sunrise_equivalent": "DisplayHost", "status": "bridge-gap", "occurrences": 2, "note": "Use DisplayHost."},
-    {"java_api": "PersistentDataContainer / NBT", "sunrise_equivalent": "NbtCompound / crash_safe_persistence", "status": "recipe", "occurrences": 1, "note": "Use crash_safe_persistence."}
-  ]
-}"#;
-        fs::write(&report_path, report).unwrap_or_default();
+        let report = sample_report();
+        let serialized = serde_json::to_string(&report).unwrap_or_default();
+        fs::write(&report_path, serialized).unwrap_or_default();
         let target = temp.path().join("my-plugin");
         let result = scaffold_from_audit(&target, &report_path)
             .unwrap_or_else(|err| panic!("audit scaffold failed: {err}"));
         assert_eq!(result.name, "My-Plugin");
         assert_eq!(result.variant, ScaffoldVariant::Storage);
-        assert!(result.capabilities.contains(&"display".to_owned()));
+        assert_eq!(result.capabilities, vec!["display".to_owned()]);
+        assert!(result.files.contains(&"src/config.rs".to_owned()));
+        assert!(result.files.contains(&"resources/config.toml".to_owned()));
+        assert!(result.files.contains(&"src/commands.rs".to_owned()));
+        assert!(result.files.contains(&"src/events.rs".to_owned()));
+        assert!(result.files.contains(&"src/storage.rs".to_owned()));
+        assert!(result.files.contains(&"sim.toml".to_owned()));
+        assert_eq!(result.diagnostics.len(), 1);
+        assert_eq!(
+            result.diagnostics[0].code.as_deref(),
+            Some("codegen.event_unsupported")
+        );
+
+        let manifest = fs::read_to_string(target.join("sunrise-mod.toml")).unwrap_or_default();
+        assert!(manifest.contains("id = \"my_plugin\""));
+        assert!(manifest.contains("capabilities = [\"registries\"]"));
+        assert!(!manifest.contains("display"));
+
+        let cargo = fs::read_to_string(target.join("Cargo.toml")).unwrap_or_default();
+        assert!(cargo.contains("serde ="));
+        assert!(cargo.contains("toml ="));
+        assert!(cargo.contains("rusqlite ="));
+        assert!(cargo.contains("tag = \"v8.1.2\""));
+        assert!(cargo.contains("rust-version = \"1.88\""));
+
+        let lib = fs::read_to_string(target.join("src/lib.rs")).unwrap_or_default();
+        assert!(lib.contains("mod config;"));
+        assert!(lib.contains("mod commands;"));
+        assert!(lib.contains("mod events;"));
+        assert!(lib.contains("mod storage;"));
+        assert!(lib.contains("config::load_config(&raw)"));
+        assert!(lib.contains("commands::register_commands(ctx)?;"));
+        assert!(lib.contains("events::register_events(ctx);"));
+        assert!(lib.contains("storage::schema_sql()"));
+        assert!(!lib.contains("std::fs"));
+        assert!(lib.contains("StateStore"));
+
         let readme = fs::read_to_string(target.join("README.md")).unwrap_or_default();
         assert!(readme.contains("Audit migration notes"));
-        assert!(readme.contains("java_files_scanned") || readme.contains("Java files scanned: 4"));
+        assert!(readme.contains("Clean-room"));
+        assert!(readme.contains("zero upstream Java code"));
+        assert!(readme.contains("Java files scanned: 4"));
+        assert!(readme.contains("Scoreboard / BossBar -> DisplayHost"));
+
+        let config = fs::read_to_string(target.join("resources/config.toml")).unwrap_or_default();
+        assert!(config.contains("greeting"));
+        let commands = fs::read_to_string(target.join("src/commands.rs")).unwrap_or_default();
+        assert!(commands.contains("hello"));
+        let storage = fs::read_to_string(target.join("src/storage.rs")).unwrap_or_default();
+        assert!(storage.contains("CREATE TABLE IF NOT EXISTS stats"));
+        let sim = fs::read_to_string(target.join("sim.toml")).unwrap_or_default();
+        assert!(sim.contains("cmd TestPlayer /hello"));
+    }
+
+    #[test]
+    fn scaffold_from_report_with_variant_honors_overrides() {
+        let temp = TempDir::new("override");
+        let mut report = sample_report();
+        report.plugin_name = None;
+        let target = temp.path().join("chosen");
+        let capabilities = vec!["effect".to_owned()];
+        let result = scaffold_from_report_with_variant(
+            &target,
+            &report,
+            Some("Chosen-Plugin"),
+            Some(&capabilities),
+            Some(ScaffoldVariant::Minimal),
+        )
+        .unwrap_or_else(|err| panic!("report scaffold failed: {err}"));
+        assert_eq!(result.name, "Chosen-Plugin");
+        assert_eq!(result.capabilities, vec!["effect".to_owned()]);
+        assert_eq!(result.variant, ScaffoldVariant::Minimal);
+
+        let manifest = fs::read_to_string(target.join("sunrise-mod.toml")).unwrap_or_default();
+        assert!(manifest.contains("id = \"chosen_plugin\""));
+        assert!(manifest.contains("capabilities = [\"registries\"]"));
+        assert!(!manifest.contains("effect"));
+
+        let cargo = fs::read_to_string(target.join("Cargo.toml")).unwrap_or_default();
+        assert!(cargo.contains("name = \"Chosen-Plugin\""));
+
         let lib = fs::read_to_string(target.join("src/lib.rs")).unwrap_or_default();
-        assert!(lib.contains("StateStore"));
-        assert!(lib.contains("use sunrise_plugin_sdk::display::DisplayOwner;"));
+        assert!(lib.contains("use sunrise_plugin_sdk::effect::EffectOwner;"));
+        assert!(!lib.contains("StateStore"));
+        assert!(!lib.contains("ctx.subscribe::<PlayerJoinEvent>"));
+    }
+
+    #[test]
+    fn scaffold_from_java_dir_audits_and_generates_crate() {
+        let temp = TempDir::new("java-dir");
+        let java_dir = temp.path().join("java-plugin");
+        let resources = java_dir.join("src/main/resources");
+        fs::create_dir_all(&resources).unwrap_or_default();
+        fs::write(
+            resources.join("plugin.yml"),
+            "name: DemoPlugin\n\
+             version: 1.0.0\n\
+             main: com.example.Main\n\
+             commands:\n\
+             \x20 hello:\n\
+             \x20   description: Greet a player\n",
+        )
+        .unwrap_or_default();
+        let target = temp.path().join("out");
+        let result = scaffold_from_java_dir(&target, &java_dir, None, None, None)
+            .unwrap_or_else(|err| panic!("java dir scaffold failed: {err}"));
+        assert_eq!(result.name, "DemoPlugin");
+        assert_eq!(result.variant, ScaffoldVariant::Standard);
+        assert!(result.files.contains(&"src/commands.rs".to_owned()));
+
+        let manifest = fs::read_to_string(target.join("sunrise-mod.toml")).unwrap_or_default();
+        assert!(manifest.contains("id = \"demoplugin\""));
+        assert!(manifest.contains("capabilities = [\"registries\"]"));
+
+        let lib = fs::read_to_string(target.join("src/lib.rs")).unwrap_or_default();
+        assert!(lib.contains("mod commands;"));
+        assert!(lib.contains("commands::register_commands(ctx)?;"));
+
+        let commands = fs::read_to_string(target.join("src/commands.rs")).unwrap_or_default();
+        assert!(commands.contains("hello"));
     }
 
     #[test]
@@ -1098,6 +1399,15 @@ mod tests {
             .unwrap_or_default();
         assert!(error.contains("unknown capability 'unknown'"));
         assert!(!target.exists());
+
+        let recipe_error = scaffold_plugin(
+            "bad-plugin",
+            Some(&target),
+            &["crash_safe_persistence".to_owned()],
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(recipe_error.contains("lookup-only"));
 
         let occupied = temp.path().join("occupied");
         fs::create_dir_all(&occupied).unwrap_or_default();
