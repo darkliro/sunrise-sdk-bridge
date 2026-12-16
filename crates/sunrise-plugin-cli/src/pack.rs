@@ -1,6 +1,5 @@
 //! Builds a plugin library and packages it as a `.smod` zip archive in pure Rust.
 
-use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -52,10 +51,14 @@ pub fn read_manifest(plugin_dir: &Path) -> Result<ManifestInfo, String> {
 }
 
 pub fn parse_manifest(content: &str) -> Result<ManifestInfo, String> {
-    let entries = parse_toml_entries(content);
-    let id = required_top_level(&entries, "id")?;
-    let version = required_top_level(&entries, "version")?;
-    let side = required_top_level(&entries, "side")?;
+    let parsed = toml::from_str::<toml::Value>(content)
+        .map_err(|err| format!("sunrise-mod.toml: invalid TOML: {err}"))?;
+    let table = parsed
+        .as_table()
+        .ok_or_else(|| "sunrise-mod.toml: root must be a TOML table".to_owned())?;
+    let id = required_string(table, "id")?;
+    let version = required_string(table, "version")?;
+    let side = required_string(table, "side")?;
     if side != "server" {
         return Err(format!(
             "sunrise-mod.toml: side must be \"server\" for SDK plugins (found \"{side}\")"
@@ -64,96 +67,27 @@ pub fn parse_manifest(content: &str) -> Result<ManifestInfo, String> {
     Ok(ManifestInfo { id, version, side })
 }
 
-fn required_top_level(
-    entries: &BTreeMap<(String, String), String>,
-    key: &str,
-) -> Result<String, String> {
-    let value = entries
-        .get(&(String::new(), key.to_owned()))
+pub fn validate_manifest_str(content: &str) -> Result<(), String> {
+    parse_manifest(content)?;
+    Ok(())
+}
+
+fn required_string(table: &toml::Table, key: &str) -> Result<String, String> {
+    let value = table
+        .get(key)
         .ok_or_else(|| format!("sunrise-mod.toml: missing required field `{key}`"))?;
-    let value = value.trim();
-    if value.is_empty() {
+    let toml::Value::String(value) = value else {
+        return Err(format!(
+            "sunrise-mod.toml: required field `{key}` must be a string (found {})",
+            value.type_str()
+        ));
+    };
+    if value.trim().is_empty() {
         return Err(format!(
             "sunrise-mod.toml: required field `{key}` must not be empty"
         ));
     }
-    Ok(value.to_owned())
-}
-
-fn parse_toml_entries(content: &str) -> BTreeMap<(String, String), String> {
-    let mut entries = BTreeMap::new();
-    let mut section = String::new();
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_owned();
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        if key.is_empty() {
-            continue;
-        }
-        entries.insert((section.clone(), key.to_owned()), parse_scalar(value));
-    }
-    entries
-}
-
-fn parse_scalar(raw: &str) -> String {
-    let raw = strip_inline_comment(raw).trim();
-    if let Some(rest) = raw.strip_prefix('"') {
-        let mut out = String::new();
-        let mut chars = rest.chars();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\\' => match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => break,
-                },
-                '"' => break,
-                other => out.push(other),
-            }
-        }
-        out
-    } else if let Some(rest) = raw.strip_prefix('\'') {
-        rest.split('\'').next().unwrap_or("").to_owned()
-    } else {
-        strip_inline_comment(raw).trim().to_owned()
-    }
-}
-
-fn strip_inline_comment(raw: &str) -> &str {
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (index, ch) in raw.char_indices() {
-        if let Some(active) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' && active == '"' {
-                escaped = true;
-            } else if ch == active {
-                quote = None;
-            }
-        } else if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-        } else if ch == '#' {
-            return &raw[..index];
-        }
-    }
-    raw
+    Ok(value.clone())
 }
 
 fn run_cargo_build_lib(plugin_dir: &Path) -> Result<PathBuf, String> {
@@ -504,6 +438,38 @@ mod tests {
             .err()
             .unwrap_or_default();
         assert!(wrong_side.contains("side must be \"server\""));
+    }
+
+    #[test]
+    fn parse_manifest_rejects_malformed_toml_and_wrong_types() {
+        let manifest = parse_manifest(
+            "id = \"demo_plugin\"\nversion = \"0.1.0\"\nside = \"server\"\n[native] # trailing comment\nfoo = \"bar\" # inline\n",
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(manifest.id, "demo_plugin");
+
+        let malformed = parse_manifest(
+            "id = \"demo_plugin\"\nversion = \"0.1.0\"\nside = \"server\"\nbroken = [\n",
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(
+            malformed.contains("invalid TOML"),
+            "unexpected: {malformed}"
+        );
+
+        let wrong_type = parse_manifest("id = 42\nversion = \"0.1.0\"\nside = \"server\"\n")
+            .err()
+            .unwrap_or_default();
+        assert!(
+            wrong_type.contains("must be a string"),
+            "unexpected: {wrong_type}"
+        );
+
+        let empty = parse_manifest("id = \"\"\nversion = \"0.1.0\"\nside = \"server\"\n")
+            .err()
+            .unwrap_or_default();
+        assert!(empty.contains("must not be empty"));
     }
 
     #[test]

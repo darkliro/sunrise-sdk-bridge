@@ -51,6 +51,14 @@ if has_display {
 }
 ```
 
+## Production recipes
+
+The CLI and MCP server also ship three production recipes alongside the 11 capabilities; fetch them with `sunrise-plugin lookup <recipe>` (MCP: `lookup_capability`):
+
+- `multitick_scheduler` — store `FoliaOwner` + `FoliaTaskId` from `GlobalRegionScheduler::run_at_fixed_rate` and cancel with `global_scheduler_mut().cancel(&owner, task)` in `on_disable`.
+- `crash_safe_persistence` — atomic `.tmp` write, `sync_all()`, and `rename()` with dirty tracking, flushing on `PlayerQuitEvent` and in `on_disable`.
+- `world_uuid_guard` — resolve `WorldUuid` via `ChunkWorldHost::world_uuid` with `WorldUuid::for_world_id` fallback, pre-validate it before writes, and clear it in `on_disable`.
+
 ## Minimal compiling skeleton
 
 If you are not using `scaffold`, start from these three files (swap `my-plugin` / `my_plugin` for your name).
@@ -138,10 +146,10 @@ impl Plugin for MyPlugin {
 Use the `sunrise-plugin` CLI or its MCP server (`sunrise-plugin mcp`). Both expose the same pipeline:
 
 1. **Scaffold** — create a plugin crate: `sunrise-plugin scaffold my-plugin --capabilities display,effect` (MCP: `scaffold_plugin`).
-2. **Look up** — read the exact API contract for a capability before implementing it. CLI: `sunrise-plugin lookup <capability|list>` (for example `sunrise-plugin lookup display`). MCP: `lookup_capability` with `{"capability":"display"}` (or `{"capability":"list"}`).
+2. **Look up** — read the exact API contract for a capability or recipe before implementing it. CLI: `sunrise-plugin lookup <capability|recipe|list>` (for example `sunrise-plugin lookup display`, `sunrise-plugin lookup multitick_scheduler`, `sunrise-plugin lookup crash_safe_persistence`, or `sunrise-plugin lookup world_uuid_guard`). MCP: `lookup_capability` with `{"capability":"display"}` (or `{"capability":"list"}`).
 3. **Implement** — edit `src/lib.rs` using only SDK 8.1.2 APIs and the golden rules above.
 4. **Check** — compile and validate the plugin and manifest: `sunrise-plugin check my-plugin` (MCP: `check_plugin`). Fix every diagnostic before continuing.
-5. **Simulate** — boot the plugin in a temporary in-process harness and run scripted actions: `sunrise-plugin sim my-plugin` (MCP: `sim_plugin` with `{"path":"my-plugin"}`). Optional `--plugin-type <StructName>` and `--actions "join TestPlayer; cmd TestPlayer /hello; tick 5; quit TestPlayer"`. It prints a JSON summary with `enabled`, `disabled`, `actions_executed`, `ticks_advanced`, `command_results`, and `errors`.
+5. **Simulate** — boot the plugin in a temporary in-process harness and run scripted actions: `sunrise-plugin sim my-plugin` (MCP: `sim_plugin` with `{"path":"my-plugin"}`). Optional `--plugin-type <StructName>` and `--actions "<script>"`. In `sunrise-plugin` v0.2.0 the script supports `join <player>`, `cmd <player> <command>`, `place <player> <x> <y> <z> <material> [world]`, `break <player> <x> <y> <z> [world]`, `tick <n>`, `assert_msg <substring>`, and `quit <player>`, for example `"join TestPlayer; cmd TestPlayer /hello; assert_msg Hello; place TestPlayer 0 64 0 stone; break TestPlayer 0 64 0; tick 5; quit TestPlayer"`. It prints a JSON summary with `enabled`, `disabled`, `actions_executed`, `ticks_advanced`, `command_results`, and `errors` (including failed `assert_msg` checks).
 6. **Pack** — build the native package: `sunrise-plugin pack my-plugin my-plugin.smod` (MCP: `pack_smod`).
 
 Never skip `check_plugin` before `pack_smod`. The bridge runs plugins via compile-time registration in the `.smod`; there is no dynamic runtime plugin loader.

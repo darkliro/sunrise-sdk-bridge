@@ -15,8 +15,27 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Join(String),
-    Command { player: String, command: String },
+    Command {
+        player: String,
+        command: String,
+    },
+    Place {
+        player: String,
+        x: i32,
+        y: i32,
+        z: i32,
+        material: String,
+        world: String,
+    },
+    Break {
+        player: String,
+        x: i32,
+        y: i32,
+        z: i32,
+        world: String,
+    },
     Tick(u64),
+    AssertMessage(String),
     Quit(String),
 }
 
@@ -127,6 +146,7 @@ pub fn sim_plugin(
 fn run_harness(harness_dir: &Path, plugin_dir: &Path) -> Result<std::process::Output, String> {
     let mut command = Command::new("cargo");
     command
+        .current_dir(harness_dir)
         .arg("run")
         .arg("--quiet")
         .arg("--manifest-path")
@@ -188,6 +208,53 @@ pub fn parse_actions(script: &str) -> Result<Vec<Action>, String> {
                     command: command.to_owned(),
                 });
             }
+            "place" => {
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() != 5 && tokens.len() != 6 {
+                    return Err(format!(
+                        "place action requires `<player> <x> <y> <z> <material> [world]`: '{statement}'"
+                    ));
+                }
+                let x = parse_coordinate(tokens[1], statement)?;
+                let y = parse_coordinate(tokens[2], statement)?;
+                let z = parse_coordinate(tokens[3], statement)?;
+                let world = tokens.get(5).copied().unwrap_or("world");
+                actions.push(Action::Place {
+                    player: tokens[0].to_owned(),
+                    x,
+                    y,
+                    z,
+                    material: tokens[4].to_owned(),
+                    world: world.to_owned(),
+                });
+            }
+            "break" => {
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() != 4 && tokens.len() != 5 {
+                    return Err(format!(
+                        "break action requires `<player> <x> <y> <z> [world]`: '{statement}'"
+                    ));
+                }
+                let x = parse_coordinate(tokens[1], statement)?;
+                let y = parse_coordinate(tokens[2], statement)?;
+                let z = parse_coordinate(tokens[3], statement)?;
+                let world = tokens.get(4).copied().unwrap_or("world");
+                actions.push(Action::Break {
+                    player: tokens[0].to_owned(),
+                    x,
+                    y,
+                    z,
+                    world: world.to_owned(),
+                });
+            }
+            "assert_msg" => {
+                if rest.is_empty() {
+                    return Err(format!(
+                        "assert_msg action requires `<substring>`: '{statement}'"
+                    ));
+                }
+                actions.push(Action::AssertMessage(rest.to_owned()));
+            }
             other => {
                 return Err(format!("unknown action keyword '{other}' in '{statement}'"));
             }
@@ -210,6 +277,12 @@ fn single_token<'a>(rest: &'a str, statement: &str) -> Result<&'a str, String> {
         ));
     }
     Ok(token)
+}
+
+fn parse_coordinate(token: &str, statement: &str) -> Result<i32, String> {
+    token
+        .parse::<i32>()
+        .map_err(|_| format!("invalid coordinate '{token}' in action '{statement}'"))
 }
 
 pub fn detect_plugin_struct(plugin_dir: &Path) -> Result<String, String> {
@@ -541,7 +614,27 @@ pub fn render_harness_main(crate_ident: &str, struct_name: &str, actions: &[Acti
         let (kind, first, second) = match action {
             Action::Join(player) => ("join", player.clone(), String::new()),
             Action::Command { player, command } => ("cmd", player.clone(), command.clone()),
+            Action::Place {
+                player,
+                x,
+                y,
+                z,
+                material,
+                world,
+            } => (
+                "place",
+                player.clone(),
+                format!("{x} {y} {z} {material} {world}"),
+            ),
+            Action::Break {
+                player,
+                x,
+                y,
+                z,
+                world,
+            } => ("break", player.clone(), format!("{x} {y} {z} {world}")),
             Action::Tick(count) => ("tick", count.to_string(), String::new()),
+            Action::AssertMessage(substring) => ("assert_msg", substring.clone(), String::new()),
             Action::Quit(player) => ("quit", player.clone(), String::new()),
         };
         actions_src.push_str("    (");
@@ -617,6 +710,100 @@ fn command_entry(player: &str, command: &str, ok: bool, result: &str, messages: 
     )
 }
 
+fn parse_coord(kind: &str, axis: &str, token: &str) -> Result<i32, String> {
+    token
+        .parse::<i32>()
+        .map_err(|_| format!("invalid {kind} {axis} coordinate '{token}'"))
+}
+
+fn parse_place_args(second: &str) -> Result<(BlockPos, String, String), String> {
+    let parts: Vec<&str> = second.split_whitespace().collect();
+    let [x, y, z, material, world] = parts.as_slice() else {
+        return Err(format!("malformed place action '{second}'"));
+    };
+    let pos = BlockPos::new(
+        parse_coord("place", "x", x)?,
+        parse_coord("place", "y", y)?,
+        parse_coord("place", "z", z)?,
+    );
+    Ok((pos, (*material).to_owned(), (*world).to_owned()))
+}
+
+fn parse_break_args(second: &str) -> Result<(BlockPos, String), String> {
+    let parts: Vec<&str> = second.split_whitespace().collect();
+    let [x, y, z, world] = parts.as_slice() else {
+        return Err(format!("malformed break action '{second}'"));
+    };
+    let pos = BlockPos::new(
+        parse_coord("break", "x", x)?,
+        parse_coord("break", "y", y)?,
+        parse_coord("break", "z", z)?,
+    );
+    Ok((pos, (*world).to_owned()))
+}
+
+fn ensure_world(host: &mut LiveServerHost, name: &str) -> Result<WorldId, String> {
+    let world_id =
+        WorldId::new(name).map_err(|err| format!("invalid world '{name}': {err}"))?;
+    if host.server_mut().mock_world(&world_id).is_none() {
+        host.server_mut()
+            .create_world(&world_id)
+            .map_err(|err| format!("failed to create world '{name}': {err}"))?;
+    }
+    Ok(world_id)
+}
+
+fn world_block(
+    host: &mut LiveServerHost,
+    world_id: &WorldId,
+    pos: BlockPos,
+) -> Result<BlockState, String> {
+    let mut state = BlockState::air();
+    let found = host.server_mut().with_world(world_id, &mut |world| {
+        state = world.get_block(pos);
+    });
+    if found {
+        Ok(state)
+    } else {
+        Err(format!("world '{world_id}' is not loaded"))
+    }
+}
+
+fn set_world_block(
+    host: &mut LiveServerHost,
+    world_id: &WorldId,
+    pos: BlockPos,
+    state: BlockState,
+) -> Result<(), String> {
+    let mut result: Result<(), String> = Ok(());
+    let found = host.server_mut().with_world(world_id, &mut |world| {
+        if let Err(err) = world.set_block(pos, state.clone()) {
+            result = Err(err.to_string());
+        }
+    });
+    if !found {
+        return Err(format!("world '{world_id}' is not loaded"));
+    }
+    result
+}
+
+fn capture_player_messages(
+    host: &LiveServerHost,
+    players: &BTreeMap<String, PlayerId>,
+    out: &mut Vec<String>,
+) {
+    for player_id in players.values() {
+        if let Some(player) = host.server().mock_player(*player_id) {
+            for component in player.sent_components() {
+                out.push(component.to_plain_text());
+            }
+        }
+    }
+    for component in host.server().broadcasts() {
+        out.push(component.to_plain_text());
+    }
+}
+
 fn print_summary(
     enabled: bool,
     disabled: bool,
@@ -642,6 +829,7 @@ fn main() {
     let mut actions_executed: usize = 0;
     let mut ticks_advanced: u64 = 0;
     let mut command_results: Vec<String> = Vec::new();
+    let mut captured_messages: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
     let mut host = LiveServerHost::new();
@@ -677,8 +865,12 @@ fn main() {
                             if let Err(err) = dispatch_event_observe(&mut host, &mut event) {
                                 errors.push(format!("join '{first}' event failed: {err}"));
                             }
+                            if let Some(message) = &event.join_message {
+                                captured_messages.push(message.to_plain_text());
+                            }
                         }
                         "quit" => {
+                            capture_player_messages(&host, &players, &mut captured_messages);
                             if let Some(player_id) = players.remove(first) {
                                 let mut event = PlayerQuitEvent {
                                     player: player_id,
@@ -686,6 +878,9 @@ fn main() {
                                 };
                                 if let Err(err) = dispatch_event_observe(&mut host, &mut event) {
                                     errors.push(format!("quit '{first}' event failed: {err}"));
+                                }
+                                if let Some(message) = &event.quit_message {
+                                    captured_messages.push(message.to_plain_text());
                                 }
                             } else {
                                 errors.push(format!("quit '{first}': player is not online"));
@@ -754,13 +949,157 @@ fn main() {
                                     "cmd '{second}' for '{first}' failed: {result}"
                                 ));
                             }
+                            let messages: Vec<String> = sink.messages().to_vec();
+                            captured_messages.extend(messages.iter().cloned());
                             command_results.push(command_entry(
-                                first,
-                                second,
-                                ok,
-                                &result,
-                                sink.messages(),
+                                first, second, ok, &result, &messages,
                             ));
+                        }
+                        "place" => {
+                            let Some(player_id) = players.get(first).copied() else {
+                                errors.push(format!(
+                                    "place for player '{first}': player is not online"
+                                ));
+                                actions_executed += 1;
+                                continue;
+                            };
+                            let (pos, material, world_name) = match parse_place_args(second) {
+                                Ok(args) => args,
+                                Err(err) => {
+                                    errors.push(err);
+                                    actions_executed += 1;
+                                    continue;
+                                }
+                            };
+                            let world = match ensure_world(&mut host, &world_name) {
+                                Ok(world) => world,
+                                Err(err) => {
+                                    errors.push(err);
+                                    actions_executed += 1;
+                                    continue;
+                                }
+                            };
+                            let material_id = match MaterialId::parse(&material) {
+                                Ok(material) => material,
+                                Err(err) => {
+                                    errors.push(format!(
+                                        "invalid material '{material}' for place: {err}"
+                                    ));
+                                    actions_executed += 1;
+                                    continue;
+                                }
+                            };
+                            let replaced_state = match world_block(&mut host, &world, pos) {
+                                Ok(state) => state,
+                                Err(err) => {
+                                    errors.push(format!("place failed: {err}"));
+                                    actions_executed += 1;
+                                    continue;
+                                }
+                            };
+                            let mut event = BlockPlaceEvent {
+                                pos,
+                                world: world.clone(),
+                                block: BlockState::new(material_id),
+                                replaced_state,
+                                player: player_id,
+                                hand: EquipmentSlot::Hand,
+                                cancelled: false,
+                            };
+                            match dispatch_event(&mut host, &mut event) {
+                                Ok(()) => {
+                                    if !event.cancelled
+                                        && let Err(err) = set_world_block(
+                                            &mut host,
+                                            &world,
+                                            pos,
+                                            event.block.clone(),
+                                        )
+                                    {
+                                        errors.push(format!("place set_block failed: {err}"));
+                                    }
+                                }
+                                Err(err) => {
+                                    errors.push(format!(
+                                        "place at ({}, {}, {}) event failed: {err}",
+                                        pos.x, pos.y, pos.z
+                                    ));
+                                }
+                            }
+                        }
+                        "break" => {
+                            let Some(player_id) = players.get(first).copied() else {
+                                errors.push(format!(
+                                    "break for player '{first}': player is not online"
+                                ));
+                                actions_executed += 1;
+                                continue;
+                            };
+                            let (pos, world_name) = match parse_break_args(second) {
+                                Ok(args) => args,
+                                Err(err) => {
+                                    errors.push(err);
+                                    actions_executed += 1;
+                                    continue;
+                                }
+                            };
+                            let world = match ensure_world(&mut host, &world_name) {
+                                Ok(world) => world,
+                                Err(err) => {
+                                    errors.push(err);
+                                    actions_executed += 1;
+                                    continue;
+                                }
+                            };
+                            let block = match world_block(&mut host, &world, pos) {
+                                Ok(state) => state,
+                                Err(err) => {
+                                    errors.push(format!("break failed: {err}"));
+                                    actions_executed += 1;
+                                    continue;
+                                }
+                            };
+                            let mut event = BlockBreakEvent {
+                                pos,
+                                world: world.clone(),
+                                block,
+                                player: player_id,
+                                drop_items: true,
+                                exp_to_drop: 0,
+                                cancelled: false,
+                            };
+                            match dispatch_event(&mut host, &mut event) {
+                                Ok(()) => {
+                                    if !event.cancelled
+                                        && let Err(err) = set_world_block(
+                                            &mut host,
+                                            &world,
+                                            pos,
+                                            BlockState::air(),
+                                        )
+                                    {
+                                        errors.push(format!("break set_block failed: {err}"));
+                                    }
+                                }
+                                Err(err) => {
+                                    errors.push(format!(
+                                        "break at ({}, {}, {}) event failed: {err}",
+                                        pos.x, pos.y, pos.z
+                                    ));
+                                }
+                            }
+                        }
+                        "assert_msg" => {
+                            capture_player_messages(&host, &players, &mut captured_messages);
+                            let needle = first.to_lowercase();
+                            let matched = captured_messages
+                                .iter()
+                                .any(|message| message.to_lowercase().contains(&needle));
+                            if !matched {
+                                errors.push(format!(
+                                    "assert_msg failed: no captured message contains '{first}'"
+                                ));
+                            }
                         }
                         other => errors.push(format!("unknown action kind '{other}'")),
                     }
@@ -826,7 +1165,61 @@ mod tests {
         assert!(parse_actions("join Alice Bob").is_err());
         assert!(parse_actions("tick nope").is_err());
         assert!(parse_actions("cmd Alice").is_err());
+        assert!(parse_actions("place Alice 1 64 stone").is_err());
+        assert!(parse_actions("place Alice x 64 2 stone").is_err());
+        assert!(parse_actions("place Alice 1 64 2 stone world extra").is_err());
+        assert!(parse_actions("break Alice 1 64").is_err());
+        assert!(parse_actions("break Alice x 64 2").is_err());
+        assert!(parse_actions("break Alice 1 64 2 world extra").is_err());
+        assert!(parse_actions("assert_msg").is_err());
+        assert!(parse_actions("assert_msg   ").is_err());
         assert!(parse_actions("quit Alice").is_ok());
+    }
+
+    #[test]
+    fn parse_actions_supports_place_break_and_assert_msg() {
+        let actions = parse_actions(
+            "place Alice 1 64 -2 stone; place Alice 3 70 4 oak_planks nether; \
+             break Alice 1 64 -2; break Alice 3 70 4 world; \
+             assert_msg Hello World",
+        )
+        .unwrap_or_default();
+        assert_eq!(
+            actions,
+            vec![
+                Action::Place {
+                    player: "Alice".to_owned(),
+                    x: 1,
+                    y: 64,
+                    z: -2,
+                    material: "stone".to_owned(),
+                    world: "world".to_owned(),
+                },
+                Action::Place {
+                    player: "Alice".to_owned(),
+                    x: 3,
+                    y: 70,
+                    z: 4,
+                    material: "oak_planks".to_owned(),
+                    world: "nether".to_owned(),
+                },
+                Action::Break {
+                    player: "Alice".to_owned(),
+                    x: 1,
+                    y: 64,
+                    z: -2,
+                    world: "world".to_owned(),
+                },
+                Action::Break {
+                    player: "Alice".to_owned(),
+                    x: 3,
+                    y: 70,
+                    z: 4,
+                    world: "world".to_owned(),
+                },
+                Action::AssertMessage("Hello World".to_owned()),
+            ]
+        );
     }
 
     #[test]
@@ -908,15 +1301,24 @@ sunrise-plugin-sdk = { path = "../sdk", version = "8.1.2" }
         ));
         assert!(cargo.contains("[workspace]"));
 
-        let actions =
-            parse_actions("join Alice; cmd Alice /say hi; tick 2; quit Alice").unwrap_or_default();
+        let actions = parse_actions(
+            "join Alice; cmd Alice /say hi; place Alice 1 64 2 stone; \
+             break Alice 1 64 2; tick 2; assert_msg hi there; quit Alice",
+        )
+        .unwrap_or_default();
         let main = render_harness_main("my_plugin", "MyPlugin", &actions);
         assert!(main.starts_with("#![forbid(unsafe_code)]"));
         assert!(main.contains("use my_plugin::MyPlugin;"));
         assert!(main.contains("(\"join\", \"Alice\", \"\")"));
         assert!(main.contains("(\"cmd\", \"Alice\", \"/say hi\")"));
+        assert!(main.contains("(\"place\", \"Alice\", \"1 64 2 stone world\")"));
+        assert!(main.contains("(\"break\", \"Alice\", \"1 64 2 world\")"));
         assert!(main.contains("(\"tick\", \"2\", \"\")"));
+        assert!(main.contains("(\"assert_msg\", \"hi there\", \"\")"));
         assert!(main.contains("(\"quit\", \"Alice\", \"\")"));
+        assert!(main.contains("BlockPlaceEvent {"));
+        assert!(main.contains("BlockBreakEvent {"));
+        assert!(main.contains("assert_msg failed: no captured message contains"));
     }
 
     #[test]

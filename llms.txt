@@ -11,6 +11,8 @@
 
 ## Install CLI and MCP server
 
+`sunrise-plugin` v0.2.0 adds three production recipes, richer simulation actions, and stricter validation.
+
 ```sh
 cargo install --git https://github.com/darkliro/sunrise-sdk-bridge sunrise-plugin-cli
 sunrise-plugin mcp
@@ -25,19 +27,31 @@ MCP client config:
 ## MCP tools
 
 - `scaffold_plugin` — create a Sunrise SDK 8.x plugin crate with the requested capabilities.
-- `lookup_capability` — return the host accessor, owner method, and API contract for one capability.
+- `lookup_capability` — return the host accessor, owner method, and API contract for one capability or production recipe; use `"list"` to list the 11 capabilities plus `multitick_scheduler`, `crash_safe_persistence`, and `world_uuid_guard`.
 - `check_plugin` — compile and validate a plugin crate and its `sunrise-mod.toml` manifest.
-- `sim_plugin` — boot a plugin in a temporary in-process harness with scripted join/command/tick/quit actions and return a JSON summary (`path`, optional `plugin_type`, optional `actions`).
+- `sim_plugin` — boot a plugin in a temporary in-process harness with scripted `join`, `cmd`, `place`, `break`, `tick`, `assert_msg`, and `quit` actions and return a JSON summary (`path`, optional `plugin_type`, optional `actions`).
 - `pack_smod` — package a checked plugin as a `.smod` artifact for the bridge.
+
+## Production recipes
+
+Fetch production recipes with `sunrise-plugin lookup <recipe>` (MCP `lookup_capability` with `{"capability":"<recipe>"}`):
+
+- `multitick_scheduler` — `GlobalRegionScheduler::run_at_fixed_rate` with stored `FoliaOwner` + `FoliaTaskId` and `global_scheduler_mut().cancel(&owner, task)` in `on_disable`.
+- `crash_safe_persistence` — atomic `.tmp` + `sync_all()` + `rename()` with dirty tracking, `PlayerQuitEvent` flush, and `on_disable` flush.
+- `world_uuid_guard` — resolve `WorldUuid` via `ChunkWorldHost::world_uuid` with `WorldUuid::for_world_id` fallback, pre-validate before writes, and clear in `on_disable`.
 
 ## CLI quickstart
 
 ```sh
 sunrise-plugin scaffold my-plugin --capabilities display,effect
 sunrise-plugin check my-plugin
-sunrise-plugin sim my-plugin
+sunrise-plugin sim my-plugin --actions "join TestPlayer; cmd TestPlayer /hello; assert_msg Hello; place TestPlayer 0 64 0 stone; break TestPlayer 0 64 0; tick 5; quit TestPlayer"
 sunrise-plugin pack my-plugin my-plugin.smod
 ```
+
+## Sim actions
+
+`sim` / `sim_plugin` accepts semicolon-separated actions: `join <player>`, `cmd <player> <command>`, `place <player> <x> <y> <z> <material> [world]`, `break <player> <x> <y> <z> [world]`, `tick <n>`, `assert_msg <substring>`, and `quit <player>`.
 
 ## Non-negotiables
 
@@ -45,4 +59,5 @@ sunrise-plugin pack my-plugin my-plugin.smod
 - Use `PluginContext::<cap>_owner()` only after `ServerContext::<cap>_host()` returns `Some`; handle `None` gracefully.
 - Clean up plugin-owned resources in `on_disable`; never invent Spigot/Paper APIs.
 - Capabilities: `batch`, `chunk_world`, `display`, `inventory_tx`, `network`, `hologram`, `effect`, `custom_entity`, `advancement`, `loot`, `enchantment`.
+- Production recipes: `multitick_scheduler`, `crash_safe_persistence`, `world_uuid_guard`.
 - Bridge plugin registration is compile-time; no dynamic plugin drop-in loader.

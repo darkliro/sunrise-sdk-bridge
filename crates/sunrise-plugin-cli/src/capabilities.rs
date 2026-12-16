@@ -1,4 +1,4 @@
-//! Accurate SDK 8.1.2 metadata for the eleven owner-bound host capabilities.
+//! Accurate SDK 8.1.2 metadata for the eleven owner-bound host capabilities and three production recipes.
 
 use serde::Serialize;
 
@@ -18,7 +18,7 @@ pub struct Capability {
     pub snippet: &'static str,
 }
 
-pub const CAPABILITIES: [Capability; 11] = [
+pub const CAPABILITIES: [Capability; 14] = [
     Capability {
         id: "batch",
         title: "Atomic block batches",
@@ -327,6 +327,90 @@ fn enchant(
     Ok(())
 }"#,
     },
+    Capability {
+        id: "multitick_scheduler",
+        title: "Multitick repeating scheduler",
+        description: "Store an owner-bound FoliaOwner and FoliaTaskId from GlobalRegionScheduler::run_at_fixed_rate and cancel the repeating task explicitly in on_disable.",
+        api_stability: "recipe",
+        host_trait: "GlobalRegionScheduler",
+        trait_path: "sunrise_plugin_sdk::folia::GlobalRegionScheduler",
+        server_accessor: "global_scheduler_mut()",
+        owner_type: "FoliaOwner",
+        owner_path: "sunrise_plugin_sdk::folia::FoliaOwner",
+        owner_method: "folia_owner()",
+        cleanup_on_disable: "Take the stored FoliaOwner and FoliaTaskId in on_disable and call ServerContext::global_scheduler_mut().cancel(&owner, task); host teardown also revokes tasks owned by the plugin generation.",
+        snippet: r#"use sunrise_plugin_sdk::folia::{FoliaOwner, FoliaTaskId, GlobalRegionScheduler};
+use sunrise_plugin_sdk::prelude::*;
+
+struct Scheduler { owner: Option<FoliaOwner>, task: Option<FoliaTaskId> }
+fn on_enable(state: &mut Scheduler, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+    let owner = ctx.folia_owner();
+    state.task = Some(ctx.server().global_scheduler_mut().run_at_fixed_rate(&owner, 20, 20, Box::new(|_, _| {}))?);
+    state.owner = Some(owner);
+    Ok(())
+}
+
+fn on_disable(state: &mut Scheduler, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+    let (Some(owner), Some(task)) = (state.owner.take(), state.task.take()) else { return Ok(()) };
+    ctx.server().global_scheduler_mut().cancel(&owner, task)
+}"#,
+    },
+    Capability {
+        id: "crash_safe_persistence",
+        title: "Crash-safe atomic persistence",
+        description: "Write a dirty-tracked state file through a temporary path, sync_all, and rename, flushing on PlayerQuitEvent and in on_disable.",
+        api_stability: "recipe",
+        host_trait: "PluginContext",
+        trait_path: "sunrise_plugin_sdk::manager::PluginContext",
+        server_accessor: "data_dir()",
+        owner_type: "EventOwner",
+        owner_path: "sunrise_plugin_sdk::event::EventOwner",
+        owner_method: "event_owner()",
+        cleanup_on_disable: "Flush the dirty store in on_disable so pending changes are atomically written, and flush again from the PlayerQuitEvent subscription; use the plugin data_dir for the target path.",
+        snippet: r#"use std::fs::File;
+use std::io::Write;
+use sunrise_plugin_sdk::prelude::*;
+
+struct Store { path: std::path::PathBuf, dirty: bool }
+fn flush(store: &mut Store) -> SdkResult<()> {
+    if !store.dirty { return Ok(()); }
+    let tmp = store.path.with_extension("tmp");
+    let mut file = File::create(&tmp).map_err(|err| SdkError::PluginError(err.to_string()))?;
+    file.write_all(b"state").and_then(|()| file.sync_all()).map_err(|err| SdkError::PluginError(err.to_string()))?;
+    std::fs::rename(&tmp, &store.path).map_err(|err| SdkError::PluginError(err.to_string()))?;
+    store.dirty = false; Ok(())
+}
+fn on_enable(ctx: &mut PluginContext<'_>, store: std::sync::Arc<std::sync::Mutex<Store>>) { ctx.subscribe::<PlayerQuitEvent>(EventPriority::Normal, move |_, _| { if let Ok(mut store) = store.lock() { store.dirty = true; let _ = flush(&mut store); } }); }
+fn on_disable(ctx: &mut PluginContext<'_>, store: &mut Store) -> SdkResult<()> { store.path = ctx.data_dir().join("state.json"); flush(store) }"#,
+    },
+    Capability {
+        id: "world_uuid_guard",
+        title: "WorldUuid write guard",
+        description: "Resolve a WorldUuid from ChunkWorldHost::world_uuid with a WorldUuid::for_world_id fallback, pre-validate it before world writes, and clear the guard in on_disable.",
+        api_stability: "recipe",
+        host_trait: "ChunkWorldHost",
+        trait_path: "sunrise_plugin_sdk::chunk_world::ChunkWorldHost",
+        server_accessor: "chunk_world_host()",
+        owner_type: "ChunkTicketOwner",
+        owner_path: "sunrise_plugin_sdk::chunk_world::ChunkTicketOwner",
+        owner_method: "chunk_ticket_owner()",
+        cleanup_on_disable: "Clear the cached WorldUuid in on_disable so stale world identity cannot be reused after reload, and release any ChunkTicketOwner state; host teardown revokes tickets owned by the plugin generation.",
+        snippet: r#"use sunrise_plugin_sdk::chunk_world::ChunkWorldHost;
+use sunrise_plugin_sdk::prelude::*;
+struct Guard { world: WorldId, uuid: Option<WorldUuid> }
+impl Guard {
+    fn resolve(&mut self, server: &mut dyn ServerContext) -> WorldUuid {
+        let uuid = server.chunk_world_host().and_then(|host| host.world_uuid(&self.world)).unwrap_or_else(|| WorldUuid::for_world_id(&self.world));
+        self.uuid = Some(uuid); uuid
+    }
+    fn write(&mut self, server: &mut dyn ServerContext, pos: BlockPos, state: BlockState) -> SdkResult<()> {
+        let current = server.chunk_world_host().and_then(|host| host.world_uuid(&self.world)).unwrap_or_else(|| WorldUuid::for_world_id(&self.world));
+        if self.uuid != Some(current) { return Err(SdkError::PluginError("stale world uuid".to_owned())); }
+        if !server.chunk_world_host().is_some_and(|host| host.with_world_by_uuid(&current, &mut |world| { let _ = world.set_block(pos, state.clone()); })) { return Err(SdkError::PluginError("world unavailable".to_owned())); }
+        Ok(())
+    }
+    fn on_disable(&mut self) { self.uuid = None; } }"#,
+    },
 ];
 
 pub fn all() -> &'static [Capability] {
@@ -344,6 +428,14 @@ pub fn ids() -> Vec<&'static str> {
         .collect()
 }
 
+pub fn host_ids() -> Vec<&'static str> {
+    CAPABILITIES
+        .iter()
+        .filter(|capability| capability.api_stability != "recipe")
+        .map(|capability| capability.id)
+        .collect()
+}
+
 pub fn parse_csv(raw: &str) -> Result<Vec<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -355,11 +447,20 @@ pub fn parse_csv(raw: &str) -> Result<Vec<String>, String> {
         if id.is_empty() {
             return Err("empty capability id in capability list".to_owned());
         }
-        if find(id).is_none() {
-            return Err(format!(
-                "unknown capability '{id}'; valid capabilities: {}",
-                ids().join(", ")
-            ));
+        match find(id) {
+            None => {
+                return Err(format!(
+                    "unknown capability '{id}'; valid capabilities: {}",
+                    ids().join(", ")
+                ));
+            }
+            Some(capability) if capability.api_stability == "recipe" => {
+                return Err(format!(
+                    "recipe '{id}' is lookup-only and cannot be scaffolded; valid capabilities: {}",
+                    host_ids().join(", ")
+                ));
+            }
+            Some(_) => {}
         }
         if !selected.iter().any(|existing| existing == id) {
             selected.push(id.to_owned());
@@ -372,7 +473,7 @@ pub fn parse_csv(raw: &str) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
-    const EXPECTED: [(&str, &str, &str, &str, &str, &str); 11] = [
+    const EXPECTED: [(&str, &str, &str, &str, &str, &str); 14] = [
         (
             "batch",
             "BatchHost",
@@ -461,12 +562,36 @@ mod tests {
             "enchantment_owner()",
             "8.1 additive",
         ),
+        (
+            "multitick_scheduler",
+            "GlobalRegionScheduler",
+            "global_scheduler_mut()",
+            "FoliaOwner",
+            "folia_owner()",
+            "recipe",
+        ),
+        (
+            "crash_safe_persistence",
+            "PluginContext",
+            "data_dir()",
+            "EventOwner",
+            "event_owner()",
+            "recipe",
+        ),
+        (
+            "world_uuid_guard",
+            "ChunkWorldHost",
+            "chunk_world_host()",
+            "ChunkTicketOwner",
+            "chunk_ticket_owner()",
+            "recipe",
+        ),
     ];
 
     #[test]
-    fn catalog_covers_all_eleven_hosts_with_exact_sdk_metadata() {
-        assert_eq!(all().len(), 11);
-        assert_eq!(ids().len(), 11);
+    fn catalog_covers_eleven_hosts_and_three_recipes_with_exact_metadata() {
+        assert_eq!(all().len(), 14);
+        assert_eq!(ids().len(), 14);
         for (id, host_trait, accessor, owner_type, owner_method, stability) in EXPECTED {
             let capability = find(id).unwrap_or_else(|| panic!("missing capability {id}"));
             assert_eq!(capability.host_trait, host_trait);
@@ -499,6 +624,33 @@ mod tests {
     }
 
     #[test]
+    fn recipes_document_required_lifecycle_patterns() {
+        let multitick = find("multitick_scheduler")
+            .unwrap_or_else(|| panic!("missing recipe"))
+            .snippet;
+        assert!(multitick.contains("run_at_fixed_rate"));
+        assert!(multitick.contains("FoliaTaskId"));
+        assert!(multitick.contains("on_disable"));
+        assert!(multitick.contains("cancel(&owner, task)"));
+        let persistence = find("crash_safe_persistence")
+            .unwrap_or_else(|| panic!("missing recipe"))
+            .snippet;
+        assert!(persistence.contains("tmp"));
+        assert!(persistence.contains("sync_all()"));
+        assert!(persistence.contains("rename("));
+        assert!(persistence.contains("dirty"));
+        assert!(persistence.contains("PlayerQuitEvent"));
+        assert!(persistence.contains("on_disable"));
+        let guard = find("world_uuid_guard")
+            .unwrap_or_else(|| panic!("missing recipe"))
+            .snippet;
+        assert!(guard.contains("world_uuid"));
+        assert!(guard.contains("WorldUuid::for_world_id"));
+        assert!(guard.contains("with_world_by_uuid"));
+        assert!(guard.contains("on_disable"));
+    }
+
+    #[test]
     fn parse_csv_validates_deduplicates_and_reports_unknowns() {
         assert_eq!(
             parse_csv("display, effect,display").unwrap_or_default(),
@@ -509,6 +661,13 @@ mod tests {
         assert!(error.contains("unknown capability 'not_a_host'"));
         assert!(error.contains("batch"));
         assert!(parse_csv("display,,effect").is_err());
+        let recipe_error = parse_csv("multitick_scheduler").err().unwrap_or_default();
+        assert!(
+            recipe_error.contains("lookup-only"),
+            "unexpected: {recipe_error}"
+        );
+        assert_eq!(host_ids().len(), 11);
+        assert!(!host_ids().contains(&"world_uuid_guard"));
     }
 
     #[test]

@@ -235,7 +235,7 @@ fn print_usage() {
 \n\
 USAGE:\n\
     sunrise-plugin scaffold <name> [--out <dir>] [--capabilities <csv>]\n\
-    sunrise-plugin lookup <capability|list>\n\
+    sunrise-plugin lookup <capability|recipe|list>\n\
     sunrise-plugin check <path> [--cargo]\n\
     sunrise-plugin pack <plugin_dir> <out.smod>\n\
     sunrise-plugin sim <plugin_dir> [--plugin-type <StructName>] [--actions \"<script>\"]\n\
@@ -243,14 +243,18 @@ USAGE:\n\
 \n\
 COMMANDS:\n\
     scaffold    Create a standalone SDK 8.1.2 plugin crate\n\
-    lookup      Print SDK metadata and a snippet for one capability, or list all\n\
-    check       Statically inspect src/; --cargo also runs cargo test and clippy\n\
+    lookup      Print SDK metadata and a snippet for one capability or recipe, or list all\n\
+    check       Statically inspect src/, Cargo.toml, and manifest; --cargo also runs cargo test and clippy\n\
     pack        Build the cdylib and write a .smod zip archive\n\
     sim         Boot a plugin in a temporary harness and run scripted actions\n\
+                (join, cmd, place, break, tick, assert_msg, quit)\n\
     mcp         Run the line-delimited JSON-RPC 2.0 MCP server over stdio\n\
 \n\
 CAPABILITIES:\n\
-    batch, chunk_world, display, inventory_tx, network, hologram,\n\
-    effect, custom_entity, advancement, loot, enchantment"
+    batch, chunk_world, display, inventory_tx, network,\n\
+    hologram, effect, custom_entity, advancement, loot, enchantment\n\
+\n\
+RECIPES:\n\
+    multitick_scheduler, crash_safe_persistence, world_uuid_guard"
     );
 }
