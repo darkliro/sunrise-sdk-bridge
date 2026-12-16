@@ -11,7 +11,7 @@
 
 ## Install CLI and MCP server
 
-`sunrise-plugin` v0.3.0 adds `doctor`, `verify`, `compat`, catalog search, declarative `.sim.toml` scenarios, and the MCP v1 surface.
+`sunrise-plugin` v0.4.0 adds `doctor`, `verify`, `audit-java`, `compat`, catalog search, declarative `.sim.toml` scenarios, and the MCP server (protocol `2025-06-18`).
 
 ```sh
 cargo install --git https://github.com/darkliro/sunrise-sdk-bridge sunrise-plugin-cli
@@ -32,12 +32,13 @@ MCP client config:
 - `sunrise-plugin check <dir>` — compile and validate a plugin crate and its `sunrise-mod.toml` manifest.
 - `sunrise-plugin sim <dir>` — boot the plugin in a temporary in-process harness with inline `--actions "<script>"` or a declarative scenario via `--scenario sim.toml`.
 - `sunrise-plugin pack <dir> <out.smod>` — package a checked plugin as a `.smod` artifact.
-- `sunrise-plugin verify <path>` — verify a built plugin artifact.
+- `sunrise-plugin verify <dir>` — verify a built plugin directory (takes the plugin directory, not the `.smod`).
+- `sunrise-plugin audit-java <java_plugin_dir>` — audit a Java plugin directory.
 - `sunrise-plugin compat` — report SDK/API compatibility.
 
-## MCP v1 server
+## MCP server (protocol `2025-06-18`)
 
-Tools (7):
+Tools (8):
 
 - `scaffold_plugin` — create a Sunrise SDK 8.x plugin crate with the requested capabilities.
 - `lookup_capability` — return the host accessor, owner method, and API contract for one capability or production recipe; use `"list"` to list the 11 capabilities plus `multitick_scheduler`, `crash_safe_persistence`, and `world_uuid_guard`.
@@ -45,7 +46,8 @@ Tools (7):
 - `sim_plugin` — boot a plugin in a temporary in-process harness with scripted `join`, `cmd`, `place`, `break`, `tick`, `assert_msg`, and `quit` actions and return a JSON summary (`path`, optional `plugin_type`, optional `actions`).
 - `pack_smod` — package a checked plugin as a `.smod` artifact for the bridge.
 - `doctor_plugin` — report local toolchain and environment prerequisites.
-- `verify_plugin` — verify a built plugin artifact.
+- `verify_plugin` — verify a built plugin directory.
+- `audit_java_plugin` — audit a Java plugin directory.
 
 Tool results include `structuredContent` alongside human-readable text.
 
@@ -70,7 +72,7 @@ sunrise-plugin check my-plugin
 sunrise-plugin sim my-plugin --actions "join TestPlayer; cmd TestPlayer /hello; assert_msg Hello; place TestPlayer 0 64 0 stone; break TestPlayer 0 64 0; tick 5; quit TestPlayer"
 sunrise-plugin sim my-plugin --scenario sim.toml
 sunrise-plugin pack my-plugin my-plugin.smod
-sunrise-plugin verify my-plugin.smod
+sunrise-plugin verify my-plugin
 sunrise-plugin compat
 ```
 

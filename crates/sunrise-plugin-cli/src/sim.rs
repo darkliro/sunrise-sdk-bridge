@@ -453,158 +453,41 @@ fn strip_comments_and_strings(source: &str) -> String {
 }
 
 pub fn crate_name_from_cargo_toml(content: &str) -> Result<String, String> {
-    let mut section = String::new();
-    for raw in content.lines() {
-        let line = strip_toml_comment(raw).trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_owned();
-            continue;
-        }
-        if section != "package" {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=')
-            && key.trim() == "name"
-        {
-            let name = parse_toml_string(value.trim())?;
-            if name.is_empty() {
-                return Err("Cargo.toml: [package] name must not be empty".to_owned());
-            }
-            return Ok(name);
-        }
+    let parsed: toml::Value =
+        toml::from_str(content).map_err(|err| format!("Cargo.toml: invalid TOML: {err}"))?;
+    let name = parsed
+        .as_table()
+        .and_then(|table| table.get("package"))
+        .and_then(toml::Value::as_table)
+        .and_then(|package| package.get("name"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| "Cargo.toml: missing [package] name".to_owned())?;
+    if name.trim().is_empty() {
+        return Err("Cargo.toml: [package] name must not be empty".to_owned());
     }
-    Err("Cargo.toml: missing [package] name".to_owned())
+    Ok(name.to_owned())
 }
 
 pub fn sdk_dependency_from_cargo_toml(content: &str, plugin_dir: &Path) -> Result<String, String> {
-    let mut section = String::new();
-    let mut inline: Option<String> = None;
-    let mut table_fields: Vec<String> = Vec::new();
-    for raw in content.lines() {
-        let line = strip_toml_comment(raw).trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_owned();
-            continue;
-        }
-        if line.is_empty() {
-            continue;
-        }
-        if section == "dependencies" {
-            if let Some((key, value)) = line.split_once('=')
-                && key.trim() == "sunrise-plugin-sdk"
-            {
-                inline = Some(value.trim().to_owned());
-            }
-        } else if section == "dependencies.sunrise-plugin-sdk"
-            && let Some((key, value)) = line.split_once('=')
-        {
-            table_fields.push(format!("{} = {}", key.trim(), value.trim()));
-        }
+    let parsed: toml::Value =
+        toml::from_str(content).map_err(|err| format!("Cargo.toml: invalid TOML: {err}"))?;
+    let dependency = parsed
+        .as_table()
+        .and_then(|table| table.get("dependencies"))
+        .and_then(toml::Value::as_table)
+        .and_then(|dependencies| dependencies.get("sunrise-plugin-sdk"))
+        .ok_or_else(|| {
+            "Cargo.toml: missing sunrise-plugin-sdk dependency in [dependencies]".to_owned()
+        })?;
+    let mut dependency = dependency.clone();
+    if let Some(table) = dependency.as_table_mut()
+        && let Some(path) = table.get("path").and_then(toml::Value::as_str)
+        && Path::new(path).is_relative()
+    {
+        let resolved = plugin_dir.join(path).display().to_string();
+        table.insert("path".to_owned(), toml::Value::String(resolved));
     }
-    let spec = if let Some(value) = inline {
-        value
-    } else if !table_fields.is_empty() {
-        format!("{{ {} }}", table_fields.join(", "))
-    } else {
-        return Err(
-            "Cargo.toml: missing sunrise-plugin-sdk dependency in [dependencies]".to_owned(),
-        );
-    };
-    Ok(rewrite_relative_paths(&spec, plugin_dir))
-}
-
-fn rewrite_relative_paths(spec: &str, plugin_dir: &Path) -> String {
-    let mut out = String::new();
-    let mut rest = spec;
-    while let Some(index) = rest.find("path") {
-        let before_ok = rest[..index]
-            .chars()
-            .last()
-            .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'));
-        let after = &rest[index + 4..];
-        let trimmed = after.trim_start();
-        let Some(after_eq) = trimmed.strip_prefix('=').map(str::trim_start) else {
-            out.push_str(&rest[..index + 4]);
-            rest = after;
-            continue;
-        };
-        let Some(quoted) = after_eq.strip_prefix('"') else {
-            out.push_str(&rest[..index + 4]);
-            rest = after;
-            continue;
-        };
-        let Some(end) = quoted.find('"') else {
-            out.push_str(&rest[..index + 4]);
-            rest = after;
-            continue;
-        };
-        if !before_ok {
-            out.push_str(&rest[..index + 4]);
-            rest = after;
-            continue;
-        }
-        let value = &quoted[..end];
-        let resolved = if Path::new(value).is_relative() {
-            plugin_dir.join(value).display().to_string()
-        } else {
-            value.to_owned()
-        };
-        out.push_str(&rest[..index]);
-        out.push_str("path = \"");
-        out.push_str(&resolved.replace('\\', "\\\\").replace('"', "\\\""));
-        out.push('"');
-        rest = &quoted[end + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_string = false;
-    let mut escaped = false;
-    for (index, ch) in line.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-        } else if ch == '"' {
-            in_string = true;
-        } else if ch == '#' {
-            return &line[..index];
-        }
-    }
-    line
-}
-
-fn parse_toml_string(raw: &str) -> Result<String, String> {
-    let Some(rest) = raw.strip_prefix('"') else {
-        return Err(format!("expected a quoted string, found '{raw}'"));
-    };
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Ok(out),
-            '\\' => match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => break,
-            },
-            _ => out.push(ch),
-        }
-    }
-    Err(format!("unterminated string '{raw}'"))
+    Ok(dependency.to_string())
 }
 
 pub fn render_harness_cargo_toml(

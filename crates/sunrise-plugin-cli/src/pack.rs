@@ -27,6 +27,15 @@ pub struct PackResult {
 }
 
 pub fn pack_plugin(plugin_dir: &Path, out_path: &Path) -> Result<PackResult, String> {
+    pack_plugin_with_options(plugin_dir, out_path, false, false)
+}
+
+pub fn pack_plugin_with_options(
+    plugin_dir: &Path,
+    out_path: &Path,
+    release: bool,
+    locked: bool,
+) -> Result<PackResult, String> {
     if !plugin_dir.is_dir() {
         return Err(format!(
             "plugin directory {} does not exist",
@@ -34,7 +43,13 @@ pub fn pack_plugin(plugin_dir: &Path, out_path: &Path) -> Result<PackResult, Str
         ));
     }
     let manifest = read_manifest(plugin_dir)?;
-    let artifact = run_cargo_build_lib(plugin_dir)?;
+    if locked && !plugin_dir.join("Cargo.lock").is_file() {
+        return Err(format!(
+            "missing Cargo.lock at {}; `--locked` requires an existing lockfile before building",
+            plugin_dir.join("Cargo.lock").display()
+        ));
+    }
+    let artifact = run_cargo_build_lib(plugin_dir, release, locked)?;
     pack_with_artifact(plugin_dir, out_path, manifest, &artifact)
 }
 
@@ -90,9 +105,20 @@ fn required_string(table: &toml::Table, key: &str) -> Result<String, String> {
     Ok(value.clone())
 }
 
-fn run_cargo_build_lib(plugin_dir: &Path) -> Result<PathBuf, String> {
+fn run_cargo_build_lib(plugin_dir: &Path, release: bool, locked: bool) -> Result<PathBuf, String> {
+    let mut args = vec![
+        "build".to_owned(),
+        "--lib".to_owned(),
+        "--message-format=json-render-diagnostics".to_owned(),
+    ];
+    if release {
+        args.push("--release".to_owned());
+    }
+    if locked {
+        args.push("--locked".to_owned());
+    }
     let output = Command::new("cargo")
-        .args(["build", "--lib", "--message-format=json-render-diagnostics"])
+        .args(&args)
         .current_dir(plugin_dir)
         .output()
         .map_err(|err| format!("failed to run cargo build --lib: {err}"))?;
@@ -629,5 +655,23 @@ mod tests {
             .err()
             .unwrap_or_default();
         assert!(error.contains("missing Cargo.lock"));
+    }
+
+    #[test]
+    fn pack_with_locked_checks_lockfile_before_cargo_build() {
+        let temp = TempDir::new("locked-missing");
+        let plugin = temp.path().join("plugin");
+        fs::create_dir_all(&plugin).unwrap_or_default();
+        fs::write(
+            plugin.join("sunrise-mod.toml"),
+            "id = \"p\"\nversion = \"0.1.0\"\nside = \"server\"\n",
+        )
+        .unwrap_or_default();
+        fs::write(plugin.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap_or_default();
+        let error = pack_plugin_with_options(&plugin, &temp.path().join("p.smod"), false, true)
+            .err()
+            .unwrap_or_default();
+        assert!(error.contains("missing Cargo.lock"), "unexpected: {error}");
+        assert!(error.contains("--locked"), "unexpected: {error}");
     }
 }

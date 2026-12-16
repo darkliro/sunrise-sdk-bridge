@@ -143,7 +143,7 @@ impl Plugin for MyPlugin {
 
 ## Workflow
 
-Use the `sunrise-plugin` CLI (v0.3.0) or its MCP server (`sunrise-plugin mcp`). Both expose the same pipeline:
+Use the `sunrise-plugin` CLI (v0.4.0) or its MCP server (`sunrise-plugin mcp`). Both expose the same pipeline:
 
 0. **Doctor** — check your local toolchain and environment before building: `sunrise-plugin doctor` (MCP: `doctor_plugin`).
 1. **Scaffold** — create a plugin crate: `sunrise-plugin scaffold my-plugin --capabilities display,effect` (MCP: `scaffold_plugin`).
@@ -152,15 +152,16 @@ Use the `sunrise-plugin` CLI (v0.3.0) or its MCP server (`sunrise-plugin mcp`). 
 4. **Check** — compile and validate the plugin and manifest: `sunrise-plugin check my-plugin` (MCP: `check_plugin`). Fix every diagnostic before continuing.
 5. **Simulate** — boot the plugin in a temporary in-process harness and run scripted actions: `sunrise-plugin sim my-plugin` (MCP: `sim_plugin` with `{"path":"my-plugin"}`). Optional `--plugin-type <StructName>` and `--actions "<script>"`. Inline actions support `join <player>`, `cmd <player> <command>`, `place <player> <x> <y> <z> <material> [world]`, `break <player> <x> <y> <z> [world]`, `tick <n>`, `assert_msg <substring>`, and `quit <player>`, for example `"join TestPlayer; cmd TestPlayer /hello; assert_msg Hello; place TestPlayer 0 64 0 stone; break TestPlayer 0 64 0; tick 5; quit TestPlayer"`. It prints a JSON summary with `enabled`, `disabled`, `actions_executed`, `ticks_advanced`, `command_results`, and `errors` (including failed `assert_msg` checks). For repeatable checks, use a declarative `.sim.toml` scenario: `sunrise-plugin sim my-plugin --scenario sim.toml`.
 6. **Pack** — build the native package: `sunrise-plugin pack my-plugin my-plugin.smod` (MCP: `pack_smod`).
-7. **Verify** — validate the built artifact: `sunrise-plugin verify my-plugin.smod` (MCP: `verify_plugin`).
-8. **Compat** — inspect SDK/API compatibility expectations: `sunrise-plugin compat`.
+7. **Verify** — validate the built plugin directory: `sunrise-plugin verify my-plugin` (MCP: `verify_plugin`; takes the plugin directory, not the `.smod`).
+8. **Audit Java** — audit a Java plugin directory: `sunrise-plugin audit-java <java_plugin_dir>` (MCP: `audit_java_plugin`).
+9. **Compat** — inspect SDK/API compatibility expectations: `sunrise-plugin compat`.
 
 Never skip `check_plugin` before `pack_smod`. The bridge runs plugins via compile-time registration in the `.smod`; there is no dynamic runtime plugin loader.
 
-## MCP server (v1)
+## MCP server
 
-`sunrise-plugin mcp` implements the MCP v1 surface:
+`sunrise-plugin mcp` implements MCP protocol version `2025-06-18`:
 
-- **Tools (7):** `scaffold_plugin`, `lookup_capability`, `check_plugin`, `sim_plugin`, `pack_smod`, `doctor_plugin`, and `verify_plugin`. Tool results include `structuredContent` alongside human-readable text.
+- **Tools (8):** `scaffold_plugin`, `lookup_capability`, `check_plugin`, `sim_plugin`, `pack_smod`, `doctor_plugin`, `verify_plugin`, and `audit_java_plugin`. Tool results include `structuredContent` alongside human-readable text.
 - **Resources:** `sunrise://skill` (this skill), `sunrise://llms.txt` (machine index), `sunrise://compat` (compatibility matrix/contract), and `sunrise://capability/{id}` (per-capability or recipe contract).
 - **Prompt:** `build-plugin` — a guided end-to-end workflow prompt for building a new Sunrise plugin.

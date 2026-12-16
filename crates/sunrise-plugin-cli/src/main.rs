@@ -3,6 +3,7 @@
 mod capabilities;
 mod check;
 mod doctor;
+mod java_audit;
 mod mcp;
 mod pack;
 mod scaffold;
@@ -43,6 +44,7 @@ fn run() -> Result<ExitCode, String> {
         "check" => cmd_check(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
         "sim" => cmd_sim(&args[1..]),
+        "audit-java" => cmd_audit_java(&args[1..]),
         "mcp" => {
             if args.len() > 1 {
                 return Err("mcp takes no arguments".to_owned());
@@ -194,7 +196,11 @@ fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
     }
     let report = doctor::run_doctor(path.as_deref().map(Path::new));
     print_json(&report)?;
-    Ok(ExitCode::SUCCESS)
+    if report.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
 }
 
 fn cmd_verify(args: &[String]) -> Result<ExitCode, String> {
@@ -210,7 +216,7 @@ fn cmd_verify(args: &[String]) -> Result<ExitCode, String> {
             other => return Err(format!("unexpected argument '{other}'")),
         }
     }
-    let path = path.ok_or_else(|| "verify requires <path>".to_owned())?;
+    let path = path.ok_or_else(|| "verify requires <plugin_dir>".to_owned())?;
     let report = verify::run_verify(Path::new(&path))?;
     print_json(&report)?;
     if report.ok {
@@ -248,11 +254,50 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn cmd_pack(args: &[String]) -> Result<ExitCode, String> {
-    if args.len() != 2 {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut release = false;
+    let mut locked = false;
+    for arg in args {
+        match arg.as_str() {
+            "--release" => release = true,
+            "--locked" => locked = true,
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
+            other => positional.push(other),
+        }
+    }
+    if positional.len() != 2 {
         return Err("pack requires <plugin_dir> <out.smod>".to_owned());
     }
-    let result = pack::pack_plugin(Path::new(&args[0]), Path::new(&args[1]))?;
+    let result = pack::pack_plugin_with_options(
+        Path::new(positional[0]),
+        Path::new(positional[1]),
+        release,
+        locked,
+    )?;
     print_json(&result)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_audit_java(args: &[String]) -> Result<ExitCode, String> {
+    let mut dir: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
+            other if dir.is_none() => dir = Some(other),
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+    }
+    let dir = dir.ok_or_else(|| "audit-java requires <dir>".to_owned())?;
+    let report = java_audit::audit_java_plugin(Path::new(dir))?;
+    print_json(&report)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -343,10 +388,11 @@ USAGE:\n\
     sunrise-plugin lookup <capability|list> | --search <query>\n\
     sunrise-plugin compat\n\
     sunrise-plugin doctor [path]\n\
-    sunrise-plugin verify <path>\n\
+    sunrise-plugin verify <plugin_dir>\n\
     sunrise-plugin check <path> [--cargo]\n\
-    sunrise-plugin pack <plugin_dir> <out.smod>\n\
+    sunrise-plugin pack <plugin_dir> <out.smod> [--release] [--locked]\n\
     sunrise-plugin sim <plugin_dir> [--scenario <file.sim.toml>] [--plugin-type <StructName>] [--actions \"<script>\"]\n\
+    sunrise-plugin audit-java <dir>\n\
     sunrise-plugin mcp\n\
 \n\
 COMMANDS:\n\
@@ -354,11 +400,12 @@ COMMANDS:\n\
     lookup      Print SDK metadata and a snippet for one capability or recipe, list all, or search by query\n\
     compat      Print the SDK capability compatibility matrix\n\
     doctor      Print JSON diagnostics about the local environment and toolchain\n\
-    verify      Verify a plugin directory or package and print JSON results\n\
+    verify      Verify a plugin directory and print JSON results\n\
     check       Statically inspect src/, Cargo.toml, and manifest; --cargo also runs cargo test and clippy\n\
     pack        Build the cdylib and write a .smod zip archive\n\
     sim         Boot a plugin in a temporary harness and run scripted actions\n\
                 (join, cmd, place, break, tick, assert_msg, quit) or a .sim.toml scenario\n\
+    audit-java  Audit a Java plugin directory and print JSON results\n\
     mcp         Run the line-delimited JSON-RPC 2.0 MCP server over stdio\n\
 \n\
 CAPABILITIES:\n\

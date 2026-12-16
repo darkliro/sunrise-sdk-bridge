@@ -7,25 +7,125 @@ use serde_json::{Value, json};
 
 use crate::{capabilities, check, pack, scaffold, sim};
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2024-11-05"];
 const SKILL_MD: &str = include_str!("../../../skills/sunrise-plugin/SKILL.md");
 const LLMS_TXT: &str = include_str!("../../../llms.txt");
 
 enum ToolError {
     InvalidParams(String),
     Execution(String),
+    NotFound(String),
+}
+
+pub struct McpServer {
+    negotiated_version: &'static str,
+}
+
+impl Default for McpServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl McpServer {
+    pub fn new() -> Self {
+        Self {
+            negotiated_version: DEFAULT_PROTOCOL_VERSION,
+        }
+    }
+
+    pub fn handle_line(&mut self, line: &str) -> Option<Value> {
+        let request: Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(err) => {
+                return Some(error_response(
+                    Value::Null,
+                    -32700,
+                    &format!("Parse error: {err}"),
+                ));
+            }
+        };
+        self.handle_request(&request)
+    }
+
+    fn handle_request(&mut self, request: &Value) -> Option<Value> {
+        let id = request.get("id").cloned();
+        let Some(method) = request.get("method").and_then(Value::as_str) else {
+            return Some(error_response(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "Invalid Request: missing method",
+            ));
+        };
+        let id = id?;
+        let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        match method {
+            "initialize" => {
+                let requested = params.get("protocolVersion").and_then(Value::as_str);
+                let version = negotiate_protocol_version(requested);
+                self.negotiated_version = version;
+                Some(ok_response(id, initialize_result(version)))
+            }
+            "notifications/initialized" | "notifications/cancelled" => {
+                Some(ok_response(id, json!({})))
+            }
+            "ping" => Some(ok_response(id, json!({}))),
+            "tools/list" => Some(ok_response(id, json!({"tools": tool_definitions()}))),
+            "tools/call" => Some(self.handle_tools_call(id, &params)),
+            "resources/list" => Some(ok_response(
+                id,
+                json!({"resources": resource_definitions()}),
+            )),
+            "resources/read" => Some(handle_resources_read(id, &params)),
+            "prompts/list" => Some(ok_response(id, json!({"prompts": prompt_definitions()}))),
+            "prompts/get" => Some(handle_prompts_get(id, &params)),
+            _ => Some(error_response(
+                id,
+                -32601,
+                &format!("Method not found: {method}"),
+            )),
+        }
+    }
+
+    fn handle_tools_call(&self, id: Value, params: &Value) -> Value {
+        let Some(name) = params.get("name").and_then(Value::as_str) else {
+            return error_response(id, -32602, "Invalid params: missing tool name");
+        };
+        let arguments = match params.get("arguments") {
+            None => json!({}),
+            Some(value) if value.is_object() => value.clone(),
+            Some(_) => {
+                return error_response(
+                    id,
+                    -32602,
+                    "Invalid params: `arguments` must be a JSON object",
+                );
+            }
+        };
+        let include_structured = self.negotiated_version == "2025-06-18";
+        match call_tool(name, &arguments) {
+            Ok(value) => ok_response(id, tool_success(value, include_structured)),
+            Err(ToolError::InvalidParams(message)) => error_response(id, -32602, &message),
+            Err(ToolError::Execution(message)) => {
+                ok_response(id, tool_error(&message, include_structured))
+            }
+            Err(ToolError::NotFound(message)) => error_response(id, -32002, &message),
+        }
+    }
 }
 
 pub fn serve_stdio() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
+    let mut server = McpServer::new();
     for line in stdin.lock().lines() {
         let line = line.map_err(|err| format!("failed to read stdin: {err}"))?;
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(response) = handle_line(&line) {
+        if let Some(response) = server.handle_line(&line) {
             writeln!(writer, "{response}")
                 .map_err(|err| format!("failed to write stdout: {err}"))?;
             writer
@@ -36,55 +136,24 @@ pub fn serve_stdio() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn handle_line(line: &str) -> Option<Value> {
-    let request: Value = match serde_json::from_str(line) {
-        Ok(value) => value,
-        Err(err) => {
-            return Some(error_response(
-                Value::Null,
-                -32700,
-                &format!("Parse error: {err}"),
-            ));
-        }
-    };
-    handle_request(&request)
+    McpServer::new().handle_line(line)
 }
 
-fn handle_request(request: &Value) -> Option<Value> {
-    let id = request.get("id").cloned();
-    let Some(method) = request.get("method").and_then(Value::as_str) else {
-        return Some(error_response(
-            id.unwrap_or(Value::Null),
-            -32600,
-            "Invalid Request: missing method",
-        ));
-    };
-    let id = id?;
-    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
-    match method {
-        "initialize" => Some(ok_response(id, initialize_result())),
-        "notifications/initialized" | "notifications/cancelled" => Some(ok_response(id, json!({}))),
-        "ping" => Some(ok_response(id, json!({}))),
-        "tools/list" => Some(ok_response(id, json!({"tools": tool_definitions()}))),
-        "tools/call" => Some(handle_tools_call(id, &params)),
-        "resources/list" => Some(ok_response(
-            id,
-            json!({"resources": resource_definitions()}),
-        )),
-        "resources/read" => Some(handle_resources_read(id, &params)),
-        "prompts/list" => Some(ok_response(id, json!({"prompts": prompt_definitions()}))),
-        "prompts/get" => Some(handle_prompts_get(id, &params)),
-        _ => Some(error_response(
-            id,
-            -32601,
-            &format!("Method not found: {method}"),
-        )),
-    }
+fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    requested
+        .and_then(|version| {
+            SUPPORTED_PROTOCOL_VERSIONS
+                .into_iter()
+                .find(|supported| *supported == version)
+        })
+        .unwrap_or(DEFAULT_PROTOCOL_VERSION)
 }
 
-fn initialize_result() -> Value {
+fn initialize_result(negotiated_version: &'static str) -> Value {
     json!({
-        "protocolVersion": PROTOCOL_VERSION,
+        "protocolVersion": negotiated_version,
         "capabilities": {
             "tools": {},
             "resources": {},
@@ -149,6 +218,7 @@ fn handle_resources_read(id: Value, params: &Value) -> Value {
         ),
         Err(ToolError::InvalidParams(message)) => error_response(id, -32602, &message),
         Err(ToolError::Execution(message)) => error_response(id, -32603, &message),
+        Err(ToolError::NotFound(message)) => error_response(id, -32002, &message),
     }
 }
 
@@ -163,14 +233,10 @@ fn read_resource(uri: &str) -> Result<(&'static str, String), ToolError> {
         }
         _ => {
             let Some(capability_id) = uri.strip_prefix("sunrise://capability/") else {
-                return Err(ToolError::InvalidParams(format!(
-                    "unknown resource '{uri}'"
-                )));
+                return Err(ToolError::NotFound(format!("Resource not found: '{uri}'")));
             };
             let Some(capability) = capabilities::find(capability_id) else {
-                return Err(ToolError::InvalidParams(format!(
-                    "unknown capability resource '{uri}'"
-                )));
+                return Err(ToolError::NotFound(format!("Resource not found: '{uri}'")));
             };
             let text = serde_json::to_string_pretty(capability)
                 .map_err(|err| ToolError::Execution(err.to_string()))?;
@@ -228,12 +294,14 @@ fn handle_prompts_get(id: Value, params: &Value) -> Value {
         Ok(_) => "my-plugin".to_owned(),
         Err(ToolError::InvalidParams(message)) => return error_response(id, -32602, &message),
         Err(ToolError::Execution(message)) => return error_response(id, -32603, &message),
+        Err(ToolError::NotFound(message)) => return error_response(id, -32002, &message),
     };
     let selected = match optional_str(&arguments, "capabilities") {
         Ok(Some(value)) if !value.trim().is_empty() => value.trim().to_owned(),
         Ok(_) => "display,effect".to_owned(),
         Err(ToolError::InvalidParams(message)) => return error_response(id, -32602, &message),
         Err(ToolError::Execution(message)) => return error_response(id, -32603, &message),
+        Err(ToolError::NotFound(message)) => return error_response(id, -32002, &message),
     };
     let prompt = build_plugin_prompt(&plugin_name, &selected);
     ok_response(
@@ -343,6 +411,16 @@ fn tool_definitions() -> Value {
                     "out": {
                         "type": "string",
                         "description": "Output path for the .smod archive (for example my-plugin.smod)."
+                    },
+                    "release": {
+                        "type": "boolean",
+                        "description": "Build with cargo --release.",
+                        "default": false
+                    },
+                    "locked": {
+                        "type": "boolean",
+                        "description": "Require an existing Cargo.lock and pass --locked to cargo build.",
+                        "default": false
                     }
                 },
                 "required": ["plugin_dir", "out"],
@@ -351,13 +429,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sim_plugin",
-            "description": "Boot a plugin in a temporary in-process harness, run scripted join/command/place/break/tick/assert_msg/quit actions, disable it cleanly, and return a JSON summary.",
+            "description": "Boot a plugin in a temporary in-process harness, run scripted actions or a .sim.toml scenario, disable it cleanly, and return a JSON summary.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
                         "description": "Path to the plugin crate directory."
+                    },
+                    "scenario": {
+                        "type": "string",
+                        "description": "Path to a .sim.toml scenario file to run instead of scripted actions."
                     },
                     "plugin_type": {
                         "type": "string",
@@ -400,30 +482,23 @@ fn tool_definitions() -> Value {
                 "required": ["path"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "audit_java_plugin",
+            "description": "Audit a Java plugin directory and return a JSON report.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the Java plugin directory."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
         }
     ])
-}
-
-fn handle_tools_call(id: Value, params: &Value) -> Value {
-    let Some(name) = params.get("name").and_then(Value::as_str) else {
-        return error_response(id, -32602, "Invalid params: missing tool name");
-    };
-    let arguments = match params.get("arguments") {
-        None => json!({}),
-        Some(value) if value.is_object() => value.clone(),
-        Some(_) => {
-            return error_response(
-                id,
-                -32602,
-                "Invalid params: `arguments` must be a JSON object",
-            );
-        }
-    };
-    match call_tool(name, &arguments) {
-        Ok(value) => ok_response(id, tool_success(value)),
-        Err(ToolError::InvalidParams(message)) => error_response(id, -32602, &message),
-        Err(ToolError::Execution(message)) => ok_response(id, tool_error(&message)),
-    }
 }
 
 fn reject_unknown_args(tool: &str, args: &Value, allowed: &[&str]) -> Result<(), ToolError> {
@@ -488,20 +563,38 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
             serde_json::to_value(report).map_err(|err| ToolError::Execution(err.to_string()))
         }
         "pack_smod" => {
-            reject_unknown_args(name, args, &["plugin_dir", "out"])?;
+            reject_unknown_args(name, args, &["plugin_dir", "out", "release", "locked"])?;
             let plugin_dir = require_str(args, "plugin_dir")?;
             let out = require_str(args, "out")?;
-            let result = pack::pack_plugin(Path::new(plugin_dir), Path::new(out))
-                .map_err(ToolError::Execution)?;
+            let release = optional_bool(args, "release")?.unwrap_or(false);
+            let locked = optional_bool(args, "locked")?.unwrap_or(false);
+            let result = pack::pack_plugin_with_options(
+                Path::new(plugin_dir),
+                Path::new(out),
+                release,
+                locked,
+            )
+            .map_err(ToolError::Execution)?;
             serde_json::to_value(result).map_err(|err| ToolError::Execution(err.to_string()))
         }
         "sim_plugin" => {
-            reject_unknown_args(name, args, &["path", "plugin_type", "actions"])?;
+            reject_unknown_args(name, args, &["path", "scenario", "plugin_type", "actions"])?;
             let path = require_str(args, "path")?;
+            let scenario = optional_str(args, "scenario")?;
             let plugin_type = optional_str(args, "plugin_type")?;
             let actions = optional_str(args, "actions")?;
-            let result = sim::sim_plugin(Path::new(path), plugin_type, actions)
-                .map_err(ToolError::Execution)?;
+            let result = if let Some(scenario) = scenario {
+                if plugin_type.is_some() || actions.is_some() {
+                    return Err(ToolError::InvalidParams(
+                        "Invalid params: `scenario` cannot be combined with `plugin_type` or `actions`"
+                            .to_owned(),
+                    ));
+                }
+                sim::run_sim_scenario(Path::new(path), Path::new(scenario))
+            } else {
+                sim::sim_plugin(Path::new(path), plugin_type, actions)
+            }
+            .map_err(ToolError::Execution)?;
             serde_json::to_value(result).map_err(|err| ToolError::Execution(err.to_string()))
         }
         "doctor_plugin" => {
@@ -515,6 +608,13 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
             let path = require_str(args, "path")?;
             let report =
                 crate::verify::run_verify(Path::new(path)).map_err(ToolError::Execution)?;
+            serde_json::to_value(report).map_err(|err| ToolError::Execution(err.to_string()))
+        }
+        "audit_java_plugin" => {
+            reject_unknown_args(name, args, &["path"])?;
+            let path = require_str(args, "path")?;
+            let report = crate::java_audit::audit_java_plugin(Path::new(path))
+                .map_err(ToolError::Execution)?;
             serde_json::to_value(report).map_err(|err| ToolError::Execution(err.to_string()))
         }
         _ => Err(ToolError::InvalidParams(format!("unknown tool '{name}'"))),
@@ -599,33 +699,37 @@ fn error_response(id: Value, code: i32, message: &str) -> Value {
     })
 }
 
-fn tool_success(value: Value) -> Value {
+fn tool_success(value: Value, include_structured: bool) -> Value {
     let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
-    json!({
+    let mut result = json!({
         "content": [
             {
                 "type": "text",
                 "text": text
             }
         ],
-        "structuredContent": value,
         "isError": false
-    })
+    });
+    if include_structured {
+        result["structuredContent"] = value;
+    }
+    result
 }
 
-fn tool_error(message: &str) -> Value {
-    json!({
+fn tool_error(message: &str, include_structured: bool) -> Value {
+    let mut result = json!({
         "content": [
             {
                 "type": "text",
                 "text": message
             }
         ],
-        "structuredContent": {
-            "error": message
-        },
         "isError": true
-    })
+    });
+    if include_structured {
+        result["structuredContent"] = json!({ "error": message });
+    }
+    result
 }
 
 #[cfg(test)]
@@ -651,11 +755,80 @@ mod tests {
         .unwrap_or_else(|| panic!("initialize must respond"));
         assert_eq!(response["jsonrpc"], "2.0");
         assert_eq!(response["id"], 1);
-        assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(response["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(response["result"]["serverInfo"]["name"], "sunrise-plugin");
         assert!(response["result"]["capabilities"]["tools"].is_object());
         assert!(response["result"]["capabilities"]["resources"].is_object());
         assert!(response["result"]["capabilities"]["prompts"].is_object());
+
+        let default_response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-99-99",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1.0.0"}
+            }
+        }))
+        .unwrap_or_else(|| panic!("initialize must respond"));
+        assert_eq!(default_response["result"]["protocolVersion"], "2025-06-18");
+    }
+
+    #[test]
+    fn negotiated_protocol_controls_structured_content() {
+        let mut modern = McpServer::new();
+        let init = modern
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-06-18"}
+                })
+                .to_string(),
+            )
+            .unwrap_or_else(|| panic!("initialize must respond"));
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        let modern_call = modern
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "lookup_capability", "arguments": {"capability": "batch"}}
+                })
+                .to_string(),
+            )
+            .unwrap_or_else(|| panic!("tools/call must respond"));
+        assert!(modern_call["result"]["structuredContent"].is_object());
+
+        let mut legacy = McpServer::new();
+        let legacy_init = legacy
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2024-11-05"}
+                })
+                .to_string(),
+            )
+            .unwrap_or_else(|| panic!("initialize must respond"));
+        assert_eq!(legacy_init["result"]["protocolVersion"], "2024-11-05");
+        let legacy_call = legacy
+            .handle_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "lookup_capability", "arguments": {"capability": "batch"}}
+                })
+                .to_string(),
+            )
+            .unwrap_or_else(|| panic!("tools/call must respond"));
+        assert!(legacy_call["result"].get("structuredContent").is_none());
+        assert_eq!(legacy_call["result"]["isError"], false);
     }
 
     #[test]
@@ -668,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_all_seven_tools_with_object_schemas() {
+    fn tools_list_exposes_all_eight_tools_with_object_schemas() {
         let response = request(json!({
             "jsonrpc": "2.0",
             "id": "list-1",
@@ -680,7 +853,7 @@ mod tests {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -693,6 +866,7 @@ mod tests {
             "sim_plugin",
             "doctor_plugin",
             "verify_plugin",
+            "audit_java_plugin",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
@@ -722,9 +896,18 @@ mod tests {
             .unwrap_or_else(|| panic!("sim_plugin tool must exist"));
         let properties = &sim_tool["inputSchema"]["properties"];
         assert!(properties["path"].is_object());
+        assert!(properties["scenario"].is_object());
         assert!(properties["plugin_type"].is_object());
         assert!(properties["actions"].is_object());
         assert_eq!(sim_tool["inputSchema"]["required"], json!(["path"]));
+        let audit_tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "audit_java_plugin")
+            .cloned()
+            .unwrap_or_else(|| panic!("audit_java_plugin tool must exist"));
+        assert!(audit_tool["inputSchema"]["properties"]["path"].is_object());
+        assert_eq!(audit_tool["inputSchema"]["required"], json!(["path"]));
+        assert_eq!(audit_tool["inputSchema"]["additionalProperties"], false);
     }
 
     #[test]
@@ -768,6 +951,41 @@ mod tests {
             .as_str()
             .unwrap_or_default();
         assert!(text.contains("does not exist"), "unexpected error: {text}");
+
+        let scenario_conflict = request(json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "sim_plugin",
+                "arguments": {
+                    "path": "/definitely/missing",
+                    "scenario": "/tmp/demo.sim.toml",
+                    "actions": "tick 1"
+                }
+            }
+        }))
+        .unwrap_or_else(|| panic!("invalid params response"));
+        assert_eq!(scenario_conflict["error"]["code"], -32602);
+
+        let missing_scenario = request(json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "sim_plugin",
+                "arguments": {
+                    "path": "/definitely/missing",
+                    "scenario": "/definitely/missing.sim.toml"
+                }
+            }
+        }))
+        .unwrap_or_else(|| panic!("execution error response"));
+        assert_eq!(missing_scenario["result"]["isError"], true);
+        let text = missing_scenario["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("failed to read"), "unexpected error: {text}");
     }
 
     #[test]
@@ -893,6 +1111,10 @@ mod tests {
             ("sim_plugin", json!({"path": "/tmp/demo", "extra": true})),
             ("doctor_plugin", json!({"path": "/tmp/demo", "extra": true})),
             ("verify_plugin", json!({"path": "/tmp/demo", "extra": true})),
+            (
+                "audit_java_plugin",
+                json!({"path": "/tmp/demo", "extra": true}),
+            ),
         ];
         for (tool, arguments) in cases {
             let response = request(json!({
@@ -994,7 +1216,7 @@ mod tests {
         let capability: Value =
             serde_json::from_str(text).unwrap_or_else(|err| panic!("invalid resource JSON: {err}"));
         assert_eq!(capability["id"], "world_uuid_guard");
-        assert_eq!(capability["bridge_status"], "supported");
+        assert_eq!(capability["bridge_status"], "partial");
 
         let missing = request(json!({
             "jsonrpc": "2.0",
@@ -1003,7 +1225,16 @@ mod tests {
             "params": {"uri": "sunrise://capability/nope"}
         }))
         .unwrap_or_else(|| panic!("invalid resource response"));
-        assert_eq!(missing["error"]["code"], -32602);
+        assert_eq!(missing["error"]["code"], -32002);
+
+        let unknown_uri = request(json!({
+            "jsonrpc": "2.0",
+            "id": 27,
+            "method": "resources/read",
+            "params": {"uri": "sunrise://nope"}
+        }))
+        .unwrap_or_else(|| panic!("invalid resource response"));
+        assert_eq!(unknown_uri["error"]["code"], -32002);
     }
 
     #[test]
@@ -1062,17 +1293,19 @@ mod tests {
     }
 
     #[test]
-    fn tools_call_verify_plugin_requires_path() {
-        let response = request(json!({
-            "jsonrpc": "2.0",
-            "id": 26,
-            "method": "tools/call",
-            "params": {
-                "name": "verify_plugin",
-                "arguments": {}
-            }
-        }))
-        .unwrap_or_else(|| panic!("invalid params response"));
-        assert_eq!(response["error"]["code"], -32602);
+    fn tools_call_verify_and_audit_java_require_path() {
+        for tool in ["verify_plugin", "audit_java_plugin"] {
+            let response = request(json!({
+                "jsonrpc": "2.0",
+                "id": 26,
+                "method": "tools/call",
+                "params": {
+                    "name": tool,
+                    "arguments": {}
+                }
+            }))
+            .unwrap_or_else(|| panic!("invalid params response"));
+            assert_eq!(response["error"]["code"], -32602, "tool {tool}");
+        }
     }
 }

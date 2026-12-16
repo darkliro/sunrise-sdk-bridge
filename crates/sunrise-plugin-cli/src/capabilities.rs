@@ -385,7 +385,7 @@ fn on_disable(state: &mut Scheduler, ctx: &mut PluginContext<'_>) -> SdkResult<(
 use std::io::Write;
 use sunrise_plugin_sdk::prelude::*;
 
-struct Store { path: std::path::PathBuf, dirty: bool }
+struct Store { path: std::path::PathBuf, dirty: bool, error: Option<SdkError> }
 fn flush(store: &mut Store) -> SdkResult<()> {
     if !store.dirty { return Ok(()); }
     let tmp = store.path.with_extension("tmp");
@@ -394,12 +394,12 @@ fn flush(store: &mut Store) -> SdkResult<()> {
     std::fs::rename(&tmp, &store.path).map_err(|err| SdkError::PluginError(err.to_string()))?;
     store.dirty = false; Ok(())
 }
-fn on_enable(ctx: &mut PluginContext<'_>, store: std::sync::Arc<std::sync::Mutex<Store>>) { ctx.subscribe::<PlayerQuitEvent>(EventPriority::Normal, move |_, _| { if let Ok(mut store) = store.lock() { store.dirty = true; let _ = flush(&mut store); } }); }
-fn on_disable(ctx: &mut PluginContext<'_>, store: &mut Store) -> SdkResult<()> { store.path = ctx.data_dir().join("state.json"); flush(store) }"#,
+fn on_enable(ctx: &mut PluginContext<'_>, store: std::sync::Arc<std::sync::Mutex<Store>>) { ctx.subscribe::<PlayerQuitEvent>(EventPriority::Normal, move |_, _| { if let Ok(mut store) = store.lock() { store.dirty = true; if let Err(err) = flush(&mut store) { store.error = Some(err); } } }); }
+fn on_disable(ctx: &mut PluginContext<'_>, store: &mut Store) -> SdkResult<()> { store.path = ctx.data_dir().join("state.json"); flush(store)?; match store.error.take() { Some(err) => Err(err), None => Ok(()) } }"#,
     },
     Capability {
         id: "world_uuid_guard",
-        bridge_status: "supported",
+        bridge_status: "partial",
         title: "WorldUuid write guard",
         description: "Resolve a WorldUuid from ChunkWorldHost::world_uuid with a WorldUuid::for_world_id fallback, pre-validate it before world writes, and clear the guard in on_disable.",
         api_stability: "recipe",
@@ -415,14 +415,14 @@ use sunrise_plugin_sdk::prelude::*;
 struct Guard { world: WorldId, uuid: Option<WorldUuid> }
 impl Guard {
     fn resolve(&mut self, server: &mut dyn ServerContext) -> WorldUuid {
-        let uuid = server.chunk_world_host().and_then(|host| host.world_uuid(&self.world)).unwrap_or_else(|| WorldUuid::for_world_id(&self.world));
-        self.uuid = Some(uuid); uuid
+        let uuid = server.chunk_world_host().and_then(|host| host.world_uuid(&self.world)).unwrap_or_else(|| WorldUuid::for_world_id(&self.world)); self.uuid = Some(uuid); uuid
     }
     fn write(&mut self, server: &mut dyn ServerContext, pos: BlockPos, state: BlockState) -> SdkResult<()> {
         let current = server.chunk_world_host().and_then(|host| host.world_uuid(&self.world)).unwrap_or_else(|| WorldUuid::for_world_id(&self.world));
         if self.uuid != Some(current) { return Err(SdkError::PluginError("stale world uuid".to_owned())); }
-        if !server.chunk_world_host().is_some_and(|host| host.with_world_by_uuid(&current, &mut |world| { let _ = world.set_block(pos, state.clone()); })) { return Err(SdkError::PluginError("world unavailable".to_owned())); }
-        Ok(())
+        let mut result = Ok(());
+        if !server.chunk_world_host().is_some_and(|host| host.with_world_by_uuid(&current, &mut |world| { result = world.set_block(pos, state.clone()); })) { return Err(SdkError::PluginError("world unavailable".to_owned())); }
+        result?; Ok(())
     }
     fn on_disable(&mut self) { self.uuid = None; } }"#,
     },
@@ -690,13 +690,22 @@ mod tests {
         assert!(persistence.contains("dirty"));
         assert!(persistence.contains("PlayerQuitEvent"));
         assert!(persistence.contains("on_disable"));
+        assert!(!persistence.contains("let _ = flush"));
+        assert!(persistence.contains("store.error"));
         let guard = find("world_uuid_guard")
             .unwrap_or_else(|| panic!("missing recipe"))
             .snippet;
         assert!(guard.contains("world_uuid"));
         assert!(guard.contains("WorldUuid::for_world_id"));
         assert!(guard.contains("with_world_by_uuid"));
+        assert!(guard.contains("result?"));
         assert!(guard.contains("on_disable"));
+        assert_eq!(
+            find("world_uuid_guard")
+                .unwrap_or_else(|| panic!("missing recipe"))
+                .bridge_status,
+            "partial"
+        );
     }
 
     #[test]
@@ -770,7 +779,7 @@ mod tests {
             assert_eq!(row["trait_name"], capability.host_trait);
             assert_eq!(row["owner_method"], capability.owner_method);
             let expected = if capability.api_stability == "recipe" {
-                "supported"
+                capability.bridge_status
             } else {
                 "bridge-gap"
             };
