@@ -28,3 +28,14 @@ jobs:
         run: cargo test --locked --manifest-path crates/sunrise-plugin-cli/Cargo.toml --all-targets
       - name: Clippy
         run: cargo clippy --locked --manifest-path crates/sunrise-plugin-cli/Cargo.toml --all-targets -- -D warnings
+      - name: Launcher readiness smoke test
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/ci-smoke-plugin
+          cargo run --locked --manifest-path crates/sunrise-plugin-cli/Cargo.toml -- \
+            scaffold ci-smoke-plugin --out /tmp/ci-smoke-plugin
+          cargo generate-lockfile --manifest-path /tmp/ci-smoke-plugin/Cargo.toml
+          cargo run --locked --manifest-path crates/sunrise-plugin-cli/Cargo.toml -- \
+            doctor /tmp/ci-smoke-plugin
+          cargo run --locked --manifest-path crates/sunrise-plugin-cli/Cargo.toml -- \
+            check /tmp/ci-smoke-plugin

@@ -1,6 +1,6 @@
 //! Unified verify gate: checks, cargo tests/clippy, optional sim scenario, and pack.
 
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +24,9 @@ pub struct VerifyReport {
 }
 
 pub fn run_verify(plugin_dir: &Path) -> Result<VerifyReport, String> {
+    if plugin_dir.is_file() {
+        return verify_existing_smod(plugin_dir);
+    }
     let check = check::check_plugin(plugin_dir, true)?;
     let mut errors = collect_check_errors(&check);
     let mut ok = check.ok;
@@ -57,7 +60,7 @@ pub fn run_verify(plugin_dir: &Path) -> Result<VerifyReport, String> {
         let temp = TempSmod::new()?;
         match pack::pack_plugin(plugin_dir, temp.path()) {
             Ok(result) => {
-                if let Err(err) = verify_archive(temp.path()) {
+                if let Err(err) = pack::inspect_smod_archive(temp.path()) {
                     ok = false;
                     errors.push(format!("packed .smod verification failed: {err}"));
                 }
@@ -104,20 +107,44 @@ fn collect_check_errors(report: &CheckReport) -> Vec<String> {
     errors
 }
 
-fn verify_archive(path: &Path) -> Result<(), String> {
-    let metadata =
-        fs::metadata(path).map_err(|err| format!("unable to stat {}: {err}", path.display()))?;
-    if metadata.len() == 0 {
-        return Err(format!("{} is empty", path.display()));
-    }
-    let file =
-        File::open(path).map_err(|err| format!("unable to open {}: {err}", path.display()))?;
-    let archive = zip::ZipArchive::new(file)
-        .map_err(|err| format!("{} is not a valid zip archive: {err}", path.display()))?;
-    if archive.is_empty() {
-        return Err(format!("{} contains no files", path.display()));
-    }
-    Ok(())
+fn verify_existing_smod(path: &Path) -> Result<VerifyReport, String> {
+    let mut errors = Vec::new();
+    let check_item = match pack::inspect_smod_archive(path) {
+        Ok(entries) => check::CheckItem {
+            name: "smod_archive".to_owned(),
+            passed: true,
+            detail: format!(
+                "{} contains {} verified entries",
+                path.display(),
+                entries.len()
+            ),
+        },
+        Err(err) => {
+            errors.push(format!("smod archive verification failed: {err}"));
+            check::CheckItem {
+                name: "smod_archive".to_owned(),
+                passed: false,
+                detail: err,
+            }
+        }
+    };
+    let ok = errors.is_empty();
+    let check = CheckReport {
+        path: path.display().to_string(),
+        ok,
+        checks: vec![check_item],
+        cargo_test: None,
+        cargo_clippy: None,
+        diagnostics: Vec::new(),
+    };
+    Ok(VerifyReport {
+        path: path.display().to_string(),
+        ok,
+        check,
+        scenario: None,
+        pack: None,
+        errors,
+    })
 }
 
 struct TempSmod {
@@ -222,6 +249,42 @@ mod tests {
         drop(first);
         assert!(!path.exists());
         assert!(!second.path().exists());
+    }
+
+    #[test]
+    fn run_verify_accepts_existing_smod_and_rejects_invalid_archive() {
+        let valid_path = std::env::temp_dir().join(format!(
+            "sunrise-plugin-verify-existing-{}.smod",
+            std::process::id()
+        ));
+        let file = fs::File::create(&valid_path).unwrap_or_else(|err| panic!("{err}"));
+        let mut zip = zip::ZipWriter::new(file);
+        for entry in ["sunrise-mod.toml", "Cargo.toml", "src/lib.rs", "LICENSE"] {
+            zip.start_file(entry, zip::write::SimpleFileOptions::default())
+                .unwrap_or_else(|err| panic!("{err}"));
+            std::io::Write::write_all(&mut zip, b"x").unwrap_or_else(|err| panic!("{err}"));
+        }
+        zip.finish().unwrap_or_else(|err| panic!("{err}"));
+        let report = run_verify(&valid_path).unwrap_or_else(|err| panic!("{err}"));
+        assert!(report.ok, "errors: {:?}", report.errors);
+        assert!(report.check.checks[0].passed);
+        let _ = fs::remove_file(&valid_path);
+
+        let invalid_path = std::env::temp_dir().join(format!(
+            "sunrise-plugin-verify-invalid-{}.smod",
+            std::process::id()
+        ));
+        fs::write(&invalid_path, b"not a zip").unwrap_or_default();
+        let report = run_verify(&invalid_path).unwrap_or_else(|err| panic!("{err}"));
+        assert!(!report.ok);
+        assert!(!report.check.checks[0].passed);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("smod archive verification failed"))
+        );
+        let _ = fs::remove_file(&invalid_path);
     }
 
     #[test]

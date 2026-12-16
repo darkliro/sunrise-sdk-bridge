@@ -341,7 +341,7 @@ fn enchant(
     },
     Capability {
         id: "multitick_scheduler",
-        bridge_status: "supported",
+        bridge_status: "bridge-gap",
         title: "Multitick repeating scheduler",
         description: "Store an owner-bound FoliaOwner and FoliaTaskId from GlobalRegionScheduler::run_at_fixed_rate and cancel the repeating task explicitly in on_disable.",
         api_stability: "recipe",
@@ -370,7 +370,7 @@ fn on_disable(state: &mut Scheduler, ctx: &mut PluginContext<'_>) -> SdkResult<(
     },
     Capability {
         id: "crash_safe_persistence",
-        bridge_status: "supported",
+        bridge_status: "partial",
         title: "Crash-safe atomic persistence",
         description: "Write a dirty-tracked state file through a temporary path, sync_all, and rename, flushing on PlayerQuitEvent and in on_disable.",
         api_stability: "recipe",
@@ -706,6 +706,23 @@ mod tests {
                 .bridge_status,
             "partial"
         );
+        assert_eq!(
+            find("multitick_scheduler")
+                .unwrap_or_else(|| panic!("missing recipe"))
+                .bridge_status,
+            "bridge-gap"
+        );
+        assert_eq!(
+            find("crash_safe_persistence")
+                .unwrap_or_else(|| panic!("missing recipe"))
+                .bridge_status,
+            "partial"
+        );
+        for capability in all() {
+            if capability.api_stability != "recipe" {
+                assert_eq!(capability.bridge_status, "bridge-gap");
+            }
+        }
     }
 
     #[test]
@@ -778,12 +795,10 @@ mod tests {
             let capability = find(id).unwrap_or_else(|| panic!("missing capability {id}"));
             assert_eq!(row["trait_name"], capability.host_trait);
             assert_eq!(row["owner_method"], capability.owner_method);
-            let expected = if capability.api_stability == "recipe" {
-                capability.bridge_status
-            } else {
-                "bridge-gap"
-            };
-            assert_eq!(row["sunrise_sdk_bridge"], expected, "id {id}");
+            assert_eq!(
+                row["sunrise_sdk_bridge"], capability.bridge_status,
+                "id {id}"
+            );
         }
     }
 }

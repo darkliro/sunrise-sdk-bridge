@@ -1,6 +1,6 @@
 # Sunrise Plugin SDK Bridge
 
-> Native `side = "server"` mod bridge for running Sunrise SDK 8.x plugins on vanilla Sunrise, plus the `sunrise-plugin` CLI/MCP agent toolkit for scaffolding, verifying, and packaging `.smod` plugins.
+> Native `side = "server"` mod bridge for running Sunrise SDK 8.x plugins on vanilla Sunrise, plus the `sunrise-plugin` v0.5.0 CLI/MCP agent toolkit for auditing, scaffolding, checking, simulating, verifying, and packaging `.smod` plugins.
 
 ## Canonical resources
 
@@ -8,10 +8,12 @@
 - Bridge and toolkit: https://github.com/darkliro/sunrise-sdk-bridge
 - Agent skill: https://github.com/darkliro/sunrise-sdk-bridge/blob/main/skills/sunrise-plugin/SKILL.md
 - Machine index: https://github.com/darkliro/sunrise-sdk-bridge/blob/main/llms.txt
+- Seam/parity map: https://github.com/darkliro/sunrise-sdk-bridge/blob/main/docs/SEAM-MAP.md
+- License: MIT (see `LICENSE`)
 
 ## Install CLI and MCP server
 
-`sunrise-plugin` v0.4.0 adds `doctor`, `verify`, `audit-java`, `compat`, catalog search, declarative `.sim.toml` scenarios, and the MCP server (protocol `2025-06-18`).
+`sunrise-plugin` v0.5.0 adds scaffold variants and audit-driven scaffolds (`--variant`, `--from-audit`), Markdown Java audits (`audit-java --markdown`), strict bridge-parity simulation (`sim --host live|bridge-strict`), enhanced verify packing/inspection, the `compat_matrix` MCP tool, `resources/templates/list`, and the `port-java-plugin` / `fix-diagnostics` prompts.
 
 ```sh
 cargo install --git https://github.com/darkliro/sunrise-sdk-bridge sunrise-plugin-cli
@@ -24,42 +26,67 @@ MCP client config:
 {"mcpServers":{"sunrise-plugin":{"command":"sunrise-plugin","args":["mcp"]}}}
 ```
 
+## Launcher source-build contract
+
+A plugin is launcher-ready only when all of these hold (enforced by `doctor`, `check`, `pack`, `verify`):
+
+- `Cargo.toml` uses `sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2" }` — NEVER `path =`; `rust-version >= "1.88"`; `[lib] crate-type = ["cdylib", "rlib"]`.
+- `sunrise-mod.toml` has `side = "server"`, `api = "0.2"`, and a non-empty `[native]` table (`game = "26.3"`, target `sunrise` revision).
+- A `LICENSE` file exists at the plugin root and the plugin README carries clean-room wording (independent Rust implementation for Sunrise SDK 8.1.2, zero upstream Java code).
+- `Cargo.lock` exists before packing (run `cargo generate-lockfile` or `cargo build --lib`).
+- `src/lib.rs` declares `#![forbid(unsafe_code)]`; lifecycle code is panic-free and cleans up in `on_disable`; no blocking sleep/fs calls on the tick thread.
+
+## Clean-room policy
+
+Plugins and Java ports are independent Rust implementations. Never copy, translate, link, or depend on upstream Java plugin code or Bukkit/Paper/CraftBukkit classes. `audit-java` maps concepts and flags NMS/CraftBukkit internals as unsupported blockers.
+
 ## CLI commands
 
-- `sunrise-plugin doctor` — check local toolchain and environment prerequisites.
-- `sunrise-plugin scaffold <name> --capabilities <list>` — create a plugin crate.
+- `sunrise-plugin doctor [path]` — check local toolchain and, with a plugin path, launcher readiness.
+- `sunrise-plugin scaffold <name> [--out <dir>] [--capabilities <csv>] [--variant minimal|standard|storage] [--from-audit <audit.json>]` — create a plugin crate; `--from-audit` derives name/capabilities/variant from an `audit-java` JSON report.
 - `sunrise-plugin lookup <capability|recipe|list>` — return API contracts; `sunrise-plugin lookup --search <query>` searches the catalog by keyword.
-- `sunrise-plugin check <dir>` — compile and validate a plugin crate and its `sunrise-mod.toml` manifest.
-- `sunrise-plugin sim <dir>` — boot the plugin in a temporary in-process harness with inline `--actions "<script>"` or a declarative scenario via `--scenario sim.toml`.
-- `sunrise-plugin pack <dir> <out.smod>` — package a checked plugin as a `.smod` artifact.
-- `sunrise-plugin verify <dir>` — verify a built plugin directory (takes the plugin directory, not the `.smod`).
-- `sunrise-plugin audit-java <java_plugin_dir>` — audit a Java plugin directory.
-- `sunrise-plugin compat` — report SDK/API compatibility.
+- `sunrise-plugin check <dir> [--cargo]` — static source/manifest/launcher-readiness validation; `--cargo` also runs `cargo test` and `cargo clippy --all-targets -- -D warnings`.
+- `sunrise-plugin sim <dir> [--scenario <file.sim.toml>] [--plugin-type <StructName>] [--actions "<script>"] [--host live|bridge-strict]` — boot the plugin in a temporary in-process harness. `live` (default) uses the full live host; `bridge-strict` fails if the plugin requires an optional capability that `ActiveBridgeContext` currently returns `None` for.
+- `sunrise-plugin verify <plugin_dir|plugin.smod>` — end-to-end gate: checks with cargo test/clippy, runs `sim.toml` if present, packs a temporary `.smod`, and inspects the archive (manifest, `Cargo.toml`, `Cargo.lock`, `LICENSE`, sources, cdylib). Existing `.smod` files are inspected directly.
+- `sunrise-plugin pack <dir> <out.smod> [--release] [--locked]` — package a checked plugin as a `.smod` artifact.
+- `sunrise-plugin audit-java <java_plugin_dir> [--markdown]` — audit a Java plugin directory; `--markdown` prints the migration plan as Markdown.
+- `sunrise-plugin compat` — report SDK/live-host vs bridge capability compatibility.
+- `sunrise-plugin mcp` — line-delimited JSON-RPC MCP server over stdio.
 
-## MCP server (protocol `2025-06-18`)
+## Java migration workflow
 
-Tools (8):
+1. `sunrise-plugin audit-java <java_plugin_dir> --markdown` — migration plan and blockers.
+2. `sunrise-plugin audit-java <java_plugin_dir> > audit.json` — JSON report for scaffolding.
+3. `sunrise-plugin scaffold <name> --from-audit audit.json [--variant minimal|standard|storage]` — migration starter.
+4. `sunrise-plugin check <plugin_dir>` → `sunrise-plugin sim <plugin_dir> --host bridge-strict` → `sunrise-plugin verify <plugin_dir>`.
 
-- `scaffold_plugin` — create a Sunrise SDK 8.x plugin crate with the requested capabilities.
-- `lookup_capability` — return the host accessor, owner method, and API contract for one capability or production recipe; use `"list"` to list the 11 capabilities plus `multitick_scheduler`, `crash_safe_persistence`, and `world_uuid_guard`.
-- `check_plugin` — compile and validate a plugin crate and its `sunrise-mod.toml` manifest.
-- `sim_plugin` — boot a plugin in a temporary in-process harness with scripted `join`, `cmd`, `place`, `break`, `tick`, `assert_msg`, and `quit` actions and return a JSON summary (`path`, optional `plugin_type`, optional `actions`).
+The concise Bukkit/Paper/Folia → Sunrise SDK 8.1.2 cookbook table is in `skills/sunrise-plugin/SKILL.md`: `JavaPlugin`/`plugin.yml` → `Plugin` + `PluginMeta`/`ApiVersion::new(8, 0)` + `sunrise-mod.toml`; `Listener`/`@EventHandler`/`Cancellable` → `EventBus::subscribe`; `CommandExecutor`/Brigadier → `CommandSpec` + `CommandHost`; `BukkitScheduler`/Folia schedulers → `multitick_scheduler` (`GlobalRegionScheduler::run_at_fixed_rate`, cancel in `on_disable`); PDC/NBT → `NbtCompound` + `crash_safe_persistence`; YAML/JDBC → TOML + plugin data-dir storage; `ItemStack`/`ItemMeta` → Sunrise item types; `BlockData` → `BatchHost`; Adventure/ChatColor → `Component`/MiniMessage; `Player`/`Entity`/`World` → SDK views + `ChunkWorldHost`; holograms/custom entities → `HologramHost`/`CustomEntityHost`; advancements/loot/enchantments → 8.1 additive hosts; permissions → Sunrise permission checks + external adapter; NMS/CraftBukkit → unsupported, rewrite via `NetworkHost`/supported host.
+
+## MCP server (protocol `2025-06-18`, also negotiates `2024-11-05`)
+
+Tools (9):
+
+- `scaffold_plugin` — create a Sunrise SDK 8.1.2 plugin crate; accepts `variant` (`minimal|standard|storage`) and `from_audit` (audit JSON path).
+- `lookup_capability` — return the host accessor, owner method, and API contract for one capability or production recipe; `"list"` lists the 11 capabilities plus `multitick_scheduler`, `crash_safe_persistence`, and `world_uuid_guard`; supports keyword search.
+- `check_plugin` — validate plugin sources, `sunrise-mod.toml`, `Cargo.toml`, and launcher readiness; optional `run_cargo`.
+- `sim_plugin` — boot a plugin in a temporary in-process harness with scripted actions or a `.sim.toml` scenario and return a JSON summary; accepts `host`: `live` (default) or `bridge-strict`.
 - `pack_smod` — package a checked plugin as a `.smod` artifact for the bridge.
-- `doctor_plugin` — report local toolchain and environment prerequisites.
-- `verify_plugin` — verify a built plugin directory.
-- `audit_java_plugin` — audit a Java plugin directory.
+- `doctor_plugin` — report local toolchain and optional plugin launcher-readiness diagnostics.
+- `verify_plugin` — end-to-end verify (checks, sim scenario, temporary pack + archive inspection) for a plugin dir or existing `.smod`.
+- `audit_java_plugin` — audit a Java plugin directory and return findings plus migration plan.
+- `compat_matrix` — return per-capability compatibility for the live server host and `sunrise-sdk-bridge`.
 
 Tool results include `structuredContent` alongside human-readable text.
 
-MCP resources: `sunrise://skill`, `sunrise://llms.txt`, `sunrise://compat`, and `sunrise://capability/{id}`.
+MCP resources: `sunrise://skill`, `sunrise://llms.txt`, `sunrise://compat`, and `sunrise://capability/{id}`. The server answers `resources/list`, `resources/templates/list`, and `resources/read`.
 
-MCP prompt: `build-plugin` — guided end-to-end prompt for building a new Sunrise plugin.
+MCP prompts (3): `build-plugin` (new plugin workflow), `port-java-plugin` (audit → scaffold → verify Java port), `fix-diagnostics` (iterative check/sim repair loop).
 
 ## Production recipes
 
 Fetch production recipes with `sunrise-plugin lookup <recipe>` (MCP `lookup_capability` with `{"capability":"<recipe>"}`):
 
-- `multitick_scheduler` — `GlobalRegionScheduler::run_at_fixed_rate` with stored `FoliaOwner` + `FoliaTaskId` and `global_scheduler_mut().cancel(&owner, task)` in `on_disable`.
+- `multitick_scheduler` — `GlobalRegionScheduler::run_at_fixed_rate` with stored `FoliaOwner` + `FoliaTaskId` and `global_scheduler_mut().cancel(&owner, task)` in `on_disable`; bridge returns typed `ScheduleError::Unsupported` today.
 - `crash_safe_persistence` — atomic `.tmp` + `sync_all()` + `rename()` with dirty tracking, `PlayerQuitEvent` flush, and `on_disable` flush.
 - `world_uuid_guard` — resolve `WorldUuid` via `ChunkWorldHost::world_uuid` with `WorldUuid::for_world_id` fallback, pre-validate before writes, and clear in `on_disable`.
 
@@ -67,24 +94,25 @@ Fetch production recipes with `sunrise-plugin lookup <recipe>` (MCP `lookup_capa
 
 ```sh
 sunrise-plugin doctor
-sunrise-plugin scaffold my-plugin --capabilities display,effect
+sunrise-plugin scaffold my-plugin --capabilities display,effect --variant standard
 sunrise-plugin check my-plugin
-sunrise-plugin sim my-plugin --actions "join TestPlayer; cmd TestPlayer /hello; assert_msg Hello; place TestPlayer 0 64 0 stone; break TestPlayer 0 64 0; tick 5; quit TestPlayer"
+sunrise-plugin sim my-plugin --host live --actions "join TestPlayer; cmd TestPlayer /hello; assert_msg Hello; place TestPlayer 64 64 0 stone; assert_block 64 64 0 stone; tick 5; quit TestPlayer"
 sunrise-plugin sim my-plugin --scenario sim.toml
-sunrise-plugin pack my-plugin my-plugin.smod
 sunrise-plugin verify my-plugin
+sunrise-plugin pack my-plugin my-plugin.smod
 sunrise-plugin compat
 ```
 
 ## Sim actions
 
-Inline `sim` / `sim_plugin` actions are semicolon-separated: `join <player>`, `cmd <player> <command>`, `place <player> <x> <y> <z> <material> [world]`, `break <player> <x> <y> <z> [world]`, `tick <n>`, `assert_msg <substring>`, and `quit <player>`. Declarative scenarios live in a `.sim.toml` file and run with `sunrise-plugin sim <dir> --scenario sim.toml`.
+Inline `sim` / `sim_plugin` actions are semicolon-separated: `join <player>`, `cmd <player> <command>`, `console_cmd <command>`, `op <player>`, `perm <player> <permission>`, `tp <player> <x> <y> <z> [world]`, `place <player> <x> <y> <z> <material> [world]`, `break <player> <x> <y> <z> [world]`, `assert_block <x> <y> <z> <material> [world]`, `tick <n>`, `reload`, `crash_restart`, `assert_msg <substring>`, `assert_no_msg <substring>`, and `quit <player>`. Declarative scenarios in `sim.toml` support `plugin_type`, `actions`, `host = "live" | "bridge-strict"`, and `timeout_secs`.
 
-## Non-negotiables
+## Bridge parity and non-negotiables
 
-- `sunrise-plugin-sdk` = `v8.1.2`; `ApiVersion::new(8, 0)`; `#![forbid(unsafe_code)]`.
+- `sunrise-plugin-sdk` = `v8.1.2`; `ApiVersion::new(8, 0)`; `#![forbid(unsafe_code)]`; git tag dependency only (never `path =`).
 - Use `PluginContext::<cap>_owner()` only after `ServerContext::<cap>_host()` returns `Some`; handle `None` gracefully.
-- Clean up plugin-owned resources in `on_disable`; never invent Spigot/Paper APIs.
+- Clean up plugin-owned resources in `on_disable`; never invent Spigot/Paper APIs; never copy/link upstream Java code.
 - Capabilities: `batch`, `chunk_world`, `display`, `inventory_tx`, `network`, `hologram`, `effect`, `custom_entity`, `advancement`, `loot`, `enchantment`.
 - Production recipes: `multitick_scheduler`, `crash_safe_persistence`, `world_uuid_guard`.
+- Bridge parity is incomplete: live server host supports all 11 capability contracts, while `sunrise-sdk-bridge` `ActiveBridgeContext` (`src/host.rs`) currently wires tick, commands, login/join, and stopping/disable only. All optional capability hosts return `None`, `with_world`/`with_player` return `false`/`None`, Folia schedulers return `ScheduleError::Unsupported`, and `MemoryConfigStore` is in-memory. See `docs/SEAM-MAP.md`.
 - Bridge plugin registration is compile-time; no dynamic plugin drop-in loader.

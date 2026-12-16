@@ -77,6 +77,10 @@ impl McpServer {
                 id,
                 json!({"resources": resource_definitions()}),
             )),
+            "resources/templates/list" => Some(ok_response(
+                id,
+                json!({"resourceTemplates": resource_template_definitions()}),
+            )),
             "resources/read" => Some(handle_resources_read(id, &params)),
             "prompts/list" => Some(ok_response(id, json!({"prompts": prompt_definitions()}))),
             "prompts/get" => Some(handle_prompts_get(id, &params)),
@@ -108,7 +112,7 @@ impl McpServer {
             Ok(value) => ok_response(id, tool_success(value, include_structured)),
             Err(ToolError::InvalidParams(message)) => error_response(id, -32602, &message),
             Err(ToolError::Execution(message)) => {
-                ok_response(id, tool_error(&message, include_structured))
+                ok_response(id, tool_error(name, &message, include_structured))
             }
             Err(ToolError::NotFound(message)) => error_response(id, -32002, &message),
         }
@@ -199,6 +203,17 @@ fn resource_definitions() -> Value {
     Value::Array(resources)
 }
 
+fn resource_template_definitions() -> Value {
+    json!([
+        {
+            "uriTemplate": "sunrise://capability/{id}",
+            "name": "sunrise-capability",
+            "description": "JSON metadata, lifecycle contract, and snippet for one capability or recipe id.",
+            "mimeType": "application/json"
+        }
+    ])
+}
+
 fn handle_resources_read(id: Value, params: &Value) -> Value {
     let Some(uri) = params.get("uri").and_then(Value::as_str) else {
         return error_response(id, -32602, "Invalid params: missing resource uri");
@@ -262,6 +277,33 @@ fn prompt_definitions() -> Value {
                     "required": false
                 }
             ]
+        },
+        {
+            "name": "port-java-plugin",
+            "description": "Guided five-step workflow for porting a Java plugin to a Sunrise Rust plugin: audit, scaffold, check, simulate, verify.",
+            "arguments": [
+                {
+                    "name": "path",
+                    "description": "Path to the Java plugin directory to audit (defaults to .).",
+                    "required": false
+                },
+                {
+                    "name": "name",
+                    "description": "Target Rust plugin/crate name (defaults to my-plugin).",
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": "fix-diagnostics",
+            "description": "Guided workflow for diagnosing and fixing check_plugin, sim_plugin, and verify_plugin failures.",
+            "arguments": [
+                {
+                    "name": "path",
+                    "description": "Path to the Sunrise plugin crate directory (defaults to .).",
+                    "required": false
+                }
+            ]
         }
     ])
 }
@@ -281,33 +323,84 @@ fn handle_prompts_get(id: Value, params: &Value) -> Value {
             );
         }
     };
-    if name != "build-plugin" {
-        return error_response(id, -32602, &format!("unknown prompt '{name}'"));
-    }
-    if let Err(ToolError::InvalidParams(message)) =
-        reject_unknown_args("build-plugin", &arguments, &["name", "capabilities"])
-    {
-        return error_response(id, -32602, &message);
-    }
-    let plugin_name = match optional_str(&arguments, "name") {
-        Ok(Some(value)) if !value.trim().is_empty() => value.trim().to_owned(),
-        Ok(_) => "my-plugin".to_owned(),
-        Err(ToolError::InvalidParams(message)) => return error_response(id, -32602, &message),
-        Err(ToolError::Execution(message)) => return error_response(id, -32603, &message),
-        Err(ToolError::NotFound(message)) => return error_response(id, -32002, &message),
+    let (prompt, description) = match name {
+        "build-plugin" => {
+            let outcome = (|| -> Result<(String, String), ToolError> {
+                reject_unknown_args("build-plugin", &arguments, &["name", "capabilities"])?;
+                let plugin_name = prompt_arg(&arguments, "name", "my-plugin")?;
+                let selected = prompt_arg(&arguments, "capabilities", "display,effect")?;
+                let prompt = build_plugin_prompt(&plugin_name, &selected);
+                Ok((
+                    prompt,
+                    format!("Step-by-step build plan for the {plugin_name} Sunrise plugin."),
+                ))
+            })();
+            match outcome {
+                Ok(result) => result,
+                Err(ToolError::InvalidParams(message)) => {
+                    return error_response(id, -32602, &message);
+                }
+                Err(ToolError::Execution(message)) => {
+                    return error_response(id, -32603, &message);
+                }
+                Err(ToolError::NotFound(message)) => {
+                    return error_response(id, -32002, &message);
+                }
+            }
+        }
+        "port-java-plugin" => {
+            let outcome = (|| -> Result<(String, String), ToolError> {
+                reject_unknown_args("port-java-plugin", &arguments, &["path", "name"])?;
+                let java_path = prompt_arg(&arguments, "path", ".")?;
+                let plugin_name = prompt_arg(&arguments, "name", "my-plugin")?;
+                let prompt = port_java_plugin_prompt(&java_path, &plugin_name);
+                Ok((
+                    prompt,
+                    format!("Guided Java-to-Sunrise porting workflow for {java_path}."),
+                ))
+            })();
+            match outcome {
+                Ok(result) => result,
+                Err(ToolError::InvalidParams(message)) => {
+                    return error_response(id, -32602, &message);
+                }
+                Err(ToolError::Execution(message)) => {
+                    return error_response(id, -32603, &message);
+                }
+                Err(ToolError::NotFound(message)) => {
+                    return error_response(id, -32002, &message);
+                }
+            }
+        }
+        "fix-diagnostics" => {
+            let outcome = (|| -> Result<(String, String), ToolError> {
+                reject_unknown_args("fix-diagnostics", &arguments, &["path"])?;
+                let plugin_path = prompt_arg(&arguments, "path", ".")?;
+                let prompt = fix_diagnostics_prompt(&plugin_path);
+                Ok((
+                    prompt,
+                    format!("Guided diagnostics workflow for {plugin_path}."),
+                ))
+            })();
+            match outcome {
+                Ok(result) => result,
+                Err(ToolError::InvalidParams(message)) => {
+                    return error_response(id, -32602, &message);
+                }
+                Err(ToolError::Execution(message)) => {
+                    return error_response(id, -32603, &message);
+                }
+                Err(ToolError::NotFound(message)) => {
+                    return error_response(id, -32002, &message);
+                }
+            }
+        }
+        _ => return error_response(id, -32602, &format!("unknown prompt '{name}'")),
     };
-    let selected = match optional_str(&arguments, "capabilities") {
-        Ok(Some(value)) if !value.trim().is_empty() => value.trim().to_owned(),
-        Ok(_) => "display,effect".to_owned(),
-        Err(ToolError::InvalidParams(message)) => return error_response(id, -32602, &message),
-        Err(ToolError::Execution(message)) => return error_response(id, -32603, &message),
-        Err(ToolError::NotFound(message)) => return error_response(id, -32002, &message),
-    };
-    let prompt = build_plugin_prompt(&plugin_name, &selected);
     ok_response(
         id,
         json!({
-            "description": format!("Step-by-step build plan for the {plugin_name} Sunrise plugin."),
+            "description": description,
             "messages": [
                 {
                     "role": "user",
@@ -321,6 +414,13 @@ fn handle_prompts_get(id: Value, params: &Value) -> Value {
     )
 }
 
+fn prompt_arg(arguments: &Value, key: &str, default: &str) -> Result<String, ToolError> {
+    match optional_str(arguments, key)? {
+        Some(value) if !value.trim().is_empty() => Ok(value.trim().to_owned()),
+        _ => Ok(default.to_owned()),
+    }
+}
+
 fn build_plugin_prompt(plugin_name: &str, selected: &str) -> String {
     format!(
         "Build the Sunrise SDK 8.1.2 plugin `{plugin_name}` with capabilities `{selected}`.\n\
@@ -331,6 +431,28 @@ fn build_plugin_prompt(plugin_name: &str, selected: &str) -> String {
 5. Call `check_plugin` on the plugin path and fix every diagnostic.\n\
 6. Call `sim_plugin` with scripted actions to verify runtime behavior; call `doctor_plugin` if environment or toolchain checks fail.\n\
 7. Call `verify_plugin` and then `pack_smod` to produce the final `.smod` artifact."
+    )
+}
+
+fn port_java_plugin_prompt(java_path: &str, plugin_name: &str) -> String {
+    format!(
+        "Port the Java plugin at `{java_path}` to the Sunrise SDK 8.1.2 plugin `{plugin_name}`.\n\
+1. Call `audit_java_plugin` with `path` = \"{java_path}\" to inspect commands, API usage, blockers, and the migration plan (or read `sunrise://compat` for live_host vs bridge stub status).\n\
+2. Save the audit JSON and call `scaffold_plugin` with `name` = \"{plugin_name}\", `from_audit` = \"<audit.json>\", and an optional `variant` (minimal, standard, or storage) to generate the Rust crate and selected capabilities.\n\
+3. Call `check_plugin` on the generated plugin path (use `run_cargo` = true when cargo is available) and fix every diagnostic.\n\
+4. Implement the ported behavior and verify it with `sim_plugin` scripted actions (or a .sim.toml scenario); use `host` = \"bridge-strict\" to detect reliance on bridge-gap capabilities.\n\
+5. Call `verify_plugin` on the ported crate and resolve every remaining issue before packing with `pack_smod`."
+    )
+}
+
+fn fix_diagnostics_prompt(plugin_path: &str) -> String {
+    format!(
+        "Diagnose and fix the Sunrise SDK plugin at `{plugin_path}`.\n\
+1. Call `check_plugin` on `{plugin_path}` and address every static diagnostic first (manifest, ApiVersion, cdylib crate-type, on_disable cleanup, unsafe usage).\n\
+2. Re-run `check_plugin` with `run_cargo` = true if compiler or clippy diagnostics remain, and fix them against the exact SDK contracts from `lookup_capability` and `sunrise://capability/<id>`.\n\
+3. Call `sim_plugin` (or with `host` = \"bridge-strict\") to reproduce runtime failures, adjust the implementation, and re-run until the summary has no errors.\n\
+4. Call `doctor_plugin` with `path` = \"{plugin_path}\" when toolchain or environment checks are the blocker, and apply the reported remediation.\n\
+5. Call `verify_plugin` on `{plugin_path}` to confirm the final report is clean before packing."
     )
 }
 
@@ -358,6 +480,15 @@ fn tool_definitions() -> Value {
                             "enum": capability_ids
                         },
                         "description": "Optional host capability ids to wire into PluginContext owner minting and on_disable teardown (recipes are lookup-only)."
+                    },
+                    "variant": {
+                        "type": "string",
+                        "enum": ["minimal", "standard", "storage"],
+                        "description": "Scaffold template variant (defaults to standard)."
+                    },
+                    "from_audit": {
+                        "type": "string",
+                        "description": "Path to a Java audit JSON report; derives the plugin name, capabilities, and default variant from the audit."
                     }
                 },
                 "required": ["name"],
@@ -366,13 +497,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "lookup_capability",
-            "description": "Return exact SDK 8.1.2 host trait, ServerContext accessor, PluginContext owner method, cleanup contract, and a 15-line snippet for one host capability or production recipe, or list all 11 capabilities and 3 recipes.",
+            "description": "Return exact SDK 8.1.2 host trait, ServerContext accessor, PluginContext owner method, cleanup contract, and a 15-line snippet for one host capability or production recipe, list all 11 capabilities and 3 recipes, or search capabilities with a query.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "capability": {
                         "type": "string",
                         "description": "Capability or recipe id such as batch, display, effect, or multitick_scheduler; use \"list\" or omit to list all."
+                    },
+                    "search": {
+                        "type": "string",
+                        "description": "Case-insensitive search query matched against capability id, host trait, description, and accessor."
                     }
                 },
                 "additionalProperties": false
@@ -448,6 +583,11 @@ fn tool_definitions() -> Value {
                     "actions": {
                         "type": "string",
                         "description": "Semicolon-separated action script using join <player>, cmd <player> <command>, tick <count>, place <player> <x> <y> <z> <material> [world], break <player> <x> <y> <z> [world], assert_msg <substring>, quit <player> (default: \"join TestPlayer; tick 5; quit TestPlayer\")."
+                    },
+                    "host": {
+                        "type": "string",
+                        "enum": ["live", "bridge-strict"],
+                        "description": "Host mode for the temporary harness (defaults to live; bridge-strict exposes only live host stubs to report bridge gaps)."
                     }
                 },
                 "required": ["path"],
@@ -497,6 +637,15 @@ fn tool_definitions() -> Value {
                 "required": ["path"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "compat_matrix",
+            "description": "Return the truthful compatibility matrix comparing live_server_host support against sunrise-sdk-bridge status for all 11 host capabilities and 3 production recipes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -517,16 +666,51 @@ fn reject_unknown_args(tool: &str, args: &Value, allowed: &[&str]) -> Result<(),
 fn call_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
     match name {
         "scaffold_plugin" => {
-            reject_unknown_args(name, args, &["name", "out", "capabilities"])?;
+            reject_unknown_args(
+                name,
+                args,
+                &["name", "out", "capabilities", "variant", "from_audit"],
+            )?;
             let plugin_name = require_str(args, "name")?;
             let out = optional_str(args, "out")?;
+            let variant = match optional_str(args, "variant")? {
+                Some(raw) => {
+                    Some(scaffold::ScaffoldVariant::parse(raw).map_err(ToolError::InvalidParams)?)
+                }
+                None => None,
+            };
+            let from_audit = optional_str(args, "from_audit")?;
             let selected = parse_capabilities_arg(args)?;
-            let result = scaffold::scaffold_plugin(plugin_name, out.map(Path::new), &selected)
-                .map_err(ToolError::Execution)?;
+            let result = if let Some(audit_path) = from_audit {
+                let output_dir = out.unwrap_or(plugin_name);
+                scaffold::scaffold_from_audit_with_variant(
+                    Path::new(output_dir),
+                    Path::new(audit_path),
+                    variant,
+                )
+                .map_err(ToolError::Execution)?
+            } else {
+                scaffold::scaffold_plugin_with_variant(
+                    plugin_name,
+                    out.map(Path::new),
+                    &selected,
+                    variant.unwrap_or(scaffold::ScaffoldVariant::Standard),
+                )
+                .map_err(ToolError::Execution)?
+            };
             serde_json::to_value(result).map_err(|err| ToolError::Execution(err.to_string()))
         }
         "lookup_capability" => {
-            reject_unknown_args(name, args, &["capability"])?;
+            reject_unknown_args(name, args, &["capability", "search"])?;
+            if let Some(query) = optional_str(args, "search")? {
+                if query.trim().is_empty() {
+                    return Err(ToolError::InvalidParams(
+                        "argument `search` must not be empty".to_owned(),
+                    ));
+                }
+                let matches = capabilities::search_capabilities(query);
+                return Ok(json!({ "query": query, "matches": matches }));
+            }
             let requested = optional_str(args, "capability")?.unwrap_or("list");
             if requested == "list" {
                 let summaries: Vec<Value> = capabilities::all()
@@ -578,11 +762,19 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
             serde_json::to_value(result).map_err(|err| ToolError::Execution(err.to_string()))
         }
         "sim_plugin" => {
-            reject_unknown_args(name, args, &["path", "scenario", "plugin_type", "actions"])?;
+            reject_unknown_args(
+                name,
+                args,
+                &["path", "scenario", "plugin_type", "actions", "host"],
+            )?;
             let path = require_str(args, "path")?;
             let scenario = optional_str(args, "scenario")?;
             let plugin_type = optional_str(args, "plugin_type")?;
             let actions = optional_str(args, "actions")?;
+            let host = match optional_str(args, "host")? {
+                Some(raw) => Some(sim::SimHostMode::parse(raw).map_err(ToolError::InvalidParams)?),
+                None => None,
+            };
             let result = if let Some(scenario) = scenario {
                 if plugin_type.is_some() || actions.is_some() {
                     return Err(ToolError::InvalidParams(
@@ -590,7 +782,19 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
                             .to_owned(),
                     ));
                 }
+                if host.is_some() {
+                    return Err(ToolError::InvalidParams(
+                        "Invalid params: `scenario` cannot be combined with `host`".to_owned(),
+                    ));
+                }
                 sim::run_sim_scenario(Path::new(path), Path::new(scenario))
+            } else if let Some(host_mode) = host {
+                sim::sim_plugin_with_host(
+                    Path::new(path),
+                    plugin_type,
+                    actions.unwrap_or("join TestPlayer; tick 5; quit TestPlayer"),
+                    host_mode,
+                )
             } else {
                 sim::sim_plugin(Path::new(path), plugin_type, actions)
             }
@@ -616,6 +820,10 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, ToolError> {
             let report = crate::java_audit::audit_java_plugin(Path::new(path))
                 .map_err(ToolError::Execution)?;
             serde_json::to_value(report).map_err(|err| ToolError::Execution(err.to_string()))
+        }
+        "compat_matrix" => {
+            reject_unknown_args(name, args, &[])?;
+            Ok(capabilities::compat_matrix())
         }
         _ => Err(ToolError::InvalidParams(format!("unknown tool '{name}'"))),
     }
@@ -699,7 +907,34 @@ fn error_response(id: Value, code: i32, message: &str) -> Value {
     })
 }
 
-fn tool_success(value: Value, include_structured: bool) -> Value {
+const MAX_MCP_OUTPUT_BYTES: usize = 32 * 1024;
+
+fn truncate_output_fields(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, entry) in map.iter_mut() {
+                if (key.as_str() == "stdout" || key.as_str() == "stderr") && entry.is_string() {
+                    let text = entry.as_str().unwrap_or_default();
+                    let truncated = check::truncate_output(text, MAX_MCP_OUTPUT_BYTES);
+                    if truncated != text {
+                        *entry = Value::String(truncated);
+                    }
+                    continue;
+                }
+                truncate_output_fields(entry);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                truncate_output_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn tool_success(mut value: Value, include_structured: bool) -> Value {
+    truncate_output_fields(&mut value);
     let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
     let mut result = json!({
         "content": [
@@ -716,18 +951,27 @@ fn tool_success(value: Value, include_structured: bool) -> Value {
     result
 }
 
-fn tool_error(message: &str, include_structured: bool) -> Value {
+fn tool_error(tool: &str, message: &str, include_structured: bool) -> Value {
+    let payload = json!({
+        "code": "execution_failed",
+        "stage": tool,
+        "message": message,
+        "hint": format!(
+            "Verify the arguments and target path for `{tool}` and retry; call doctor_plugin if the toolchain looks misconfigured."
+        )
+    });
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
     let mut result = json!({
         "content": [
             {
                 "type": "text",
-                "text": message
+                "text": text
             }
         ],
         "isError": true
     });
     if include_structured {
-        result["structuredContent"] = json!({ "error": message });
+        result["structuredContent"] = payload;
     }
     result
 }
@@ -841,7 +1085,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_all_eight_tools_with_object_schemas() {
+    fn tools_list_exposes_all_nine_tools_with_object_schemas() {
         let response = request(json!({
             "jsonrpc": "2.0",
             "id": "list-1",
@@ -853,7 +1097,7 @@ mod tests {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|tool| tool["name"].as_str())
@@ -867,6 +1111,7 @@ mod tests {
             "doctor_plugin",
             "verify_plugin",
             "audit_java_plugin",
+            "compat_matrix",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
@@ -889,6 +1134,20 @@ mod tests {
             .unwrap_or_else(|| panic!("verify_plugin tool must exist"));
         assert!(verify_tool["inputSchema"]["properties"]["path"].is_object());
         assert_eq!(verify_tool["inputSchema"]["required"], json!(["path"]));
+        let scaffold_tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "scaffold_plugin")
+            .cloned()
+            .unwrap_or_else(|| panic!("scaffold_plugin tool must exist"));
+        let scaffold_properties = &scaffold_tool["inputSchema"]["properties"];
+        assert!(scaffold_properties["variant"].is_object());
+        assert!(scaffold_properties["from_audit"].is_object());
+        let lookup_tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "lookup_capability")
+            .cloned()
+            .unwrap_or_else(|| panic!("lookup_capability tool must exist"));
+        assert!(lookup_tool["inputSchema"]["properties"]["search"].is_object());
         let sim_tool = tools
             .iter()
             .find(|tool| tool["name"] == "sim_plugin")
@@ -899,7 +1158,15 @@ mod tests {
         assert!(properties["scenario"].is_object());
         assert!(properties["plugin_type"].is_object());
         assert!(properties["actions"].is_object());
+        assert!(properties["host"].is_object());
         assert_eq!(sim_tool["inputSchema"]["required"], json!(["path"]));
+        let compat_tool = tools
+            .iter()
+            .find(|tool| tool["name"] == "compat_matrix")
+            .cloned()
+            .unwrap_or_else(|| panic!("compat_matrix tool must exist"));
+        assert!(compat_tool["inputSchema"].get("required").is_none());
+        assert_eq!(compat_tool["inputSchema"]["additionalProperties"], false);
         let audit_tool = tools
             .iter()
             .find(|tool| tool["name"] == "audit_java_plugin")
@@ -1198,7 +1465,13 @@ mod tests {
             .find(|row| row["id"] == "multitick_scheduler")
             .cloned()
             .unwrap_or_else(|| panic!("recipe row missing"));
-        assert_eq!(recipe["sunrise_sdk_bridge"], "supported");
+        assert_eq!(recipe["sunrise_sdk_bridge"], "bridge-gap");
+        let persistence = rows
+            .iter()
+            .find(|row| row["id"] == "crash_safe_persistence")
+            .cloned()
+            .unwrap_or_else(|| panic!("persistence row missing"));
+        assert_eq!(persistence["sunrise_sdk_bridge"], "partial");
     }
 
     #[test]
@@ -1238,7 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn prompts_list_advertises_build_plugin_prompt() {
+    fn prompts_list_advertises_all_prompts() {
         let response = request(json!({
             "jsonrpc": "2.0",
             "id": 24,
@@ -1249,12 +1522,20 @@ mod tests {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        assert_eq!(prompts.len(), 1);
-        assert_eq!(prompts[0]["name"], "build-plugin");
-        let arguments = prompts[0]["arguments"]
-            .as_array()
+        assert_eq!(prompts.len(), 3);
+        let names: Vec<&str> = prompts
+            .iter()
+            .filter_map(|prompt| prompt["name"].as_str())
+            .collect();
+        for expected in ["build-plugin", "port-java-plugin", "fix-diagnostics"] {
+            assert!(names.contains(&expected), "missing prompt {expected}");
+        }
+        let build = prompts
+            .iter()
+            .find(|prompt| prompt["name"] == "build-plugin")
             .cloned()
-            .unwrap_or_default();
+            .unwrap_or_else(|| panic!("build-plugin prompt missing"));
+        let arguments = build["arguments"].as_array().cloned().unwrap_or_default();
         let argument_names: Vec<&str> = arguments
             .iter()
             .filter_map(|argument| argument["name"].as_str())
@@ -1307,5 +1588,244 @@ mod tests {
             .unwrap_or_else(|| panic!("invalid params response"));
             assert_eq!(response["error"]["code"], -32602, "tool {tool}");
         }
+    }
+
+    #[test]
+    fn tools_call_lookup_capability_supports_search() {
+        let response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "lookup_capability",
+                "arguments": {"search": "DISPLAY"}
+            }
+        }))
+        .unwrap_or_else(|| panic!("tools/call must respond"));
+        assert_eq!(response["result"]["isError"], false);
+        let search = response["result"]["structuredContent"].clone();
+        assert_eq!(search["query"], "DISPLAY");
+        let matches = search["matches"].as_array().cloned().unwrap_or_default();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["id"], "display");
+
+        let empty = request(json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "lookup_capability",
+                "arguments": {"search": "   "}
+            }
+        }))
+        .unwrap_or_else(|| panic!("invalid params response"));
+        assert_eq!(empty["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn tools_call_compat_matrix_reports_truthful_bridge_statuses() {
+        let response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": {"name": "compat_matrix", "arguments": {}}
+        }))
+        .unwrap_or_else(|| panic!("tools/call must respond"));
+        assert_eq!(response["result"]["isError"], false);
+        let rows = response["result"]["structuredContent"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(rows.len(), 14);
+        for row in &rows {
+            let id = row["id"].as_str().unwrap_or_default();
+            if id == "crash_safe_persistence" || id == "world_uuid_guard" {
+                assert_eq!(row["sunrise_sdk_bridge"], "partial", "id {id}");
+            } else {
+                assert_eq!(row["sunrise_sdk_bridge"], "bridge-gap", "id {id}");
+            }
+            assert_eq!(row["live_server_host"], "supported", "id {id}");
+        }
+    }
+
+    #[test]
+    fn resources_templates_list_advertises_capability_template() {
+        let response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 33,
+            "method": "resources/templates/list"
+        }))
+        .unwrap_or_else(|| panic!("resources/templates/list must respond"));
+        let templates = response["result"]["resourceTemplates"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0]["uriTemplate"], "sunrise://capability/{id}");
+        assert_eq!(templates[0]["mimeType"], "application/json");
+    }
+
+    #[test]
+    fn prompts_get_port_java_and_fix_diagnostics_return_workflows() {
+        let port = request(json!({
+            "jsonrpc": "2.0",
+            "id": 34,
+            "method": "prompts/get",
+            "params": {
+                "name": "port-java-plugin",
+                "arguments": {"path": "/tmp/JavaPlugin", "name": "ported"}
+            }
+        }))
+        .unwrap_or_else(|| panic!("prompts/get must respond"));
+        let text = port["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("/tmp/JavaPlugin"));
+        assert!(text.contains("ported"));
+        for tool in [
+            "audit_java_plugin",
+            "scaffold_plugin",
+            "check_plugin",
+            "sim_plugin",
+            "verify_plugin",
+        ] {
+            assert!(text.contains(tool), "missing {tool} in prompt");
+        }
+        assert!(text.find("audit_java_plugin") < text.find("scaffold_plugin"));
+        assert!(text.find("scaffold_plugin") < text.find("check_plugin"));
+        assert!(text.find("check_plugin") < text.find("sim_plugin"));
+        assert!(text.find("sim_plugin") < text.find("verify_plugin"));
+
+        let fix = request(json!({
+            "jsonrpc": "2.0",
+            "id": 35,
+            "method": "prompts/get",
+            "params": {
+                "name": "fix-diagnostics",
+                "arguments": {"path": "/tmp/demo"}
+            }
+        }))
+        .unwrap_or_else(|| panic!("prompts/get must respond"));
+        let text = fix["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("/tmp/demo"));
+        assert!(text.contains("check_plugin"));
+        assert!(text.contains("doctor_plugin"));
+        assert!(text.contains("verify_plugin"));
+    }
+
+    #[test]
+    fn tools_call_execution_errors_return_structured_payload() {
+        let response = request(json!({
+            "jsonrpc": "2.0",
+            "id": 36,
+            "method": "tools/call",
+            "params": {
+                "name": "sim_plugin",
+                "arguments": {"path": "/definitely/missing"}
+            }
+        }))
+        .unwrap_or_else(|| panic!("execution error response"));
+        assert_eq!(response["result"]["isError"], true);
+        let structured = &response["result"]["structuredContent"];
+        assert_eq!(structured["code"], "execution_failed");
+        assert_eq!(structured["stage"], "sim_plugin");
+        assert!(
+            structured["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("does not exist")
+        );
+        assert!(
+            structured["hint"]
+                .as_str()
+                .is_some_and(|hint| !hint.is_empty())
+        );
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        let parsed: Value =
+            serde_json::from_str(text).unwrap_or_else(|err| panic!("invalid error JSON: {err}"));
+        assert_eq!(parsed, *structured);
+    }
+
+    #[test]
+    fn tools_call_sim_plugin_validates_host_mode() {
+        let bad_host = request(json!({
+            "jsonrpc": "2.0",
+            "id": 37,
+            "method": "tools/call",
+            "params": {
+                "name": "sim_plugin",
+                "arguments": {"path": "/definitely/missing", "host": "staging"}
+            }
+        }))
+        .unwrap_or_else(|| panic!("invalid params response"));
+        assert_eq!(bad_host["error"]["code"], -32602);
+
+        let conflict = request(json!({
+            "jsonrpc": "2.0",
+            "id": 38,
+            "method": "tools/call",
+            "params": {
+                "name": "sim_plugin",
+                "arguments": {
+                    "path": "/definitely/missing",
+                    "scenario": "/tmp/demo.sim.toml",
+                    "host": "bridge-strict"
+                }
+            }
+        }))
+        .unwrap_or_else(|| panic!("invalid params response"));
+        assert_eq!(conflict["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn tools_call_scaffold_plugin_validates_variant_and_from_audit() {
+        let bad_variant = request(json!({
+            "jsonrpc": "2.0",
+            "id": 39,
+            "method": "tools/call",
+            "params": {
+                "name": "scaffold_plugin",
+                "arguments": {"name": "demo", "variant": "enterprise"}
+            }
+        }))
+        .unwrap_or_else(|| panic!("invalid params response"));
+        assert_eq!(bad_variant["error"]["code"], -32602);
+
+        let missing_audit = request(json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": {
+                "name": "scaffold_plugin",
+                "arguments": {
+                    "name": "demo",
+                    "out": "/tmp/never-created-demo",
+                    "from_audit": "/definitely/missing-audit.json"
+                }
+            }
+        }))
+        .unwrap_or_else(|| panic!("execution error response"));
+        assert_eq!(missing_audit["result"]["isError"], true);
+        assert_eq!(
+            missing_audit["result"]["structuredContent"]["stage"],
+            "scaffold_plugin"
+        );
+    }
+
+    #[test]
+    fn tool_success_truncates_stdout_and_stderr_fields() {
+        let big = "x".repeat(MAX_MCP_OUTPUT_BYTES + 100);
+        let value = json!({"nested": {"stdout": big, "stderr": "ok"}});
+        let result = tool_success(value, true);
+        let stdout = result["structuredContent"]["nested"]["stdout"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(stdout.len() < MAX_MCP_OUTPUT_BYTES + 100);
+        assert!(stdout.contains("truncated"));
+        assert_eq!(result["structuredContent"]["nested"]["stderr"], "ok");
     }
 }

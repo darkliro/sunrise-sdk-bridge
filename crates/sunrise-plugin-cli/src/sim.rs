@@ -8,16 +8,48 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_ACTIONS: &str = "join TestPlayer; tick 5; quit TestPlayer";
+const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const OUTPUT_MARKER: &str = "__SUNRISE_SIM__";
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimHostMode {
+    Live,
+    BridgeStrict,
+}
+
+impl SimHostMode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim() {
+            "live" => Ok(Self::Live),
+            "bridge-strict" => Ok(Self::BridgeStrict),
+            other => Err(format!(
+                "invalid sim host mode '{other}'; expected 'live' or 'bridge-strict'"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Join(String),
     Command {
         player: String,
         command: String,
+    },
+    ConsoleCommand(String),
+    Op(String),
+    Perm {
+        player: String,
+        permission: String,
+    },
+    Teleport {
+        player: String,
+        x: f64,
+        y: f64,
+        z: f64,
+        world: String,
     },
     Place {
         player: String,
@@ -34,8 +66,18 @@ pub enum Action {
         z: i32,
         world: String,
     },
+    AssertBlock {
+        x: i32,
+        y: i32,
+        z: i32,
+        material: String,
+        world: String,
+    },
     Tick(u64),
+    Reload,
+    CrashRestart,
     AssertMessage(String),
+    AssertNoMessage(String),
     Quit(String),
 }
 
@@ -56,12 +98,17 @@ pub struct SimResult {
     pub ticks_advanced: u64,
     pub command_results: Vec<CommandOutcome>,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub bridge_strict_mode: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimScenario {
     pub plugin_type: Option<String>,
     pub actions: Vec<String>,
+    pub host: Option<String>,
+    pub timeout_secs: Option<u64>,
 }
 
 pub fn parse_sim_scenario(content: &str) -> Result<SimScenario, String> {
@@ -77,6 +124,12 @@ pub fn parse_sim_scenario(content: &str) -> Result<SimScenario, String> {
     {
         return Err("sim scenario actions must not be empty".to_owned());
     }
+    if let Some(host) = scenario.host.as_deref() {
+        SimHostMode::parse(host)?;
+    }
+    if scenario.timeout_secs == Some(0) {
+        return Err("sim scenario timeout_secs must be greater than 0".to_owned());
+    }
     Ok(scenario)
 }
 
@@ -85,7 +138,18 @@ pub fn run_sim_scenario(plugin_dir: &Path, scenario_path: &Path) -> Result<SimRe
         .map_err(|err| format!("failed to read {}: {err}", scenario_path.display()))?;
     let scenario = parse_sim_scenario(&content)?;
     let script = scenario.actions.join("; ");
-    sim_plugin(plugin_dir, scenario.plugin_type.as_deref(), Some(&script))
+    let host_mode = match scenario.host.as_deref() {
+        Some(host) => SimHostMode::parse(host)?,
+        None => SimHostMode::Live,
+    };
+    let timeout_secs = scenario.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
+    sim_plugin_with_options(
+        plugin_dir,
+        scenario.plugin_type.as_deref(),
+        Some(&script),
+        host_mode,
+        timeout_secs,
+    )
 }
 
 struct TempDir {
@@ -120,6 +184,40 @@ pub fn sim_plugin(
     plugin_type: Option<&str>,
     actions: Option<&str>,
 ) -> Result<SimResult, String> {
+    sim_plugin_with_options(
+        plugin_dir,
+        plugin_type,
+        actions,
+        SimHostMode::Live,
+        DEFAULT_TIMEOUT_SECS,
+    )
+}
+
+pub fn sim_plugin_with_host(
+    plugin_dir: &Path,
+    plugin_type: Option<&str>,
+    actions_str: &str,
+    host_mode: SimHostMode,
+) -> Result<SimResult, String> {
+    sim_plugin_with_options(
+        plugin_dir,
+        plugin_type,
+        Some(actions_str),
+        host_mode,
+        DEFAULT_TIMEOUT_SECS,
+    )
+}
+
+fn sim_plugin_with_options(
+    plugin_dir: &Path,
+    plugin_type: Option<&str>,
+    actions: Option<&str>,
+    host_mode: SimHostMode,
+    timeout_secs: u64,
+) -> Result<SimResult, String> {
+    if timeout_secs == 0 {
+        return Err("sim timeout_secs must be greater than 0".to_owned());
+    }
     if !plugin_dir.is_dir() {
         return Err(format!(
             "plugin directory {} does not exist",
@@ -150,13 +248,13 @@ pub fn sim_plugin(
     fs::create_dir_all(harness.path().join("src"))
         .map_err(|err| format!("failed to create harness src: {err}"))?;
     let cargo = render_harness_cargo_toml(&crate_name, &crate_ident, &plugin_dir, &sdk_dependency);
-    let main_rs = render_harness_main(&crate_ident, &struct_name, &parsed);
+    let main_rs = render_harness_main_with_host(&crate_ident, &struct_name, &parsed, host_mode);
     fs::write(harness.path().join("Cargo.toml"), cargo)
         .map_err(|err| format!("failed to write harness Cargo.toml: {err}"))?;
     fs::write(harness.path().join("src").join("main.rs"), main_rs)
         .map_err(|err| format!("failed to write harness main.rs: {err}"))?;
 
-    let output = run_harness(harness.path(), &plugin_dir)?;
+    let output = run_harness(harness.path(), &plugin_dir, timeout_secs)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let json_line = stdout
         .lines()
@@ -169,24 +267,64 @@ pub fn sim_plugin(
                 stderr.trim()
             )
         })?;
-    serde_json::from_str::<SimResult>(json_line)
-        .map_err(|err| format!("failed to parse sim harness output: {err}"))
+    let mut result = serde_json::from_str::<SimResult>(json_line)
+        .map_err(|err| format!("failed to parse sim harness output: {err}"))?;
+    result.bridge_strict_mode = matches!(host_mode, SimHostMode::BridgeStrict);
+    Ok(result)
 }
 
-fn run_harness(harness_dir: &Path, plugin_dir: &Path) -> Result<std::process::Output, String> {
+fn run_harness(
+    harness_dir: &Path,
+    plugin_dir: &Path,
+    timeout_secs: u64,
+) -> Result<std::process::Output, String> {
+    let stdout_path = harness_dir.join("harness.stdout");
+    let stderr_path = harness_dir.join("harness.stderr");
+    let stdout_file = fs::File::create(&stdout_path)
+        .map_err(|err| format!("failed to create {}: {err}", stdout_path.display()))?;
+    let stderr_file = fs::File::create(&stderr_path)
+        .map_err(|err| format!("failed to create {}: {err}", stderr_path.display()))?;
     let mut command = Command::new("cargo");
     command
         .current_dir(harness_dir)
         .arg("run")
         .arg("--quiet")
         .arg("--manifest-path")
-        .arg(harness_dir.join("Cargo.toml"));
+        .arg(harness_dir.join("Cargo.toml"))
+        .stdout(std::process::Stdio::from(stdout_file))
+        .stderr(std::process::Stdio::from(stderr_file));
     if std::env::var_os("CARGO_TARGET_DIR").is_none() {
         command.env("CARGO_TARGET_DIR", plugin_dir.join("target"));
     }
-    let output = command
-        .output()
+    let mut child = command
+        .spawn()
         .map_err(|err| format!("failed to run cargo for sim harness: {err}"))?;
+    let timeout = std::time::Duration::from_secs(timeout_secs);
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("sim harness timed out after {timeout_secs}s"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                return Err(format!("failed to wait for sim harness: {err}"));
+            }
+        }
+    };
+    let stdout = fs::read(&stdout_path).unwrap_or_default();
+    let stderr = fs::read(&stderr_path).unwrap_or_default();
+    let output = std::process::Output {
+        status,
+        stdout,
+        stderr,
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -238,6 +376,49 @@ pub fn parse_actions(script: &str) -> Result<Vec<Action>, String> {
                     command: command.to_owned(),
                 });
             }
+            "console_cmd" => {
+                if rest.is_empty() {
+                    return Err(format!(
+                        "console_cmd action requires `<command>`: '{statement}'"
+                    ));
+                }
+                actions.push(Action::ConsoleCommand(rest.to_owned()));
+            }
+            "op" => {
+                let player = single_token(rest, statement)?;
+                actions.push(Action::Op(player.to_owned()));
+            }
+            "perm" => {
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() != 2 {
+                    return Err(format!(
+                        "perm action requires `<player> <permission>`: '{statement}'"
+                    ));
+                }
+                actions.push(Action::Perm {
+                    player: tokens[0].to_owned(),
+                    permission: tokens[1].to_owned(),
+                });
+            }
+            "tp" => {
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() != 4 && tokens.len() != 5 {
+                    return Err(format!(
+                        "tp action requires `<player> <x> <y> <z> [world]`: '{statement}'"
+                    ));
+                }
+                let x = parse_decimal(tokens[1], statement)?;
+                let y = parse_decimal(tokens[2], statement)?;
+                let z = parse_decimal(tokens[3], statement)?;
+                let world = tokens.get(4).copied().unwrap_or("world");
+                actions.push(Action::Teleport {
+                    player: tokens[0].to_owned(),
+                    x,
+                    y,
+                    z,
+                    world: world.to_owned(),
+                });
+            }
             "place" => {
                 let tokens: Vec<&str> = rest.split_whitespace().collect();
                 if tokens.len() != 5 && tokens.len() != 6 {
@@ -277,6 +458,39 @@ pub fn parse_actions(script: &str) -> Result<Vec<Action>, String> {
                     world: world.to_owned(),
                 });
             }
+            "assert_block" => {
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() != 4 && tokens.len() != 5 {
+                    return Err(format!(
+                        "assert_block action requires `<x> <y> <z> <material> [world]`: '{statement}'"
+                    ));
+                }
+                let x = parse_coordinate(tokens[0], statement)?;
+                let y = parse_coordinate(tokens[1], statement)?;
+                let z = parse_coordinate(tokens[2], statement)?;
+                let world = tokens.get(4).copied().unwrap_or("world");
+                actions.push(Action::AssertBlock {
+                    x,
+                    y,
+                    z,
+                    material: tokens[3].to_owned(),
+                    world: world.to_owned(),
+                });
+            }
+            "reload" => {
+                if !rest.is_empty() {
+                    return Err(format!("reload action takes no arguments: '{statement}'"));
+                }
+                actions.push(Action::Reload);
+            }
+            "crash_restart" => {
+                if !rest.is_empty() {
+                    return Err(format!(
+                        "crash_restart action takes no arguments: '{statement}'"
+                    ));
+                }
+                actions.push(Action::CrashRestart);
+            }
             "assert_msg" => {
                 if rest.is_empty() {
                     return Err(format!(
@@ -284,6 +498,14 @@ pub fn parse_actions(script: &str) -> Result<Vec<Action>, String> {
                     ));
                 }
                 actions.push(Action::AssertMessage(rest.to_owned()));
+            }
+            "assert_no_msg" => {
+                if rest.is_empty() {
+                    return Err(format!(
+                        "assert_no_msg action requires `<substring>`: '{statement}'"
+                    ));
+                }
+                actions.push(Action::AssertNoMessage(rest.to_owned()));
             }
             other => {
                 return Err(format!("unknown action keyword '{other}' in '{statement}'"));
@@ -313,6 +535,18 @@ fn parse_coordinate(token: &str, statement: &str) -> Result<i32, String> {
     token
         .parse::<i32>()
         .map_err(|_| format!("invalid coordinate '{token}' in action '{statement}'"))
+}
+
+fn parse_decimal(token: &str, statement: &str) -> Result<f64, String> {
+    let value = token
+        .parse::<f64>()
+        .map_err(|_| format!("invalid coordinate '{token}' in action '{statement}'"))?;
+    if !value.is_finite() {
+        return Err(format!(
+            "invalid coordinate '{token}' in action '{statement}'"
+        ));
+    }
+    Ok(value)
 }
 
 pub fn detect_plugin_struct(plugin_dir: &Path) -> Result<String, String> {
@@ -521,12 +755,32 @@ fn escape_toml_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+#[cfg(test)]
 pub fn render_harness_main(crate_ident: &str, struct_name: &str, actions: &[Action]) -> String {
+    render_harness_main_with_host(crate_ident, struct_name, actions, SimHostMode::Live)
+}
+
+pub fn render_harness_main_with_host(
+    crate_ident: &str,
+    struct_name: &str,
+    actions: &[Action],
+    host_mode: SimHostMode,
+) -> String {
     let mut actions_src = String::new();
     for action in actions {
         let (kind, first, second) = match action {
             Action::Join(player) => ("join", player.clone(), String::new()),
             Action::Command { player, command } => ("cmd", player.clone(), command.clone()),
+            Action::ConsoleCommand(command) => ("console_cmd", command.clone(), String::new()),
+            Action::Op(player) => ("op", player.clone(), String::new()),
+            Action::Perm { player, permission } => ("perm", player.clone(), permission.clone()),
+            Action::Teleport {
+                player,
+                x,
+                y,
+                z,
+                world,
+            } => ("tp", player.clone(), format!("{x} {y} {z} {world}")),
             Action::Place {
                 player,
                 x,
@@ -546,8 +800,24 @@ pub fn render_harness_main(crate_ident: &str, struct_name: &str, actions: &[Acti
                 z,
                 world,
             } => ("break", player.clone(), format!("{x} {y} {z} {world}")),
+            Action::AssertBlock {
+                x,
+                y,
+                z,
+                material,
+                world,
+            } => (
+                "assert_block",
+                String::new(),
+                format!("{x} {y} {z} {material} {world}"),
+            ),
             Action::Tick(count) => ("tick", count.to_string(), String::new()),
+            Action::Reload => ("reload", String::new(), String::new()),
+            Action::CrashRestart => ("crash_restart", String::new(), String::new()),
             Action::AssertMessage(substring) => ("assert_msg", substring.clone(), String::new()),
+            Action::AssertNoMessage(substring) => {
+                ("assert_no_msg", substring.clone(), String::new())
+            }
             Action::Quit(player) => ("quit", player.clone(), String::new()),
         };
         actions_src.push_str("    (");
@@ -558,11 +828,13 @@ pub fn render_harness_main(crate_ident: &str, struct_name: &str, actions: &[Acti
         actions_src.push_str(&rust_string_literal(&second));
         actions_src.push_str("),\n");
     }
+    let strict = matches!(host_mode, SimHostMode::BridgeStrict);
     HARNESS_TEMPLATE
         .replace("__CRATE__", crate_ident)
         .replace("__STRUCT__", struct_name)
         .replace("__ACTIONS__", &actions_src)
         .replace("__OUTPUT_MARKER__", OUTPUT_MARKER)
+        .replace("__BRIDGE_STRICT__", if strict { "true" } else { "false" })
 }
 
 fn rust_string_literal(value: &str) -> String {
@@ -586,12 +858,146 @@ fn rust_string_literal(value: &str) -> String {
 const HARNESS_TEMPLATE: &str = r#"#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use sunrise_plugin_sdk::prelude::*;
 use __CRATE__::__STRUCT__;
 
+const BRIDGE_STRICT: bool = __BRIDGE_STRICT__;
+
 const ACTIONS: &[(&str, &str, &str)] = &[
 __ACTIONS__];
+
+#[derive(Clone, Default)]
+struct SimPermissionProvider {
+    overrides: Arc<Mutex<BTreeMap<(PlayerId, String), bool>>>,
+}
+
+impl SimPermissionProvider {
+    fn grant(&self, player: PlayerId, node: &str) {
+        let mut overrides = self
+            .overrides
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        overrides.insert((player, node.to_owned()), true);
+    }
+}
+
+impl PermissionProvider for SimPermissionProvider {
+    fn check_permission(&self, player: PlayerId, node: &str) -> Tristate {
+        let overrides = self
+            .overrides
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match overrides.get(&(player, node.to_owned())) {
+            Some(true) => Tristate::True,
+            Some(false) => Tristate::False,
+            None => Tristate::True,
+        }
+    }
+}
+
+fn record_capability_gap(gaps: &mut Vec<String>, name: &str, present: bool) {
+    if present {
+        gaps.push(format!(
+            "bridge-strict: host exposes optional capability '{name}' but sunrise-sdk-bridge ActiveBridgeContext returns None"
+        ));
+    }
+}
+
+fn bridge_strict_capability_gaps(host: &mut LiveServerHost) -> Vec<String> {
+    let mut gaps = Vec::new();
+    record_capability_gap(
+        &mut gaps,
+        "batch",
+        ServerContext::batch_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "chunk_world",
+        ServerContext::chunk_world_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "display",
+        ServerContext::display_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "inventory_tx",
+        ServerContext::inventory_tx_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "network",
+        ServerContext::network_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "custom_entity",
+        ServerContext::custom_entity_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "effect",
+        ServerContext::effect_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "hologram",
+        ServerContext::hologram_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "advancement",
+        ServerContext::advancement_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "loot",
+        ServerContext::loot_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "enchantment",
+        ServerContext::enchantment_host(host).is_some(),
+    );
+    gaps
+}
+
+fn dispatch_command(
+    host: &mut LiveServerHost,
+    actor: &CommandActor,
+    player_label: &str,
+    command: &str,
+    errors: &mut Vec<String>,
+    captured_messages: &mut Vec<String>,
+    command_results: &mut Vec<String>,
+) {
+    let mut sink = VecMessageSink::new();
+    let mut dispatcher = std::mem::take(host.commands_mut());
+    let outcome = dispatcher.dispatch(actor, host, command, &mut sink);
+    *host.commands_mut() = dispatcher;
+    let (ok, result) = match outcome {
+        Ok(CommandResult::Ok(message)) => (true, message.unwrap_or_else(|| "ok".to_owned())),
+        Ok(CommandResult::Denied(message)) => (false, format!("denied: {message}")),
+        Ok(CommandResult::Usage(message)) => (false, format!("usage: {message}")),
+        Ok(CommandResult::Error(message)) => (false, format!("error: {message}")),
+        Ok(_) => (false, "error: unexpected command result".to_owned()),
+        Err(err) => {
+            errors.push(format!("cmd '{command}' failed: {err}"));
+            (false, err.to_string())
+        }
+    };
+    if !ok {
+        errors.push(format!(
+            "cmd '{command}' for '{player_label}' failed: {result}"
+        ));
+    }
+    let messages: Vec<String> = sink.messages().to_vec();
+    captured_messages.extend(messages.iter().cloned());
+    command_results.push(command_entry(player_label, command, ok, &result, &messages));
+}
 
 fn json_escape(value: &str) -> String {
     let mut out = String::new();
@@ -653,6 +1059,42 @@ fn parse_break_args(second: &str) -> Result<(BlockPos, String), String> {
         parse_coord("break", "z", z)?,
     );
     Ok((pos, (*world).to_owned()))
+}
+
+fn parse_decimal(kind: &str, axis: &str, token: &str) -> Result<f64, String> {
+    let value = token
+        .parse::<f64>()
+        .map_err(|_| format!("invalid {kind} {axis} coordinate '{token}'"))?;
+    if !value.is_finite() {
+        return Err(format!("invalid {kind} {axis} coordinate '{token}'"));
+    }
+    Ok(value)
+}
+
+fn parse_tp_args(second: &str) -> Result<(f64, f64, f64, String), String> {
+    let parts: Vec<&str> = second.split_whitespace().collect();
+    let [x, y, z, world] = parts.as_slice() else {
+        return Err(format!("malformed tp action '{second}'"));
+    };
+    Ok((
+        parse_decimal("tp", "x", x)?,
+        parse_decimal("tp", "y", y)?,
+        parse_decimal("tp", "z", z)?,
+        (*world).to_owned(),
+    ))
+}
+
+fn parse_assert_block_args(second: &str) -> Result<(BlockPos, String, String), String> {
+    let parts: Vec<&str> = second.split_whitespace().collect();
+    let [x, y, z, material, world] = parts.as_slice() else {
+        return Err(format!("malformed assert_block action '{second}'"));
+    };
+    let pos = BlockPos::new(
+        parse_coord("assert_block", "x", x)?,
+        parse_coord("assert_block", "y", y)?,
+        parse_coord("assert_block", "z", z)?,
+    );
+    Ok((pos, (*material).to_owned(), (*world).to_owned()))
 }
 
 fn ensure_world(host: &mut LiveServerHost, name: &str) -> Result<WorldId, String> {
@@ -724,13 +1166,14 @@ fn print_summary(
     ticks_advanced: u64,
     command_results: &[String],
     errors: &[String],
+    bridge_strict_mode: bool,
 ) {
     let rendered_errors: Vec<String> = errors
         .iter()
         .map(|error| format!("\"{}\"", json_escape(error)))
         .collect();
     println!(
-        "__OUTPUT_MARKER__{{\"enabled\":{enabled},\"disabled\":{disabled},\"actions_executed\":{actions_executed},\"ticks_advanced\":{ticks_advanced},\"command_results\":[{}],\"errors\":[{}]}}",
+        "__OUTPUT_MARKER__{{\"enabled\":{enabled},\"disabled\":{disabled},\"actions_executed\":{actions_executed},\"ticks_advanced\":{ticks_advanced},\"command_results\":[{}],\"errors\":[{}],\"bridge_strict_mode\":{bridge_strict_mode}}}",
         command_results.join(","),
         rendered_errors.join(",")
     );
@@ -745,10 +1188,20 @@ fn main() {
     let mut captured_messages: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
+    let data_dir = std::env::current_dir()
+        .map(|dir| dir.join("sim-data"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("sim-data"));
+    if let Err(err) = std::fs::create_dir_all(&data_dir) {
+        errors.push(format!("failed to create sim data directory: {err}"));
+    }
     let mut host = LiveServerHost::new();
+    host.server_mut().set_data_dir(data_dir);
+    let permissions = SimPermissionProvider::default();
+    host.server_mut()
+        .set_permission_provider(Box::new(permissions.clone()));
     let mut manager = PluginManager::new();
     let plugin = __STRUCT__::default();
-    let plugin_name = plugin.meta().name.clone();
+    let mut plugin_name = plugin.meta().name.clone();
 
     if let Err(err) = manager.register(Box::new(plugin)) {
         errors.push(format!("register failed: {err}"));
@@ -756,6 +1209,9 @@ fn main() {
         errors.push(format!("enable failed: {err}"));
     } else {
         enabled = true;
+        if BRIDGE_STRICT {
+            errors.extend(bridge_strict_capability_gaps(&mut host));
+        }
         match WorldId::new("overworld") {
             Ok(world_id) => {
                 host.server_mut().add_world(MockWorld::new(world_id.clone()));
@@ -831,42 +1287,144 @@ fn main() {
                             };
                             let actor =
                                 CommandActor::player(PlayerRef::new(player_id, first), None);
-                            let mut sink = VecMessageSink::new();
-                            let mut dispatcher = std::mem::take(host.commands_mut());
-                            let outcome = dispatcher.dispatch(&actor, &mut host, second, &mut sink);
-                            *host.commands_mut() = dispatcher;
-                            let (ok, result) = match outcome {
-                                Ok(CommandResult::Ok(message)) => {
-                                    (true, message.unwrap_or_else(|| "ok".to_owned()))
-                                }
-                                Ok(CommandResult::Denied(message)) => {
-                                    (false, format!("denied: {message}"))
-                                }
-                                Ok(CommandResult::Usage(message)) => {
-                                    (false, format!("usage: {message}"))
-                                }
-                                Ok(CommandResult::Error(message)) => {
-                                    (false, format!("error: {message}"))
-                                }
-                                Ok(_) => (
-                                    false,
-                                    "error: unexpected command result".to_owned(),
-                                ),
+                            dispatch_command(
+                                &mut host,
+                                &actor,
+                                first,
+                                second,
+                                &mut errors,
+                                &mut captured_messages,
+                                &mut command_results,
+                            );
+                        }
+                        "console_cmd" => {
+                            let actor = CommandActor::console();
+                            dispatch_command(
+                                &mut host,
+                                &actor,
+                                actor.name(),
+                                first,
+                                &mut errors,
+                                &mut captured_messages,
+                                &mut command_results,
+                            );
+                        }
+                        "op" => {
+                            let Some(player_id) = players.get(first).copied() else {
+                                errors.push(format!(
+                                    "op for player '{first}': player is not online"
+                                ));
+                                actions_executed += 1;
+                                continue;
+                            };
+                            let applied = host.server_mut().with_player(player_id, &mut |player| {
+                                player.set_op(true);
+                            });
+                            if !applied {
+                                errors.push(format!("op for player '{first}' failed"));
+                            }
+                            host.operators_mut().add(player_id);
+                        }
+                        "perm" => {
+                            let Some(player_id) = players.get(first).copied() else {
+                                errors.push(format!(
+                                    "perm for player '{first}': player is not online"
+                                ));
+                                actions_executed += 1;
+                                continue;
+                            };
+                            permissions.grant(player_id, second);
+                        }
+                        "tp" => {
+                            let Some(player_id) = players.get(first).copied() else {
+                                errors.push(format!(
+                                    "tp for player '{first}': player is not online"
+                                ));
+                                actions_executed += 1;
+                                continue;
+                            };
+                            let (x, y, z, world_name) = match parse_tp_args(second) {
+                                Ok(args) => args,
                                 Err(err) => {
-                                    errors.push(format!("cmd '{second}' failed: {err}"));
-                                    (false, err.to_string())
+                                    errors.push(err);
+                                    actions_executed += 1;
+                                    continue;
                                 }
                             };
-                            if !ok {
+                            let world = match ensure_world(&mut host, &world_name) {
+                                Ok(world) => world,
+                                Err(err) => {
+                                    errors.push(err);
+                                    actions_executed += 1;
+                                    continue;
+                                }
+                            };
+                            let mut teleported = false;
+                            let mut tp_error: Option<String> = None;
+                            let found =
+                                host.server_mut()
+                                    .with_player(player_id, &mut |player| {
+                                        teleported = true;
+                                        if let Err(err) = player.teleport(Location::at(
+                                            world.clone(),
+                                            x,
+                                            y,
+                                            z,
+                                        )) {
+                                            tp_error = Some(err.to_string());
+                                        }
+                                    });
+                            if !found || !teleported {
                                 errors.push(format!(
-                                    "cmd '{second}' for '{first}' failed: {result}"
+                                    "tp for player '{first}': player is not online"
                                 ));
+                            } else if let Some(err) = tp_error {
+                                errors.push(format!("tp for player '{first}' failed: {err}"));
                             }
-                            let messages: Vec<String> = sink.messages().to_vec();
-                            captured_messages.extend(messages.iter().cloned());
-                            command_results.push(command_entry(
-                                first, second, ok, &result, &messages,
-                            ));
+                        }
+                        "reload" => match manager.disable_plugin(&plugin_name, &mut host) {
+                            Ok(()) => match manager.enable_plugin(&plugin_name, &mut host) {
+                                Ok(()) => {
+                                    enabled = true;
+                                    disabled = false;
+                                }
+                                Err(err) => {
+                                    enabled = false;
+                                    errors.push(format!("reload enable failed: {err}"));
+                                }
+                            },
+                            Err(err) => {
+                                enabled = false;
+                                errors.push(format!("reload disable failed: {err}"));
+                            }
+                        },
+                        "crash_restart" => {
+                            let previous = std::mem::replace(&mut manager, PluginManager::new());
+                            drop(previous);
+                            PluginManager::cleanup_plugin(&mut host, &plugin_name);
+                            let fresh = __STRUCT__::default();
+                            let fresh_name = fresh.meta().name.clone();
+                            match manager.register(Box::new(fresh)) {
+                                Ok(()) => {
+                                    plugin_name = fresh_name;
+                                    match manager.enable_plugin(&plugin_name, &mut host) {
+                                        Ok(()) => {
+                                            enabled = true;
+                                            disabled = false;
+                                        }
+                                        Err(err) => {
+                                            enabled = false;
+                                            errors.push(format!(
+                                                "crash_restart enable failed: {err}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    enabled = false;
+                                    errors.push(format!("crash_restart register failed: {err}"));
+                                }
+                            }
                         }
                         "place" => {
                             let Some(player_id) = players.get(first).copied() else {
@@ -1002,6 +1560,48 @@ fn main() {
                                 }
                             }
                         }
+                        "assert_block" => {
+                            let (pos, material, world_name) = match parse_assert_block_args(second) {
+                                Ok(args) => args,
+                                Err(err) => {
+                                    errors.push(err);
+                                    actions_executed += 1;
+                                    continue;
+                                }
+                            };
+                            let world = match ensure_world(&mut host, &world_name) {
+                                Ok(world) => world,
+                                Err(err) => {
+                                    errors.push(err);
+                                    actions_executed += 1;
+                                    continue;
+                                }
+                            };
+                            let material_id = match MaterialId::parse(&material) {
+                                Ok(material) => material,
+                                Err(err) => {
+                                    errors.push(format!(
+                                        "invalid material '{material}' for assert_block: {err}"
+                                    ));
+                                    actions_executed += 1;
+                                    continue;
+                                }
+                            };
+                            let actual = match world_block(&mut host, &world, pos) {
+                                Ok(state) => state,
+                                Err(err) => {
+                                    errors.push(format!("assert_block failed: {err}"));
+                                    actions_executed += 1;
+                                    continue;
+                                }
+                            };
+                            if actual.material != material_id {
+                                errors.push(format!(
+                                    "assert_block failed at ({}, {}, {}) in '{world_name}': expected '{material}', found '{}'",
+                                    pos.x, pos.y, pos.z, actual.material
+                                ));
+                            }
+                        }
                         "assert_msg" => {
                             capture_player_messages(&host, &players, &mut captured_messages);
                             let needle = first.to_lowercase();
@@ -1011,6 +1611,18 @@ fn main() {
                             if !matched {
                                 errors.push(format!(
                                     "assert_msg failed: no captured message contains '{first}'"
+                                ));
+                            }
+                        }
+                        "assert_no_msg" => {
+                            capture_player_messages(&host, &players, &mut captured_messages);
+                            let needle = first.to_lowercase();
+                            if let Some(message) = captured_messages
+                                .iter()
+                                .find(|message| message.to_lowercase().contains(&needle))
+                            {
+                                errors.push(format!(
+                                    "assert_no_msg failed: captured message '{message}' contains '{first}'"
                                 ));
                             }
                         }
@@ -1037,6 +1649,7 @@ fn main() {
         ticks_advanced,
         &command_results,
         &errors,
+        BRIDGE_STRICT,
     );
 }
 "#;
@@ -1087,6 +1700,99 @@ mod tests {
         assert!(parse_actions("assert_msg").is_err());
         assert!(parse_actions("assert_msg   ").is_err());
         assert!(parse_actions("quit Alice").is_ok());
+    }
+
+    #[test]
+    fn parse_actions_supports_console_op_perm_tp_reload_crash_and_assertions() {
+        let actions = parse_actions(
+            "console_cmd /say hello; op Alice; perm Alice sunrise.admin; \
+             tp Alice 1.5 64 -2.25 nether; reload; crash_restart; \
+             assert_block 1 64 -2 stone; assert_no_msg forbidden",
+        )
+        .unwrap_or_default();
+        assert_eq!(
+            actions,
+            vec![
+                Action::ConsoleCommand("/say hello".to_owned()),
+                Action::Op("Alice".to_owned()),
+                Action::Perm {
+                    player: "Alice".to_owned(),
+                    permission: "sunrise.admin".to_owned(),
+                },
+                Action::Teleport {
+                    player: "Alice".to_owned(),
+                    x: 1.5,
+                    y: 64.0,
+                    z: -2.25,
+                    world: "nether".to_owned(),
+                },
+                Action::Reload,
+                Action::CrashRestart,
+                Action::AssertBlock {
+                    x: 1,
+                    y: 64,
+                    z: -2,
+                    material: "stone".to_owned(),
+                    world: "world".to_owned(),
+                },
+                Action::AssertNoMessage("forbidden".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_actions_rejects_malformed_new_actions() {
+        assert!(parse_actions("console_cmd").is_err());
+        assert!(parse_actions("console_cmd   ").is_err());
+        assert!(parse_actions("op").is_err());
+        assert!(parse_actions("op Alice Bob").is_err());
+        assert!(parse_actions("perm Alice").is_err());
+        assert!(parse_actions("perm Alice a b").is_err());
+        assert!(parse_actions("tp Alice 1 64").is_err());
+        assert!(parse_actions("tp Alice x 64 2").is_err());
+        assert!(parse_actions("tp Alice NaN 64 2").is_err());
+        assert!(parse_actions("tp Alice 1 64 2 world extra").is_err());
+        assert!(parse_actions("assert_block 1 64 stone").is_err());
+        assert!(parse_actions("assert_block x 64 2 stone").is_err());
+        assert!(parse_actions("assert_block 1 64 2 stone world extra").is_err());
+        assert!(parse_actions("reload extra").is_err());
+        assert!(parse_actions("crash_restart extra").is_err());
+        assert!(parse_actions("assert_no_msg").is_err());
+        assert!(parse_actions("assert_no_msg   ").is_err());
+    }
+
+    #[test]
+    fn parses_sim_scenario_host_timeout_and_rejects_unknown_fields() {
+        let scenario = parse_sim_scenario(
+            r#"
+plugin_type = "DemoPlugin"
+host = "bridge-strict"
+timeout_secs = 15
+actions = ["console_cmd list", "reload", "crash_restart"]
+"#,
+        )
+        .unwrap_or_else(|err| panic!("scenario should parse: {err}"));
+        assert_eq!(scenario.host.as_deref(), Some("bridge-strict"));
+        assert_eq!(scenario.timeout_secs, Some(15));
+
+        assert!(parse_sim_scenario("actions = [\"join Alice\"]\nunknown_key = true\n").is_err());
+        assert!(parse_sim_scenario("actions = [\"join Alice\"]\nhost = \"bogus\"\n").is_err());
+        assert!(parse_sim_scenario("actions = [\"join Alice\"]\ntimeout_secs = 0\n").is_err());
+        assert!(
+            parse_sim_scenario("actions = [\"join Alice\"]\nhost = \"live\"\ntimeout_secs = 60\n")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn parses_sim_host_mode_values() {
+        assert_eq!(SimHostMode::parse("live"), Ok(SimHostMode::Live));
+        assert_eq!(
+            SimHostMode::parse("bridge-strict"),
+            Ok(SimHostMode::BridgeStrict)
+        );
+        assert!(SimHostMode::parse("bridge_strict").is_err());
+        assert!(SimHostMode::parse("").is_err());
     }
 
     #[test]
@@ -1232,6 +1938,31 @@ sunrise-plugin-sdk = { path = "../sdk", version = "8.1.2" }
         assert!(main.contains("BlockPlaceEvent {"));
         assert!(main.contains("BlockBreakEvent {"));
         assert!(main.contains("assert_msg failed: no captured message contains"));
+
+        let extra = parse_actions(
+            "console_cmd /say hi; op Alice; perm Alice sunrise.admin; \
+             tp Alice 1.5 64 -2 nether; reload; crash_restart; \
+             assert_block 1 64 -2 stone; assert_no_msg nope",
+        )
+        .unwrap_or_default();
+        let strict_main = render_harness_main_with_host(
+            "my_plugin",
+            "MyPlugin",
+            &extra,
+            SimHostMode::BridgeStrict,
+        );
+        assert!(strict_main.contains("const BRIDGE_STRICT: bool = true;"));
+        assert!(strict_main.contains("(\"console_cmd\", \"/say hi\", \"\")"));
+        assert!(strict_main.contains("(\"op\", \"Alice\", \"\")"));
+        assert!(strict_main.contains("(\"perm\", \"Alice\", \"sunrise.admin\")"));
+        assert!(strict_main.contains("(\"tp\", \"Alice\", \"1.5 64 -2 nether\")"));
+        assert!(strict_main.contains("(\"reload\", \"\", \"\")"));
+        assert!(strict_main.contains("(\"crash_restart\", \"\", \"\")"));
+        assert!(strict_main.contains("(\"assert_block\", \"\", \"1 64 -2 stone world\")"));
+        assert!(strict_main.contains("(\"assert_no_msg\", \"nope\", \"\")"));
+        assert!(strict_main.contains("assert_no_msg failed: captured message"));
+        assert!(strict_main.contains("bridge_strict_capability_gaps"));
+        assert!(!strict_main.contains("__BRIDGE_STRICT__"));
     }
 
     #[test]

@@ -156,31 +156,15 @@ fn check_plugin_dir(dir: &Path) -> Vec<DoctorItem> {
         }
     };
 
-    items.push(check_cargo_lock(dir));
     items.push(check_cdylib_crate_type(parsed.as_ref()));
-    items.push(check_sdk_pin(parsed.as_ref()));
-    items.push(check_manifest(dir));
-    items
-}
-
-fn check_cargo_lock(dir: &Path) -> DoctorItem {
-    let path = dir.join("Cargo.lock");
-    if path.is_file() {
-        DoctorItem {
-            name: "cargo_lock".to_owned(),
-            passed: true,
-            detail: format!("found {}", path.display()),
-        }
-    } else {
-        DoctorItem {
-            name: "cargo_lock".to_owned(),
-            passed: false,
-            detail: format!(
-                "missing {}; run `cargo generate-lockfile` before packing",
-                path.display()
-            ),
-        }
+    for launcher in crate::pack::validate_launcher_readiness(dir) {
+        items.push(DoctorItem {
+            name: launcher.name,
+            passed: launcher.passed || launcher.warning,
+            detail: launcher.detail,
+        });
     }
+    items
 }
 
 fn check_cdylib_crate_type(parsed: Option<&toml::Value>) -> DoctorItem {
@@ -206,109 +190,6 @@ fn check_cdylib_crate_type(parsed: Option<&toml::Value>) -> DoctorItem {
         } else {
             "Cargo.toml [lib] crate-type must include \"cdylib\" so pack_smod can locate the compiled library"
                 .to_owned()
-        },
-    }
-}
-
-fn check_sdk_pin(parsed: Option<&toml::Value>) -> DoctorItem {
-    let Some(parsed) = parsed else {
-        return DoctorItem {
-            name: "sdk_pin".to_owned(),
-            passed: false,
-            detail: "Cargo.toml is unavailable; cannot verify sunrise-plugin-sdk pin".to_owned(),
-        };
-    };
-    let dependency = parsed
-        .as_table()
-        .and_then(|table| table.get("dependencies"))
-        .and_then(toml::Value::as_table)
-        .and_then(|deps| deps.get("sunrise-plugin-sdk"));
-    let Some(dependency) = dependency else {
-        return DoctorItem {
-            name: "sdk_pin".to_owned(),
-            passed: false,
-            detail:
-                "missing [dependencies] sunrise-plugin-sdk pin (expected SDK 8.x, e.g. tag = \"v8.1.2\")"
-                    .to_owned(),
-        };
-    };
-    match dependency {
-        toml::Value::String(version) => {
-            let pinned = is_sdk_8(version);
-            DoctorItem {
-                name: "sdk_pin".to_owned(),
-                passed: pinned,
-                detail: if pinned {
-                    format!("sunrise-plugin-sdk version {version}")
-                } else {
-                    format!("sunrise-plugin-sdk version \"{version}\" must pin SDK 8.x")
-                },
-            }
-        }
-        toml::Value::Table(table) => {
-            let version = table.get("version").and_then(toml::Value::as_str);
-            let tag = table.get("tag").and_then(toml::Value::as_str);
-            let pinned = version.is_some_and(is_sdk_8) || tag.is_some_and(is_sdk_8_tag);
-            let detail = match (version, tag) {
-                (Some(version), _) => format!("sunrise-plugin-sdk version {version}"),
-                (None, Some(tag)) => format!("sunrise-plugin-sdk tag {tag}"),
-                (None, None) => {
-                    "sunrise-plugin-sdk must pin SDK 8.x via version or git tag".to_owned()
-                }
-            };
-            DoctorItem {
-                name: "sdk_pin".to_owned(),
-                passed: pinned,
-                detail: if pinned {
-                    detail
-                } else {
-                    format!("{detail}; expected SDK 8.x (e.g. tag = \"v8.1.2\")")
-                },
-            }
-        }
-        other => DoctorItem {
-            name: "sdk_pin".to_owned(),
-            passed: false,
-            detail: format!(
-                "sunrise-plugin-sdk dependency has unsupported type {}",
-                other.type_str()
-            ),
-        },
-    }
-}
-
-fn is_sdk_8(version: &str) -> bool {
-    version == "8" || version.starts_with("8.")
-}
-
-fn is_sdk_8_tag(tag: &str) -> bool {
-    tag == "v8" || tag.starts_with("v8.")
-}
-
-fn check_manifest(dir: &Path) -> DoctorItem {
-    let path = dir.join("sunrise-mod.toml");
-    match fs::read_to_string(&path) {
-        Ok(content) => match crate::pack::validate_manifest_str(&content) {
-            Ok(()) => DoctorItem {
-                name: "manifest".to_owned(),
-                passed: true,
-                detail: format!("validated {}", path.display()),
-            },
-            Err(err) => DoctorItem {
-                name: "manifest".to_owned(),
-                passed: false,
-                detail: format!("sunrise-mod.toml validation failed: {err}"),
-            },
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => DoctorItem {
-            name: "manifest".to_owned(),
-            passed: false,
-            detail: format!("missing sunrise-mod.toml at {}", path.display()),
-        },
-        Err(err) => DoctorItem {
-            name: "manifest".to_owned(),
-            passed: false,
-            detail: format!("unable to read {}: {err}", path.display()),
         },
     }
 }
@@ -351,6 +232,7 @@ mod tests {
     const VALID_CARGO_TOML: &str = r#"[package]
 name = "demo"
 version = "0.1.0"
+rust-version = "1.88"
 
 [lib]
 crate-type = ["cdylib"]
@@ -359,7 +241,8 @@ crate-type = ["cdylib"]
 sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2" }
 "#;
 
-    const VALID_MANIFEST: &str = "id = \"demo\"\nversion = \"0.1.0\"\nside = \"server\"\n";
+    const VALID_MANIFEST: &str =
+        "id = \"demo\"\nversion = \"0.1.0\"\nside = \"server\"\n\n[native]\ngame = \"26.3\"\n";
 
     #[test]
     fn rustc_version_parser_enforces_minimum_1_88() {
@@ -396,6 +279,13 @@ sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", t
         let temp = TempDir::new("valid");
         fs::write(temp.path().join("Cargo.toml"), VALID_CARGO_TOML).unwrap_or_default();
         fs::write(temp.path().join("Cargo.lock"), "version = 4\n").unwrap_or_default();
+        fs::write(temp.path().join("LICENSE"), "MIT\n").unwrap_or_default();
+        fs::create_dir_all(temp.path().join("src")).unwrap_or_default();
+        fs::write(
+            temp.path().join("src").join("lib.rs"),
+            "#![forbid(unsafe_code)]\n",
+        )
+        .unwrap_or_default();
         fs::write(temp.path().join("sunrise-mod.toml"), VALID_MANIFEST).unwrap_or_default();
         let report = run_doctor(Some(temp.path()));
         let plugin_names: Vec<&str> = report
@@ -408,10 +298,16 @@ sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", t
             plugin_names,
             vec![
                 "cargo_toml",
-                "cargo_lock",
                 "cdylib_crate_type",
+                "manifest",
+                "native_section",
                 "sdk_pin",
-                "manifest"
+                "license",
+                "cargo_lock",
+                "forbid_unsafe_code",
+                "rust_version",
+                "blocking_tick_calls",
+                "lifecycle_unwrap_expect"
             ]
         );
         for check in report
@@ -432,7 +328,7 @@ sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", t
         let temp = TempDir::new("invalid");
         fs::write(
             temp.path().join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lib]\ncrate-type = [\"rlib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { git = \"x\", tag = \"v7.0.0\" }\n",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lib]\ncrate-type = [\"rlib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { path = \"../sdk\", version = \"8.1.2\" }\n",
         )
         .unwrap_or_default();
         fs::write(
@@ -451,13 +347,15 @@ sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", t
         assert!(failed.contains(&"cdylib_crate_type"), "failed: {failed:?}");
         assert!(failed.contains(&"sdk_pin"), "failed: {failed:?}");
         assert!(failed.contains(&"manifest"), "failed: {failed:?}");
+        assert!(failed.contains(&"license"), "failed: {failed:?}");
+        assert!(failed.contains(&"native_section"), "failed: {failed:?}");
         assert!(!report.ok);
         let sdk = report
             .checks
             .iter()
             .find(|check| check.name == "sdk_pin")
             .unwrap_or_else(|| panic!("missing sdk_pin"));
-        assert!(sdk.detail.contains("SDK 8.x"), "detail: {}", sdk.detail);
+        assert!(sdk.detail.contains("path"), "detail: {}", sdk.detail);
         let manifest = report
             .checks
             .iter()

@@ -2,6 +2,7 @@ id = "plugin_starter"
 name = "Plugin Starter"
 version = "0.1.0"
 description = "Turnkey Sunrise server plugin starter built with sunrise-sdk-bridge."
+license = "MIT"
 api = "0.2"
 side = "server"
 capabilities = ["registries"]

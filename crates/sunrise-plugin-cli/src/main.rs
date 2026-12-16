@@ -36,6 +36,10 @@ fn run() -> Result<ExitCode, String> {
             print_usage();
             Ok(ExitCode::SUCCESS)
         }
+        "-V" | "--version" => {
+            println!("sunrise-plugin {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::SUCCESS)
+        }
         "scaffold" => cmd_scaffold(&args[1..]),
         "lookup" => cmd_lookup(&args[1..]),
         "compat" => cmd_compat(&args[1..]),
@@ -62,6 +66,8 @@ fn cmd_scaffold(args: &[String]) -> Result<ExitCode, String> {
     let mut name: Option<String> = None;
     let mut out: Option<String> = None;
     let mut capabilities_csv: Option<String> = None;
+    let mut variant_raw: Option<String> = None;
+    let mut from_audit: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
@@ -85,6 +91,26 @@ fn cmd_scaffold(args: &[String]) -> Result<ExitCode, String> {
         } else if let Some(value) = arg.strip_prefix("--capabilities=") {
             capabilities_csv = Some(value.to_owned());
             index += 1;
+        } else if arg == "--variant" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--variant requires minimal, standard, or storage".to_owned());
+            };
+            variant_raw = Some(value.clone());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--variant=") {
+            variant_raw = Some(value.to_owned());
+            index += 1;
+        } else if arg == "--from-audit" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--from-audit requires an audit JSON path".to_owned());
+            };
+            from_audit = Some(value.clone());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--from-audit=") {
+            from_audit = Some(value.to_owned());
+            index += 1;
         } else if arg == "-h" || arg == "--help" {
             print_usage();
             return Ok(ExitCode::SUCCESS);
@@ -98,11 +124,29 @@ fn cmd_scaffold(args: &[String]) -> Result<ExitCode, String> {
         }
     }
     let name = name.ok_or_else(|| "scaffold requires <name>".to_owned())?;
-    let selected = match capabilities_csv {
-        Some(csv) => scaffold::parse_capability_csv(&csv)?,
-        None => Vec::new(),
+    let variant = match variant_raw {
+        Some(raw) => Some(scaffold::ScaffoldVariant::parse(&raw)?),
+        None => None,
     };
-    let result = scaffold::scaffold_plugin(&name, out.as_deref().map(Path::new), &selected)?;
+    let result = if let Some(audit_path) = from_audit {
+        let output_dir = out.unwrap_or_else(|| name.clone());
+        scaffold::scaffold_from_audit_with_variant(
+            Path::new(&output_dir),
+            Path::new(&audit_path),
+            variant,
+        )?
+    } else {
+        let selected = match capabilities_csv {
+            Some(csv) => scaffold::parse_capability_csv(&csv)?,
+            None => Vec::new(),
+        };
+        scaffold::scaffold_plugin_with_variant(
+            &name,
+            out.as_deref().map(Path::new),
+            &selected,
+            variant.unwrap_or(scaffold::ScaffoldVariant::Standard),
+        )?
+    };
     print_json(&result)?;
     Ok(ExitCode::SUCCESS)
 }
@@ -284,8 +328,10 @@ fn cmd_pack(args: &[String]) -> Result<ExitCode, String> {
 
 fn cmd_audit_java(args: &[String]) -> Result<ExitCode, String> {
     let mut dir: Option<&str> = None;
+    let mut markdown = false;
     for arg in args {
         match arg.as_str() {
+            "--markdown" => markdown = true,
             "-h" | "--help" => {
                 print_usage();
                 return Ok(ExitCode::SUCCESS);
@@ -297,7 +343,11 @@ fn cmd_audit_java(args: &[String]) -> Result<ExitCode, String> {
     }
     let dir = dir.ok_or_else(|| "audit-java requires <dir>".to_owned())?;
     let report = java_audit::audit_java_plugin(Path::new(dir))?;
-    print_json(&report)?;
+    if markdown {
+        println!("{}", java_audit::format_migration_plan_markdown(&report));
+    } else {
+        print_json(&report)?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -306,6 +356,7 @@ fn cmd_sim(args: &[String]) -> Result<ExitCode, String> {
     let mut scenario: Option<String> = None;
     let mut plugin_type: Option<String> = None;
     let mut actions: Option<String> = None;
+    let mut host_raw: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
@@ -339,6 +390,16 @@ fn cmd_sim(args: &[String]) -> Result<ExitCode, String> {
         } else if let Some(value) = arg.strip_prefix("--actions=") {
             actions = Some(value.to_owned());
             index += 1;
+        } else if arg == "--host" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--host requires live or bridge-strict".to_owned());
+            };
+            host_raw = Some(value.clone());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--host=") {
+            host_raw = Some(value.to_owned());
+            index += 1;
         } else if arg == "-h" || arg == "--help" {
             print_usage();
             return Ok(ExitCode::SUCCESS);
@@ -352,11 +413,27 @@ fn cmd_sim(args: &[String]) -> Result<ExitCode, String> {
         }
     }
     let plugin_dir = plugin_dir.ok_or_else(|| "sim requires <plugin_dir>".to_owned())?;
+    let host_mode = match host_raw {
+        Some(raw) => Some(sim::SimHostMode::parse(&raw)?),
+        None => None,
+    };
     let result = if let Some(scenario) = scenario {
         if plugin_type.is_some() || actions.is_some() {
             return Err("--scenario cannot be combined with --plugin-type or --actions".to_owned());
         }
+        if host_mode.is_some() {
+            return Err("--scenario cannot be combined with --host".to_owned());
+        }
         sim::run_sim_scenario(Path::new(&plugin_dir), Path::new(&scenario))?
+    } else if let Some(host_mode) = host_mode {
+        sim::sim_plugin_with_host(
+            Path::new(&plugin_dir),
+            plugin_type.as_deref(),
+            actions
+                .as_deref()
+                .unwrap_or("join TestPlayer; tick 5; quit TestPlayer"),
+            host_mode,
+        )?
     } else {
         sim::sim_plugin(
             Path::new(&plugin_dir),
@@ -381,22 +458,22 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
 
 fn print_usage() {
     println!(
-        "sunrise-plugin - Sunrise SDK 8.1.2 plugin toolkit\n\
+        "sunrise-plugin - Sunrise SDK 8.1.2 plugin toolkit v0.5.0\n\
 \n\
 USAGE:\n\
-    sunrise-plugin scaffold <name> [--out <dir>] [--capabilities <csv>]\n\
+    sunrise-plugin scaffold <name> [--capabilities <csv>] [--variant minimal|standard|storage] [--from-audit <audit.json>] [--out <dir>]\n\
     sunrise-plugin lookup <capability|list> | --search <query>\n\
     sunrise-plugin compat\n\
     sunrise-plugin doctor [path]\n\
     sunrise-plugin verify <plugin_dir>\n\
     sunrise-plugin check <path> [--cargo]\n\
     sunrise-plugin pack <plugin_dir> <out.smod> [--release] [--locked]\n\
-    sunrise-plugin sim <plugin_dir> [--scenario <file.sim.toml>] [--plugin-type <StructName>] [--actions \"<script>\"]\n\
-    sunrise-plugin audit-java <dir>\n\
+    sunrise-plugin sim <plugin_dir> [--scenario <file.sim.toml>] [--plugin-type <StructName>] [--actions \"<script>\"] [--host live|bridge-strict]\n\
+    sunrise-plugin audit-java <dir> [--markdown]\n\
     sunrise-plugin mcp\n\
 \n\
 COMMANDS:\n\
-    scaffold    Create a standalone SDK 8.1.2 plugin crate\n\
+    scaffold    Create a standalone SDK 8.1.2 plugin crate (optionally from audit JSON and variant)\n\
     lookup      Print SDK metadata and a snippet for one capability or recipe, list all, or search by query\n\
     compat      Print the SDK capability compatibility matrix\n\
     doctor      Print JSON diagnostics about the local environment and toolchain\n\
@@ -404,8 +481,9 @@ COMMANDS:\n\
     check       Statically inspect src/, Cargo.toml, and manifest; --cargo also runs cargo test and clippy\n\
     pack        Build the cdylib and write a .smod zip archive\n\
     sim         Boot a plugin in a temporary harness and run scripted actions\n\
-                (join, cmd, place, break, tick, assert_msg, quit) or a .sim.toml scenario\n\
-    audit-java  Audit a Java plugin directory and print JSON results\n\
+                (join, cmd, place, break, tick, assert_msg, quit) or a .sim.toml scenario;\n\
+                --host bridge-strict exposes only live host stubs to catch bridge gaps\n\
+    audit-java  Audit a Java plugin directory and print JSON results, or Markdown migration plan with --markdown\n\
     mcp         Run the line-delimited JSON-RPC 2.0 MCP server over stdio\n\
 \n\
 CAPABILITIES:\n\
