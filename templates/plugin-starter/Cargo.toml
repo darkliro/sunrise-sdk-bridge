@@ -13,5 +13,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 sunrise-sdk-bridge = { path = "../.." }
-sunrise-plugin-sdk = { path = "../../../sunrise-plugin-sdk", version = "8.0.0" }
+sunrise-plugin-sdk = { path = "../../../sunrise-plugin-sdk", version = "8.1.2" }
 sunrise-mod-api = { path = "../../../sunrise-integration/crates/sunrise-mod-api" }

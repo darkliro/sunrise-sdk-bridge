@@ -2,10 +2,12 @@
 
 mod capabilities;
 mod check;
+mod doctor;
 mod mcp;
 mod pack;
 mod scaffold;
 mod sim;
+mod verify;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -35,6 +37,9 @@ fn run() -> Result<ExitCode, String> {
         }
         "scaffold" => cmd_scaffold(&args[1..]),
         "lookup" => cmd_lookup(&args[1..]),
+        "compat" => cmd_compat(&args[1..]),
+        "doctor" => cmd_doctor(&args[1..]),
+        "verify" => cmd_verify(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
         "sim" => cmd_sim(&args[1..]),
@@ -101,8 +106,36 @@ fn cmd_scaffold(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn cmd_lookup(args: &[String]) -> Result<ExitCode, String> {
+    if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
+        print_usage();
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(first) = args.first() {
+        if first == "--search" || first.starts_with("--search=") {
+            let query = if first == "--search" {
+                if args.len() != 2 {
+                    return Err("lookup --search requires exactly one query".to_owned());
+                }
+                args[1].as_str()
+            } else {
+                if args.len() != 1 {
+                    return Err("lookup --search requires exactly one query".to_owned());
+                }
+                first.strip_prefix("--search=").unwrap_or_default()
+            };
+            if query.trim().is_empty() {
+                return Err("lookup --search requires a non-empty query".to_owned());
+            }
+            let matches = capabilities::search_capabilities(query);
+            print_json(&json!({ "query": query, "matches": matches }))?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
     if args.len() != 1 {
-        return Err("lookup requires exactly one argument: <capability|list>".to_owned());
+        return Err(
+            "lookup requires exactly one argument: <capability|list> or --search <query>"
+                .to_owned(),
+        );
     }
     if args[0] == "list" {
         let summaries: Vec<Value> = capabilities::all()
@@ -131,6 +164,60 @@ fn cmd_lookup(args: &[String]) -> Result<ExitCode, String> {
     };
     print_json(capability)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_compat(args: &[String]) -> Result<ExitCode, String> {
+    if let Some(arg) = args.first() {
+        if arg == "-h" || arg == "--help" {
+            print_usage();
+            return Ok(ExitCode::SUCCESS);
+        }
+        return Err(format!("compat takes no arguments (got '{arg}')"));
+    }
+    let matrix = capabilities::compat_matrix();
+    print_json(&matrix)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_doctor(args: &[String]) -> Result<ExitCode, String> {
+    let mut path: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
+            other if path.is_none() => path = Some(other.to_owned()),
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+    }
+    let report = doctor::run_doctor(path.as_deref().map(Path::new));
+    print_json(&report)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_verify(args: &[String]) -> Result<ExitCode, String> {
+    let mut path: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(ExitCode::SUCCESS);
+            }
+            other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
+            other if path.is_none() => path = Some(other.to_owned()),
+            other => return Err(format!("unexpected argument '{other}'")),
+        }
+    }
+    let path = path.ok_or_else(|| "verify requires <path>".to_owned())?;
+    let report = verify::run_verify(Path::new(&path))?;
+    print_json(&report)?;
+    if report.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
 }
 
 fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
@@ -171,12 +258,23 @@ fn cmd_pack(args: &[String]) -> Result<ExitCode, String> {
 
 fn cmd_sim(args: &[String]) -> Result<ExitCode, String> {
     let mut plugin_dir: Option<String> = None;
+    let mut scenario: Option<String> = None;
     let mut plugin_type: Option<String> = None;
     let mut actions: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
-        if arg == "--plugin-type" {
+        if arg == "--scenario" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--scenario requires a .sim.toml path".to_owned());
+            };
+            scenario = Some(value.clone());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--scenario=") {
+            scenario = Some(value.to_owned());
+            index += 1;
+        } else if arg == "--plugin-type" {
             index += 1;
             let Some(value) = args.get(index) else {
                 return Err("--plugin-type requires a struct name".to_owned());
@@ -209,11 +307,18 @@ fn cmd_sim(args: &[String]) -> Result<ExitCode, String> {
         }
     }
     let plugin_dir = plugin_dir.ok_or_else(|| "sim requires <plugin_dir>".to_owned())?;
-    let result = sim::sim_plugin(
-        Path::new(&plugin_dir),
-        plugin_type.as_deref(),
-        actions.as_deref(),
-    )?;
+    let result = if let Some(scenario) = scenario {
+        if plugin_type.is_some() || actions.is_some() {
+            return Err("--scenario cannot be combined with --plugin-type or --actions".to_owned());
+        }
+        sim::run_sim_scenario(Path::new(&plugin_dir), Path::new(&scenario))?
+    } else {
+        sim::sim_plugin(
+            Path::new(&plugin_dir),
+            plugin_type.as_deref(),
+            actions.as_deref(),
+        )?
+    };
     print_json(&result)?;
     if result.errors.is_empty() {
         Ok(ExitCode::SUCCESS)
@@ -235,19 +340,25 @@ fn print_usage() {
 \n\
 USAGE:\n\
     sunrise-plugin scaffold <name> [--out <dir>] [--capabilities <csv>]\n\
-    sunrise-plugin lookup <capability|recipe|list>\n\
+    sunrise-plugin lookup <capability|list> | --search <query>\n\
+    sunrise-plugin compat\n\
+    sunrise-plugin doctor [path]\n\
+    sunrise-plugin verify <path>\n\
     sunrise-plugin check <path> [--cargo]\n\
     sunrise-plugin pack <plugin_dir> <out.smod>\n\
-    sunrise-plugin sim <plugin_dir> [--plugin-type <StructName>] [--actions \"<script>\"]\n\
+    sunrise-plugin sim <plugin_dir> [--scenario <file.sim.toml>] [--plugin-type <StructName>] [--actions \"<script>\"]\n\
     sunrise-plugin mcp\n\
 \n\
 COMMANDS:\n\
     scaffold    Create a standalone SDK 8.1.2 plugin crate\n\
-    lookup      Print SDK metadata and a snippet for one capability or recipe, or list all\n\
+    lookup      Print SDK metadata and a snippet for one capability or recipe, list all, or search by query\n\
+    compat      Print the SDK capability compatibility matrix\n\
+    doctor      Print JSON diagnostics about the local environment and toolchain\n\
+    verify      Verify a plugin directory or package and print JSON results\n\
     check       Statically inspect src/, Cargo.toml, and manifest; --cargo also runs cargo test and clippy\n\
     pack        Build the cdylib and write a .smod zip archive\n\
     sim         Boot a plugin in a temporary harness and run scripted actions\n\
-                (join, cmd, place, break, tick, assert_msg, quit)\n\
+                (join, cmd, place, break, tick, assert_msg, quit) or a .sim.toml scenario\n\
     mcp         Run the line-delimited JSON-RPC 2.0 MCP server over stdio\n\
 \n\
 CAPABILITIES:\n\

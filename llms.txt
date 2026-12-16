@@ -1,6 +1,6 @@
 # Sunrise Plugin SDK Bridge
 
-> Native `side = "server"` mod bridge for running Sunrise SDK 8.x plugins on vanilla Sunrise, plus the `sunrise-plugin` CLI/MCP agent toolkit for scaffolding and packaging `.smod` plugins.
+> Native `side = "server"` mod bridge for running Sunrise SDK 8.x plugins on vanilla Sunrise, plus the `sunrise-plugin` CLI/MCP agent toolkit for scaffolding, verifying, and packaging `.smod` plugins.
 
 ## Canonical resources
 
@@ -11,7 +11,7 @@
 
 ## Install CLI and MCP server
 
-`sunrise-plugin` v0.2.0 adds three production recipes, richer simulation actions, and stricter validation.
+`sunrise-plugin` v0.3.0 adds `doctor`, `verify`, `compat`, catalog search, declarative `.sim.toml` scenarios, and the MCP v1 surface.
 
 ```sh
 cargo install --git https://github.com/darkliro/sunrise-sdk-bridge sunrise-plugin-cli
@@ -24,13 +24,34 @@ MCP client config:
 {"mcpServers":{"sunrise-plugin":{"command":"sunrise-plugin","args":["mcp"]}}}
 ```
 
-## MCP tools
+## CLI commands
+
+- `sunrise-plugin doctor` — check local toolchain and environment prerequisites.
+- `sunrise-plugin scaffold <name> --capabilities <list>` — create a plugin crate.
+- `sunrise-plugin lookup <capability|recipe|list>` — return API contracts; `sunrise-plugin lookup --search <query>` searches the catalog by keyword.
+- `sunrise-plugin check <dir>` — compile and validate a plugin crate and its `sunrise-mod.toml` manifest.
+- `sunrise-plugin sim <dir>` — boot the plugin in a temporary in-process harness with inline `--actions "<script>"` or a declarative scenario via `--scenario sim.toml`.
+- `sunrise-plugin pack <dir> <out.smod>` — package a checked plugin as a `.smod` artifact.
+- `sunrise-plugin verify <path>` — verify a built plugin artifact.
+- `sunrise-plugin compat` — report SDK/API compatibility.
+
+## MCP v1 server
+
+Tools (7):
 
 - `scaffold_plugin` — create a Sunrise SDK 8.x plugin crate with the requested capabilities.
 - `lookup_capability` — return the host accessor, owner method, and API contract for one capability or production recipe; use `"list"` to list the 11 capabilities plus `multitick_scheduler`, `crash_safe_persistence`, and `world_uuid_guard`.
 - `check_plugin` — compile and validate a plugin crate and its `sunrise-mod.toml` manifest.
 - `sim_plugin` — boot a plugin in a temporary in-process harness with scripted `join`, `cmd`, `place`, `break`, `tick`, `assert_msg`, and `quit` actions and return a JSON summary (`path`, optional `plugin_type`, optional `actions`).
 - `pack_smod` — package a checked plugin as a `.smod` artifact for the bridge.
+- `doctor_plugin` — report local toolchain and environment prerequisites.
+- `verify_plugin` — verify a built plugin artifact.
+
+Tool results include `structuredContent` alongside human-readable text.
+
+MCP resources: `sunrise://skill`, `sunrise://llms.txt`, `sunrise://compat`, and `sunrise://capability/{id}`.
+
+MCP prompt: `build-plugin` — guided end-to-end prompt for building a new Sunrise plugin.
 
 ## Production recipes
 
@@ -43,15 +64,19 @@ Fetch production recipes with `sunrise-plugin lookup <recipe>` (MCP `lookup_capa
 ## CLI quickstart
 
 ```sh
+sunrise-plugin doctor
 sunrise-plugin scaffold my-plugin --capabilities display,effect
 sunrise-plugin check my-plugin
 sunrise-plugin sim my-plugin --actions "join TestPlayer; cmd TestPlayer /hello; assert_msg Hello; place TestPlayer 0 64 0 stone; break TestPlayer 0 64 0; tick 5; quit TestPlayer"
+sunrise-plugin sim my-plugin --scenario sim.toml
 sunrise-plugin pack my-plugin my-plugin.smod
+sunrise-plugin verify my-plugin.smod
+sunrise-plugin compat
 ```
 
 ## Sim actions
 
-`sim` / `sim_plugin` accepts semicolon-separated actions: `join <player>`, `cmd <player> <command>`, `place <player> <x> <y> <z> <material> [world]`, `break <player> <x> <y> <z> [world]`, `tick <n>`, `assert_msg <substring>`, and `quit <player>`.
+Inline `sim` / `sim_plugin` actions are semicolon-separated: `join <player>`, `cmd <player> <command>`, `place <player> <x> <y> <z> <material> [world]`, `break <player> <x> <y> <z> [world]`, `tick <n>`, `assert_msg <substring>`, and `quit <player>`. Declarative scenarios live in a `.sim.toml` file and run with `sunrise-plugin sim <dir> --scenario sim.toml`.
 
 ## Non-negotiables
 

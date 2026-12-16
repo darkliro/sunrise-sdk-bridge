@@ -23,12 +23,23 @@ pub struct CommandReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredDiagnostic {
+    pub level: String,
+    pub code: Option<String>,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    pub message: String,
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckReport {
     pub path: String,
     pub ok: bool,
     pub checks: Vec<CheckItem>,
     pub cargo_test: Option<CommandReport>,
     pub cargo_clippy: Option<CommandReport>,
+    pub diagnostics: Vec<StructuredDiagnostic>,
 }
 
 pub fn check_plugin(path: &Path, run_cargo: bool) -> Result<CheckReport, String> {
@@ -104,13 +115,25 @@ pub fn check_plugin(path: &Path, run_cargo: bool) -> Result<CheckReport, String>
 
     let mut cargo_test = None;
     let mut cargo_clippy = None;
+    let mut diagnostics = Vec::new();
     if run_cargo {
-        cargo_test = Some(run_command(&root, "cargo test", &["test"])?);
-        cargo_clippy = Some(run_command(
+        let test_report = run_command(&root, "cargo test", &["test", "--message-format=json"])?;
+        diagnostics.extend(parse_compiler_diagnostics(&test_report.stdout));
+        cargo_test = Some(test_report);
+        let clippy_report = run_command(
             &root,
             "cargo clippy --all-targets -- -D warnings",
-            &["clippy", "--all-targets", "--", "-D", "warnings"],
-        )?);
+            &[
+                "clippy",
+                "--all-targets",
+                "--message-format=json",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        )?;
+        diagnostics.extend(parse_compiler_diagnostics(&clippy_report.stdout));
+        cargo_clippy = Some(clippy_report);
     }
 
     let ok = checks.iter().all(|item| item.passed)
@@ -123,6 +146,7 @@ pub fn check_plugin(path: &Path, run_cargo: bool) -> Result<CheckReport, String>
         checks,
         cargo_test,
         cargo_clippy,
+        diagnostics,
     })
 }
 
@@ -330,6 +354,81 @@ fn strip_comments_and_literals(source: &str) -> String {
 fn contains_keyword(code: &str, keyword: &str) -> bool {
     code.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
         .any(|token| token == keyword)
+}
+
+fn parse_compiler_diagnostics(stdout: &str) -> Vec<StructuredDiagnostic> {
+    stdout
+        .lines()
+        .filter_map(|line| parse_compiler_diagnostic(line.trim()))
+        .collect()
+}
+
+fn parse_compiler_diagnostic(line: &str) -> Option<StructuredDiagnostic> {
+    if !line.starts_with('{') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("reason").and_then(serde_json::Value::as_str) != Some("compiler-message") {
+        return None;
+    }
+    let message = value.get("message")?;
+    let level = message
+        .get("level")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("error")
+        .to_owned();
+    let code = message
+        .get("code")
+        .and_then(|code| code.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let text = message
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let spans = message.get("spans").and_then(serde_json::Value::as_array);
+    let primary = spans.and_then(|spans| {
+        spans
+            .iter()
+            .find(|span| span.get("is_primary").and_then(serde_json::Value::as_bool) == Some(true))
+            .or_else(|| spans.first())
+    });
+    let file = primary
+        .and_then(|span| span.get("file_name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let line = primary
+        .and_then(|span| span.get("line_start"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|number| u32::try_from(number).ok());
+    let hint = diagnostic_hint(code.as_deref(), &text);
+    Some(StructuredDiagnostic {
+        level,
+        code,
+        file,
+        line,
+        message: text,
+        hint,
+    })
+}
+
+fn diagnostic_hint(code: Option<&str>, message: &str) -> Option<String> {
+    if code == Some("E0502") {
+        return Some(
+            "split the borrow into two steps: copy or compute from the shared borrow first so it ends before mutating through &mut self"
+                .to_owned(),
+        );
+    }
+    if message.contains("ApiVersion")
+        && (message.contains("new") || code == Some("E0599") || code == Some("E0433"))
+    {
+        return Some(
+            "declare ApiVersion::new(8, 0) in PluginMeta (SDK 8.x requires API version 8.0)"
+                .to_owned(),
+        );
+    }
+    None
 }
 
 fn run_command(root: &Path, label: &str, args: &[&str]) -> Result<CommandReport, String> {
@@ -590,5 +689,54 @@ fn meta() -> PluginMeta {
             "detail: {}",
             item.detail
         );
+    }
+
+    #[test]
+    fn compiler_message_json_is_parsed_with_actionable_hints() {
+        let stdout = concat!(
+            "{\"reason\":\"build-finished\",\"success\":false}\n",
+            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"code\":{\"code\":\"E0502\"},\"message\":\"cannot borrow `self` as mutable because it is also borrowed as immutable\",\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":42,\"is_primary\":true}]}}\n",
+            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"code\":{\"code\":\"E0599\"},\"message\":\"no function or associated item named `new` found for struct `ApiVersion`\",\"spans\":[{\"file_name\":\"src/meta.rs\",\"line_start\":7,\"is_primary\":true}]}}\n"
+        );
+        let diagnostics = parse_compiler_diagnostics(stdout);
+        assert_eq!(diagnostics.len(), 2);
+
+        let borrow = &diagnostics[0];
+        assert_eq!(borrow.level, "error");
+        assert_eq!(borrow.code.as_deref(), Some("E0502"));
+        assert_eq!(borrow.file.as_deref(), Some("src/lib.rs"));
+        assert_eq!(borrow.line, Some(42));
+        assert!(borrow.message.contains("cannot borrow `self`"));
+        assert!(
+            borrow
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("two steps")),
+            "hint: {:?}",
+            borrow.hint
+        );
+
+        let api_version = &diagnostics[1];
+        assert_eq!(api_version.code.as_deref(), Some("E0599"));
+        assert!(
+            api_version
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains("ApiVersion::new(8, 0)")),
+            "hint: {:?}",
+            api_version.hint
+        );
+
+        let report = CheckReport {
+            path: "demo".to_owned(),
+            ok: false,
+            checks: Vec::new(),
+            cargo_test: None,
+            cargo_clippy: None,
+            diagnostics,
+        };
+        let json = serde_json::to_string(&report).unwrap_or_default();
+        assert!(json.contains("\"diagnostics\""));
+        assert!(json.contains("\"E0502\""));
     }
 }

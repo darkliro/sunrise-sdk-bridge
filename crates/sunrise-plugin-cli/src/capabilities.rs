@@ -16,11 +16,13 @@ pub struct Capability {
     pub owner_method: &'static str,
     pub cleanup_on_disable: &'static str,
     pub snippet: &'static str,
+    pub bridge_status: &'static str,
 }
 
 pub const CAPABILITIES: [Capability; 14] = [
     Capability {
         id: "batch",
+        bridge_status: "bridge-gap",
         title: "Atomic block batches",
         description: "Stage block writes over one inclusive world region and flush them atomically through a panic-safe, vetoable batch event.",
         api_stability: "8.0 core",
@@ -49,6 +51,7 @@ fn fill_region(server: &mut dyn ServerContext, owner: &BatchOwner, world: &World
     },
     Capability {
         id: "chunk_world",
+        bridge_status: "bridge-gap",
         title: "Chunk tickets and world lifecycle",
         description: "Create, load, unload, and delete worlds; hold owner-bound chunk tickets; and run bounded pre-generation jobs.",
         api_stability: "8.0 core",
@@ -77,6 +80,7 @@ fn keep_chunk_loaded(
     },
     Capability {
         id: "display",
+        bridge_status: "bridge-gap",
         title: "Sidebars, teams, and boss bars",
         description: "Drive per-player sidebars, teams, and boss bars through the host-rendered display surface with per-plugin packet budgets.",
         api_stability: "8.0 core",
@@ -105,6 +109,7 @@ fn show_sidebar(
     },
     Capability {
         id: "inventory_tx",
+        bridge_status: "bridge-gap",
         title: "Atomic inventory transactions",
         description: "Lock inventories in total order, validate availability, stage item transfers, and commit atomically with stale-inventory detection.",
         api_stability: "8.0 core",
@@ -133,6 +138,7 @@ fn move_item(
     },
     Capability {
         id: "network",
+        bridge_status: "bridge-gap",
         title: "Plugin channels and player transfer",
         description: "Register owner-bound plugin messaging channels, send plugin messages to players, and request cross-server player transfers.",
         api_stability: "8.0 core",
@@ -161,8 +167,9 @@ fn notify(
     },
     Capability {
         id: "hologram",
+        bridge_status: "bridge-gap",
         title: "TextDisplay holograms",
-        description: "Spawn, update, and remove owner-bound TextDisplay holograms rendered through the host's packet budget.",
+        description: "Spawn, update, and remove owner-bound holograms rendered through the host's packet budget.",
         api_stability: "8.0 core",
         host_trait: "HologramHost",
         trait_path: "sunrise_plugin_sdk::hologram::HologramHost",
@@ -189,6 +196,7 @@ fn spawn_label(
     },
     Capability {
         id: "effect",
+        bridge_status: "bridge-gap",
         title: "Typed particles and sounds",
         description: "Emit typed particles at locations and play typed sounds to players, routed through the owning plugin's packet budget.",
         api_stability: "8.0 core",
@@ -217,6 +225,7 @@ fn play_effect(
     },
     Capability {
         id: "custom_entity",
+        bridge_status: "bridge-gap",
         title: "Bounded NBT custom entities",
         description: "Spawn and remove bounded NBT custom entities bound to the owning plugin's identity and quota.",
         api_stability: "8.0 core",
@@ -245,6 +254,7 @@ fn spawn_marker(
     },
     Capability {
         id: "advancement",
+        bridge_status: "bridge-gap",
         title: "Advancements and criteria",
         description: "Award and revoke advancements, track player progress, and optionally register custom advancements and criteria on the 8.1 additive host seam.",
         api_stability: "8.1 additive",
@@ -273,6 +283,7 @@ fn award(
     },
     Capability {
         id: "loot",
+        bridge_status: "bridge-gap",
         title: "Loot table generation",
         description: "Generate owner-bound loot handles from requests and optionally register custom weighted loot tables on the 8.1 additive host seam.",
         api_stability: "8.1 additive",
@@ -301,6 +312,7 @@ fn roll_loot(server: &mut dyn ServerContext, owner: &LootOwner, world: &WorldId)
     },
     Capability {
         id: "enchantment",
+        bridge_status: "bridge-gap",
         title: "Enchantment application",
         description: "Apply and remove owner-bound enchantments, read enchanted items, and optionally register custom enchantments on the 8.1 additive host seam.",
         api_stability: "8.1 additive",
@@ -329,6 +341,7 @@ fn enchant(
     },
     Capability {
         id: "multitick_scheduler",
+        bridge_status: "supported",
         title: "Multitick repeating scheduler",
         description: "Store an owner-bound FoliaOwner and FoliaTaskId from GlobalRegionScheduler::run_at_fixed_rate and cancel the repeating task explicitly in on_disable.",
         api_stability: "recipe",
@@ -357,6 +370,7 @@ fn on_disable(state: &mut Scheduler, ctx: &mut PluginContext<'_>) -> SdkResult<(
     },
     Capability {
         id: "crash_safe_persistence",
+        bridge_status: "supported",
         title: "Crash-safe atomic persistence",
         description: "Write a dirty-tracked state file through a temporary path, sync_all, and rename, flushing on PlayerQuitEvent and in on_disable.",
         api_stability: "recipe",
@@ -385,6 +399,7 @@ fn on_disable(ctx: &mut PluginContext<'_>, store: &mut Store) -> SdkResult<()> {
     },
     Capability {
         id: "world_uuid_guard",
+        bridge_status: "supported",
         title: "WorldUuid write guard",
         description: "Resolve a WorldUuid from ChunkWorldHost::world_uuid with a WorldUuid::for_world_id fallback, pre-validate it before world writes, and clear the guard in on_disable.",
         api_stability: "recipe",
@@ -419,6 +434,40 @@ pub fn all() -> &'static [Capability] {
 
 pub fn find(id: &str) -> Option<&'static Capability> {
     CAPABILITIES.iter().find(|capability| capability.id == id)
+}
+
+pub fn search_capabilities(query: &str) -> Vec<&'static Capability> {
+    let needle = query.trim().to_lowercase();
+    CAPABILITIES
+        .iter()
+        .filter(|capability| {
+            [
+                capability.id,
+                capability.host_trait,
+                capability.description,
+                capability.server_accessor,
+            ]
+            .iter()
+            .any(|field| field.to_lowercase().contains(&needle))
+        })
+        .collect()
+}
+
+pub fn compat_matrix() -> serde_json::Value {
+    serde_json::Value::Array(
+        CAPABILITIES
+            .iter()
+            .map(|capability| {
+                serde_json::json!({
+                    "id": capability.id,
+                    "trait_name": capability.host_trait,
+                    "live_server_host": "supported",
+                    "sunrise_sdk_bridge": capability.bridge_status,
+                    "owner_method": capability.owner_method
+                })
+            })
+            .collect(),
+    )
 }
 
 pub fn ids() -> Vec<&'static str> {
@@ -674,5 +723,58 @@ mod tests {
     fn find_rejects_unknown_ids() {
         assert!(find("not_a_host").is_none());
         assert!(find("Batch").is_none());
+    }
+
+    #[test]
+    fn search_matches_id_trait_summary_and_accessor_case_insensitively() {
+        assert_eq!(
+            search_capabilities("DISPLAY")
+                .iter()
+                .map(|capability| capability.id)
+                .collect::<Vec<_>>(),
+            vec!["display"]
+        );
+        assert!(
+            search_capabilities("BatchHost")
+                .iter()
+                .any(|capability| capability.id == "batch")
+        );
+        assert!(
+            search_capabilities("packet budget")
+                .iter()
+                .any(|capability| capability.id == "effect")
+        );
+        assert!(
+            search_capabilities("display_host()")
+                .iter()
+                .any(|capability| capability.id == "display")
+        );
+        assert!(
+            search_capabilities("multitick")
+                .iter()
+                .any(|capability| capability.id == "multitick_scheduler")
+        );
+        assert!(search_capabilities("no-such-capability").is_empty());
+        assert_eq!(search_capabilities("").len(), 14);
+    }
+
+    #[test]
+    fn compat_matrix_reports_supported_hosts_and_bridge_gaps() {
+        let matrix = compat_matrix();
+        let rows = matrix.as_array().cloned().unwrap_or_default();
+        assert_eq!(rows.len(), 14);
+        for row in rows {
+            assert_eq!(row["live_server_host"], "supported");
+            let id = row["id"].as_str().unwrap_or_default();
+            let capability = find(id).unwrap_or_else(|| panic!("missing capability {id}"));
+            assert_eq!(row["trait_name"], capability.host_trait);
+            assert_eq!(row["owner_method"], capability.owner_method);
+            let expected = if capability.api_stability == "recipe" {
+                "supported"
+            } else {
+                "bridge-gap"
+            };
+            assert_eq!(row["sunrise_sdk_bridge"], expected, "id {id}");
+        }
     }
 }

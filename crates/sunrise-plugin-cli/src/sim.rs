@@ -58,6 +58,36 @@ pub struct SimResult {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SimScenario {
+    pub plugin_type: Option<String>,
+    pub actions: Vec<String>,
+}
+
+pub fn parse_sim_scenario(content: &str) -> Result<SimScenario, String> {
+    let scenario: SimScenario =
+        toml::from_str(content).map_err(|err| format!("invalid sim scenario TOML: {err}"))?;
+    if scenario.actions.is_empty() {
+        return Err("sim scenario must define at least one action".to_owned());
+    }
+    if scenario
+        .actions
+        .iter()
+        .any(|action| action.trim().is_empty())
+    {
+        return Err("sim scenario actions must not be empty".to_owned());
+    }
+    Ok(scenario)
+}
+
+pub fn run_sim_scenario(plugin_dir: &Path, scenario_path: &Path) -> Result<SimResult, String> {
+    let content = fs::read_to_string(scenario_path)
+        .map_err(|err| format!("failed to read {}: {err}", scenario_path.display()))?;
+    let scenario = parse_sim_scenario(&content)?;
+    let script = scenario.actions.join("; ");
+    sim_plugin(plugin_dir, scenario.plugin_type.as_deref(), Some(&script))
+}
+
 struct TempDir {
     path: PathBuf,
 }
@@ -1327,5 +1357,46 @@ sunrise-plugin-sdk = { path = "../sdk", version = "8.1.2" }
         assert!(validate_ident("bad-name").is_err());
         assert!(validate_ident("1Bad").is_err());
         assert!(validate_ident("").is_err());
+    }
+
+    #[test]
+    fn parses_valid_sim_scenario_toml() {
+        let scenario = parse_sim_scenario(
+            r#"
+plugin_type = "DemoPlugin"
+actions = [
+    "join Alice",
+    "cmd Alice /hello there",
+    "tick 3",
+    "quit Alice",
+]
+"#,
+        )
+        .unwrap_or_else(|err| panic!("scenario should parse: {err}"));
+        assert_eq!(scenario.plugin_type.as_deref(), Some("DemoPlugin"));
+        assert_eq!(
+            scenario.actions,
+            vec![
+                "join Alice".to_owned(),
+                "cmd Alice /hello there".to_owned(),
+                "tick 3".to_owned(),
+                "quit Alice".to_owned(),
+            ]
+        );
+
+        let inferred = parse_sim_scenario("actions = [\"join Alice\"]")
+            .unwrap_or_else(|err| panic!("scenario without plugin_type should parse: {err}"));
+        assert_eq!(inferred.plugin_type, None);
+    }
+
+    #[test]
+    fn rejects_invalid_or_empty_sim_scenario_actions() {
+        assert!(parse_sim_scenario("").is_err());
+        assert!(parse_sim_scenario("plugin_type = \"DemoPlugin\"").is_err());
+        assert!(parse_sim_scenario("actions = []").is_err());
+        assert!(parse_sim_scenario("actions = [\"   \"]").is_err());
+        assert!(parse_sim_scenario("actions = [\"join Alice\", \"\"]").is_err());
+        assert!(parse_sim_scenario("actions = \"join Alice\"").is_err());
+        assert!(parse_sim_scenario("actions = [\"join Alice\"\n").is_err());
     }
 }
