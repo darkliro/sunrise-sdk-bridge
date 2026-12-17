@@ -218,6 +218,8 @@ fn scaffold_plugin_inner(
         "src/lib.rs".to_owned(),
         "LICENSE".to_owned(),
         "README.md".to_owned(),
+        "page.toml".to_owned(),
+        ".github/workflows/sunrise-release.yml".to_owned(),
     ];
 
     write_file(
@@ -233,6 +235,11 @@ fn scaffold_plugin_inner(
     write_file(
         &target.join("README.md"),
         &render_readme(name, variant, audit_notes),
+    )?;
+    write_file(&target.join("page.toml"), &render_page_toml(name))?;
+    write_file(
+        &target.join(".github/workflows/sunrise-release.yml"),
+        RELEASE_WORKFLOW,
     )?;
 
     let codegen_has_sim = generated_files.iter().any(|file| file.path == "sim.toml");
@@ -381,6 +388,27 @@ capabilities = [\"registries\"]\n\
 [native]\n\
 game = \"{NATIVE_GAME}\"\n\
 sunrise = \"{NATIVE_SUNRISE}\"\n"
+    )
+}
+
+const RELEASE_WORKFLOW: &str = "name: Sunrise Release\n\non:\n  push:\n    tags:\n      - \"v*\"\n\npermissions: {}\n\njobs:\n  release:\n    uses: sunrise-org/sunrise-mods/.github/workflows/release.yml@release-v1\n    permissions:\n      contents: write\n      id-token: write\n      attestations: write\n    with:\n      path: \".\"\n";
+
+fn render_page_toml(name: &str) -> String {
+    format!(
+        "name = \"{name}\"\n\
+summary = \"{name} plugin for Sunrise servers\"\n\
+description = \"{name} is a standalone Sunrise plugin built with the Sunrise SDK.\"\n\
+authors = [\"Sunrise SDK Bridge contributors\"]\n\
+license = \"MIT\"\n\
+categories = [\"utility\"]\n\
+\n\
+# Optional: uncomment to provide a registry icon.\n\
+# icon = \"assets/icon.png\"\n\
+\n\
+# Optional: uncomment to attach screenshots to the registry page.\n\
+# [[screenshots]]\n\
+# path = \"assets/screenshot.png\"\n\
+# caption = \"Describe the screenshot\"\n"
     )
 }
 
@@ -1119,6 +1147,8 @@ mod tests {
                 "src/lib.rs",
                 "LICENSE",
                 "README.md",
+                "page.toml",
+                ".github/workflows/sunrise-release.yml",
                 "sim.toml"
             ]
         );
@@ -1178,6 +1208,64 @@ mod tests {
         assert!(sim.contains("assert_msg Hello, TestPlayer!"));
         assert!(sim.contains("quit TestPlayer"));
         assert!(!sim.contains("[[cases]]"));
+    }
+
+    #[test]
+    fn scaffold_writes_registry_page_and_release_workflow() {
+        let temp = TempDir::new("registry");
+        let target = temp.path().join("registry-plugin");
+        let result = scaffold_plugin("registry-plugin", Some(&target), &[])
+            .unwrap_or_else(|err| panic!("scaffold failed: {err}"));
+        assert!(result.files.contains(&"page.toml".to_owned()));
+        assert!(
+            result
+                .files
+                .contains(&".github/workflows/sunrise-release.yml".to_owned())
+        );
+
+        let page = fs::read_to_string(target.join("page.toml")).unwrap_or_default();
+        let parsed: toml::Value =
+            toml::from_str(&page).unwrap_or_else(|err| panic!("page.toml must parse: {err}"));
+        assert_eq!(parsed["name"].as_str(), Some("registry-plugin"));
+        assert!(
+            parsed["summary"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert!(
+            parsed["description"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert!(
+            parsed["authors"]
+                .as_array()
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert_eq!(parsed["license"].as_str(), Some("MIT"));
+        assert_eq!(parsed["categories"].as_array().map(Vec::len), Some(1));
+        assert_eq!(parsed["categories"][0].as_str(), Some("utility"));
+        assert!(page.contains("# icon"));
+        assert!(page.contains("# [[screenshots]]"));
+
+        let workflow = fs::read_to_string(target.join(".github/workflows/sunrise-release.yml"))
+            .unwrap_or_default();
+        assert!(
+            workflow.contains("sunrise-org/sunrise-mods/.github/workflows/release.yml@release-v1")
+        );
+        assert!(workflow.contains("tags:"));
+        assert!(workflow.contains("- \"v*\""));
+        assert!(workflow.contains("permissions: {}"));
+        assert!(workflow.contains("contents: write"));
+        assert!(workflow.contains("id-token: write"));
+        assert!(workflow.contains("attestations: write"));
+        assert!(workflow.contains("path: \".\""));
+        let parsed_workflow: serde_yaml::Value = serde_yaml::from_str(&workflow)
+            .unwrap_or_else(|err| panic!("release workflow must parse: {err}"));
+        assert_eq!(
+            parsed_workflow["jobs"]["release"]["uses"].as_str(),
+            Some("sunrise-org/sunrise-mods/.github/workflows/release.yml@release-v1")
+        );
     }
 
     #[test]
