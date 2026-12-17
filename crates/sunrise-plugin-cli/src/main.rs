@@ -7,6 +7,7 @@ mod check;
 mod codegen;
 mod contracts;
 mod doctor;
+mod install;
 mod java_audit;
 mod java_project;
 mod java_syntax;
@@ -57,6 +58,7 @@ fn run() -> Result<ExitCode, String> {
         "lookup" => cmd_lookup(&args[1..]),
         "compat" => cmd_compat(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
+        "install" => install::run_cli(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
@@ -680,9 +682,9 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
     Ok(())
 }
 
-fn print_usage() {
+pub(crate) fn print_usage() {
     println!(
-        "sunrise-plugin - Sunrise SDK 8.1.2 plugin toolkit v0.7.1\n\
+        "sunrise-plugin - Sunrise SDK 8.1.2 plugin toolkit v0.7.2\n\
 \n\
 USAGE:\n\
     sunrise-plugin scaffold [name] [--capabilities <csv>] [--variant minimal|standard|storage] [--from-audit <audit.json> | --java-dir <java_dir>] [--out <dir>]\n\
@@ -693,6 +695,8 @@ USAGE:\n\
     sunrise-plugin check <path> [--cargo]\n\
     sunrise-plugin pack <plugin_dir> <out.smod> [--release] [--locked]\n\
     sunrise-plugin sim <plugin_dir> [--scenario <file.sim.toml>] [--plugin-type <StructName>] [--actions \"<script>\"] [--host live|bridge-strict]\n\
+    sunrise-plugin install <plugin-id> [--catalog <path-or-url>] [--out <dir>] [--json]\n\
+    sunrise-plugin install --list [--catalog <path-or-url>] [--json]\n\
     sunrise-plugin audit-java <dir> [--markdown]\n\
     sunrise-plugin bench <plugin_dir> [--ticks N] [--events-per-tick N] [--slo-p99-ms F] [--slo-max-ms F] [--release]\n\
     sunrise-plugin port-slice <java_dir> [--out-dir <dir>] [--markdown]\n\
@@ -713,6 +717,7 @@ COMMANDS:\n\
                 assert_msg, assert_no_msg, quit) or a .sim.toml scenario with actions or\n\
                 multi-case [[cases]]; permission nodes stay fail-closed unless granted;\n\
                 --host bridge-strict exposes only live host stubs to catch bridge gaps\n\
+    install     Install a catalog plugin's .smod with SHA-256 and archive verification, or list catalog plugins\n\
     audit-java  Audit a Java plugin directory and print JSON results, or Markdown migration plan with --markdown\n\
     bench       Boot a plugin in a temporary bench harness and report MSPT percentiles against SLOs\n\
     port-slice  Extract atomic Java port slices, optionally writing slice files and/or Markdown\n\

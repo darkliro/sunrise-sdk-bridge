@@ -24,6 +24,13 @@ pub struct VerifyReport {
     pub errors: Vec<String>,
 }
 
+pub fn verify_smod(path: &Path) -> Result<VerifyReport, String> {
+    if !path.is_file() {
+        return Err(format!("archive {} does not exist", path.display()));
+    }
+    verify_existing_smod(path)
+}
+
 pub fn run_verify(plugin_dir: &Path) -> Result<VerifyReport, String> {
     if plugin_dir.is_file() {
         return verify_existing_smod(plugin_dir);
