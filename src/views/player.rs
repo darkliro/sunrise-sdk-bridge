@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use mod_api::{
     Host, MenuRef as ModMenuRef, MenuReplace, PlayerAbilities as ModPlayerAbilities,
-    PlayerRef as ModPlayerRef, Pose as ModPose, ServerHost, Text,
+    PlayerBodyRef as ModPlayerBodyRef, PlayerRef as ModPlayerRef, Pose as ModPose, ServerHost,
+    Text,
 };
 use sunrise_plugin_sdk::admin::ResourcePackRequest;
 use sunrise_plugin_sdk::attribute::{Attribute, AttributeInstance};
@@ -88,11 +89,11 @@ pub struct PlayerView<'a> {
 }
 
 impl<'a> PlayerView<'a> {
-    pub fn new(host: &'a mut dyn ServerHost, player: ModPlayerRef) -> Self {
+    pub fn new(host: &'a mut dyn ServerHost, player: ModPlayerRef) -> Option<Self> {
         let handle = NativePlayerHandle::new(player);
-        let entity = handle.player().entity();
         let (snapshot, inventory, ender_chest) = {
             let host_ref: &dyn Host = &*host;
+            let entity = handle.body(host_ref)?.entity();
             (
                 load_living_snapshot(host_ref, entity),
                 load_player_inventory(host_ref, handle.player()),
@@ -102,7 +103,7 @@ impl<'a> PlayerView<'a> {
         let original_inventory = inventory.get_contents();
         let original_ender_chest = ender_chest.get_contents();
         let original_attributes = snapshot.attributes.clone();
-        Self {
+        Some(Self {
             host,
             handle,
             inventory,
@@ -119,7 +120,7 @@ impl<'a> PlayerView<'a> {
             open_view: None,
             open_menu: None,
             open_original_items: Vec::new(),
-        }
+        })
     }
 
     fn host_ref(&self) -> &dyn Host {
@@ -130,8 +131,12 @@ impl<'a> PlayerView<'a> {
         self.handle.player()
     }
 
-    fn entity(&self) -> mod_api::EntityRef {
-        self.handle.player().entity()
+    fn body(&self) -> Option<ModPlayerBodyRef> {
+        self.handle.body(self.host_ref())
+    }
+
+    fn entity(&self) -> Option<mod_api::EntityRef> {
+        self.body().map(ModPlayerBodyRef::entity)
     }
 
     fn current_abilities(&self) -> ModPlayerAbilities {
@@ -261,13 +266,14 @@ impl Drop for PlayerView<'_> {
         let _ = self.flush_open_view_items();
         let _ = self.flush_inventory();
         let _ = self.flush_ender_chest();
-        let entity = self.entity();
-        flush_living_attributes(
-            &mut *self.host,
-            entity,
-            &self.attributes,
-            &self.original_attributes,
-        );
+        if let Some(entity) = self.entity() {
+            flush_living_attributes(
+                &mut *self.host,
+                entity,
+                &self.attributes,
+                &self.original_attributes,
+            );
+        }
     }
 }
 
@@ -293,13 +299,22 @@ impl Player for PlayerView<'_> {
                 .unwrap_or("minecraft:overworld"),
         );
         let entity = self.entity();
-        let [x, y, z] = entity.position(host).unwrap_or([0.0; 3]);
-        let [yaw, pitch] = entity.rotation(host).unwrap_or([0.0; 2]);
+        let [x, y, z] = entity
+            .and_then(|entity| entity.position(host))
+            .unwrap_or([0.0; 3]);
+        let [yaw, pitch] = entity
+            .and_then(|entity| entity.rotation(host))
+            .unwrap_or([0.0; 2]);
         Location::new(world, x, y, z, yaw, pitch)
     }
 
     fn teleport(&mut self, dest: Location) -> SdkResult<()> {
-        if self.entity().teleport_to(
+        let Some(entity) = self.entity() else {
+            return Err(SdkError::Unsupported(
+                "player body is unavailable".to_owned(),
+            ));
+        };
+        if entity.teleport_to(
             &mut *self.host,
             [dest.x, dest.y, dest.z],
             Some([dest.yaw, dest.pitch]),
@@ -327,7 +342,8 @@ impl Player for PlayerView<'_> {
 
     fn health(&self) -> f64 {
         let host = self.host_ref();
-        host.living(self.entity())
+        self.entity()
+            .and_then(|entity| host.living(entity))
             .and_then(|living| living.health(host))
             .map(f64::from)
             .unwrap_or(0.0)
@@ -339,7 +355,9 @@ impl Player for PlayerView<'_> {
                 "health must be finite".to_owned(),
             ));
         }
-        let living = self.host_ref().living(self.entity());
+        let living = self
+            .entity()
+            .and_then(|entity| self.host_ref().living(entity));
         let applied = living
             .map(|living| living.set_health(&mut *self.host, health as f32))
             .unwrap_or(false);
@@ -675,7 +693,10 @@ impl Player for PlayerView<'_> {
         } else {
             self.potion_effects.push(effect.clone());
         }
-        let Some(living) = self.host_ref().living(self.entity()) else {
+        let Some(living) = self
+            .entity()
+            .and_then(|entity| self.host_ref().living(entity))
+        else {
             return;
         };
         if let Some(native) = sdk_effect_to_mod(self.host_ref(), &effect) {
@@ -687,7 +708,9 @@ impl Player for PlayerView<'_> {
         self.potion_effects
             .retain(|effect| effect.effect_type() != kind);
         let id = kind.to_string();
-        let living = self.host_ref().living(self.entity());
+        let living = self
+            .entity()
+            .and_then(|entity| self.host_ref().living(entity));
         let key = self.host_ref().effect_key(&id);
         if let (Some(living), Some(key)) = (living, key) {
             let _ = living.remove_effect(&mut *self.host, key);
@@ -704,19 +727,23 @@ impl Player for PlayerView<'_> {
 
     fn velocity(&self) -> Vec3 {
         self.entity()
-            .delta_movement(self.host_ref())
+            .and_then(|entity| entity.delta_movement(self.host_ref()))
             .map(|[x, y, z]| Vec3::new(x, y, z))
             .unwrap_or_default()
     }
 
     fn set_velocity(&mut self, v: Vec3) {
-        let entity = self.entity();
+        let Some(entity) = self.entity() else {
+            return;
+        };
         let _ = entity.set_delta_movement(&mut *self.host, [v.x, v.y, v.z]);
         let _ = entity.sync_velocity(&mut *self.host);
     }
 
     fn is_sneaking(&self) -> bool {
-        self.entity().is_crouching(self.host_ref()).unwrap_or(false)
+        self.entity()
+            .and_then(|entity| entity.is_crouching(self.host_ref()))
+            .unwrap_or(false)
     }
 
     fn set_sneaking(&mut self, sneaking: bool) {
@@ -725,7 +752,9 @@ impl Player for PlayerView<'_> {
         } else {
             ModPose::Standing
         };
-        let entity = self.entity();
+        let Some(entity) = self.entity() else {
+            return;
+        };
         let _ = entity.set_pose(&mut *self.host, pose, sneaking);
     }
 
@@ -738,8 +767,12 @@ impl Player for PlayerView<'_> {
                 .unwrap_or("minecraft:overworld"),
         );
         let entity = self.entity();
-        let [x, y, z] = entity.eye_position(host).unwrap_or([0.0; 3]);
-        let [yaw, pitch] = entity.rotation(host).unwrap_or([0.0; 2]);
+        let [x, y, z] = entity
+            .and_then(|entity| entity.eye_position(host))
+            .unwrap_or([0.0; 3]);
+        let [yaw, pitch] = entity
+            .and_then(|entity| entity.rotation(host))
+            .unwrap_or([0.0; 2]);
         Location::new(world, x, y, z, yaw, pitch)
     }
 

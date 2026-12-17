@@ -158,7 +158,8 @@ pub fn on_player_move(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::Pl
     let world = {
         let host = ctx.host();
         host.player(event.player)
-            .and_then(|player| player.entity().level(&*host))
+            .and_then(|player| player.body(&*host))
+            .and_then(|body| body.entity().level(&*host))
             .map(|level| world_id_for(level.dimension_id()))
             .unwrap_or_else(|| world_id_for("minecraft:overworld"))
     };
@@ -211,9 +212,12 @@ pub fn on_player_respawned(
 ) {
     let (world, pos, rotation) = {
         let host = ctx.host();
-        match host.player(event.player) {
-            Some(player) => {
-                let entity = player.entity();
+        match host
+            .player(event.player)
+            .and_then(|player| player.body(&*host))
+        {
+            Some(body) => {
+                let entity = body.entity();
                 let world = entity
                     .level(&*host)
                     .map(|level| world_id_for(level.dimension_id()))

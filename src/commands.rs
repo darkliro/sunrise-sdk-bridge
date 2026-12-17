@@ -3,8 +3,15 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Weak};
 
-use mod_api::__private::{CommandExecutor, game::player_ref, split_command_registration};
-use mod_api::{DimensionKey, EntityRef, PermissionLevel, ServerHost as ModServerHost, WorldEpoch};
+use mod_api::__private::{
+    CommandExecutor,
+    game::{player_body_ref, player_ref},
+    split_command_registration,
+};
+use mod_api::{
+    DimensionKey, EntityRef, Incarnation, PermissionLevel, PlayerRecord,
+    ServerHost as ModServerHost, WorldEpoch,
+};
 use sunrise_plugin_sdk::actor::{CommandActor, MessageSink, VecMessageSink};
 use sunrise_plugin_sdk::brigadier::ArgumentType;
 use sunrise_plugin_sdk::command::{ArgSpec, CommandContext, CommandHandler, CommandSpec};
@@ -556,8 +563,25 @@ fn export_sdk_command(weak: Weak<BridgeRuntime>, usage: String) -> mod_api::Comm
     })
 }
 
+fn fake_native_entity() -> EntityRef {
+    EntityRef::new(
+        WorldEpoch::new(0),
+        mod_api::EntityId::new(1).expect("nonzero fake entity id"),
+        Incarnation::new(1).expect("nonzero fake incarnation"),
+    )
+}
+
 fn fake_native_player(id: PlayerId) -> mod_api::PlayerRef {
-    player_ref(EntityRef::new(WorldEpoch::new(0), 0), id.as_u128())
+    player_ref(
+        WorldEpoch::new(0),
+        PlayerRecord::new(1).expect("nonzero fake player record"),
+        id.as_u128(),
+    )
+}
+
+fn fake_native_body(id: PlayerId) -> mod_api::PlayerBodyRef {
+    let entity = fake_native_entity();
+    player_body_ref(fake_native_player(id), entity.id(), entity.incarnation())
 }
 
 fn resolve_native_player(
@@ -690,14 +714,14 @@ fn parse_native_argument_value(
         },
         NativeArgKind::Entity => match next_token(tokens, index) {
             Some(token) => match resolve_native_player(token, server, actor) {
-                Some(player) => Value::Entity(player.entity()),
+                Some(_) => Value::Entity(fake_native_entity()),
                 None => Value::String(token.to_owned()),
             },
             None => Value::String(String::new()),
         },
         NativeArgKind::Entities => match next_token(tokens, index) {
             Some(token) => match resolve_native_player(token, server, actor) {
-                Some(player) => Value::Entities(vec![player.entity()]),
+                Some(_) => Value::Entities(vec![fake_native_entity()]),
                 None => Value::String(token.to_owned()),
             },
             None => Value::String(String::new()),
@@ -802,6 +826,7 @@ pub(crate) fn adapt_command(
                         }
                     });
                     let native_player = fake_native_player(player.id);
+                    let native_body = fake_native_body(player.id);
                     let resolved_location = resolved_location.as_ref().or(location.as_ref());
                     let (dimension, position, rotation) = match resolved_location {
                         Some(location) => (
@@ -819,7 +844,7 @@ pub(crate) fn adapt_command(
                         dimension,
                         position,
                         rotation,
-                        Some(native_player),
+                        Some(native_body),
                     )
                 }
                 _ => return CommandResult::Error("unsupported command source".to_owned()),

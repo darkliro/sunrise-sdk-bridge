@@ -147,6 +147,9 @@ fn run_exported_as_player(
     literals: &[&str],
     player: mod_api::PlayerRef,
 ) -> Result<i32, String> {
+    let body = host
+        .player_body(player)
+        .expect("exported command player has a body");
     let mut registrations: Vec<mod_api::Answered<mod_api::CommandRegistration>> = Vec::new();
     mod_api::dispatch_register_commands(host, &mut registrations);
     for answered in registrations {
@@ -167,7 +170,7 @@ fn run_exported_as_player(
             [0.0, 0.0, 0.0],
             [0.0, 0.0],
         )
-        .with_player(player);
+        .with_player(body);
         let source = mod_api::CommandSource::Player {
             player,
             permission: PermissionLevel::All,
@@ -337,9 +340,10 @@ fn smp_all_in_one_plugins_boot_interop_and_survive_20_tick_soak() {
             );
             assert!(!break_cancelled, "block break vetoed on tick {tick}");
             let mut place_cancelled = false;
+            let ada_entity = host.player_body(ada).expect("Ada has a body").entity();
             mod_api::dispatch_entity_place(
                 &mut host,
-                Some(ada.entity()),
+                Some(ada_entity),
                 mod_api::BlockPos::new(place_pos[0], place_pos[1], place_pos[2]),
                 stone,
                 air,

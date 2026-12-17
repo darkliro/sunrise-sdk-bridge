@@ -2,19 +2,20 @@ use std::collections::BTreeMap;
 use std::ops::ControlFlow;
 
 use mod_api::prelude::{
-    BlockStatesHost, Commands, EntitiesHost, EntityIdentityBackend, EntityPositionBackend,
-    EntityStanceBackend, LevelBlocksBackend, LevelBlocksBackendMut, Levels, LivingHost, Messages,
-    PlayerExperienceBackend, PlayerExperienceBackendMut, PlayerFoodBackend, PlayerFoodBackendMut,
-    PlayerInventoryBackend, PlayerMessagesBackendMut, PlayerModesBackend, PlayerSessionBackend,
-    PlayerWorldBackend, Players, PlayersHost, ScoreboardServerHost, ServicesServerHost,
-    WorldEditBackendMut,
+    BlockStatesHost, Commands, EntitiesBackend, EntitiesHost, EntityIdentityBackend,
+    EntityPositionBackend, EntityStanceBackend, LevelBlocksBackend, LevelBlocksBackendMut, Levels,
+    LivingHost, Messages, PlayerExperienceBackend, PlayerExperienceBackendMut, PlayerFoodBackend,
+    PlayerFoodBackendMut, PlayerInventoryBackend, PlayerMessagesBackendMut, PlayerModesBackend,
+    PlayerSessionBackend, PlayerWorldBackend, Players, PlayersHost, ScoreboardServerHost,
+    ServicesServerHost, WorldEditBackendMut,
 };
 use mod_api::{
     Backend, BackendMut, BackendMutRef, BackendRef, BlockEdit, BlockEditError, BlockKey,
-    BlockState, BlockUpdateFlags, DimensionKey, EntityRef, FluidKey, GameMode, Host, Identifier,
-    InventoryView, LevelRef, LevelWriteError, ObjectiveError, PlayerAbilities, PlayerExperience,
-    PlayerFood, PlayerRef, PlayerWorldRefusal, ServerHost, ServerReadError, Sidebar, SoundSource,
-    TeamError, Text, TextFormError, TransactionContext, TransactionScopeError, WorldEpoch,
+    BlockState, BlockUpdateFlags, DimensionKey, EntityId, EntityRef, FluidKey, GameMode, Host,
+    Identifier, Incarnation, InventoryView, LevelRef, LevelWriteError, ObjectiveError,
+    PlayerAbilities, PlayerBodyRef, PlayerExperience, PlayerFood, PlayerRecord, PlayerRef,
+    PlayerWorldRefusal, ServerHost, ServerReadError, Sidebar, SoundSource, TeamError, Text,
+    TextFormError, TransactionContext, TransactionScopeError, WorldEpoch,
 };
 
 fn ensure_block_keys() {
@@ -113,14 +114,34 @@ impl NativeHost {
     fn find_player_by_entity(&self, entity: EntityRef) -> Option<&NativePlayer> {
         self.online
             .iter()
-            .find(|player| player.entity_id == entity.id())
+            .find(|player| player.entity_id == entity.id().get())
+    }
+
+    fn entity_ref_for(&self, entity_id: u32) -> Option<EntityRef> {
+        Some(EntityRef::new(
+            self.level.epoch(),
+            EntityId::new(entity_id)?,
+            Incarnation::new(1)?,
+        ))
     }
 
     fn player_ref_for(&self, uuid: u128) -> Option<PlayerRef> {
         let player = self.find_player_by_uuid(uuid)?;
+        let record = PlayerRecord::new(u64::from(player.entity_id).max(1))?;
         Some(mod_api::__private::game::player_ref(
-            EntityRef::new(self.level.epoch(), player.entity_id),
+            self.level.epoch(),
+            record,
             player.uuid,
+        ))
+    }
+
+    pub fn player_body(&self, player: PlayerRef) -> Option<PlayerBodyRef> {
+        let native = self.find_player_by_ref(player)?;
+        let entity = self.entity_ref_for(native.entity_id)?;
+        Some(mod_api::__private::game::player_body_ref(
+            self.player_ref_for(native.uuid)?,
+            entity.id(),
+            entity.incarnation(),
         ))
     }
 }
@@ -168,6 +189,7 @@ mod_api::impl_backend_areas!(
     NativeHost,
     except(
         entity_identity,
+        entities,
         entity_position,
         entity_stance,
         level_blocks,
@@ -191,12 +213,48 @@ mod_api::impl_backend_mut_areas!(
     )
 );
 
+impl EntitiesBackend for NativeHost {
+    fn experience_orb_value(
+        &self,
+        _orb: mod_api::ExperienceOrbRef,
+    ) -> Result<i32, mod_api::LevelReadError> {
+        Err(mod_api::LevelReadError::Unavailable)
+    }
+
+    fn experience_orb_count(
+        &self,
+        _orb: mod_api::ExperienceOrbRef,
+    ) -> Result<u32, mod_api::LevelReadError> {
+        Err(mod_api::LevelReadError::Unavailable)
+    }
+
+    fn experience_orb_age(
+        &self,
+        _orb: mod_api::ExperienceOrbRef,
+    ) -> Result<i32, mod_api::LevelReadError> {
+        Err(mod_api::LevelReadError::Unavailable)
+    }
+
+    fn entity_residency(&self, entity: EntityRef) -> mod_api::EntityResidency {
+        if self.find_player_by_entity(entity).is_some() {
+            mod_api::EntityResidency::InPlace
+        } else {
+            mod_api::EntityResidency::Gone
+        }
+    }
+
+    fn player_body(&self, player: PlayerRef) -> Option<PlayerBodyRef> {
+        NativeHost::player_body(self, player)
+    }
+}
+
 impl EntitiesHost for NativeHost {
     fn entity(&self, id: u32) -> Option<EntityRef> {
         self.online
             .iter()
             .any(|player| player.entity_id == id)
-            .then(|| EntityRef::new(self.level.epoch(), id))
+            .then(|| self.entity_ref_for(id))
+            .flatten()
     }
 
     fn level(&self, dimension: &str) -> Option<LevelRef> {

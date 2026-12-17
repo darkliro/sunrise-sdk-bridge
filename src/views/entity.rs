@@ -269,7 +269,7 @@ impl<'a> EntityView<'a> {
         let uuid = entity
             .uuid(&mut *host)
             .map(EntityUuid::new)
-            .unwrap_or_else(|| EntityUuid::new(u128::from(entity.id())));
+            .unwrap_or_else(|| EntityUuid::new(u128::from(entity.id().get())));
         let kind = entity_kind_for(&*host, entity);
         let custom_name = entity
             .custom_name(&*host)
@@ -311,7 +311,7 @@ impl Drop for EntityView<'_> {
 
 impl Entity for EntityView<'_> {
     fn entity_id(&self) -> EntityId {
-        EntityId::new(u64::from(self.entity.id()))
+        EntityId::new(u64::from(self.entity.id().get()))
     }
 
     fn entity_uuid(&self) -> EntityUuid {
@@ -590,14 +590,18 @@ impl LivingEntity for EntityView<'_> {
 
 #[cfg(test)]
 mod tests {
-    use mod_api::{EntityRef as ModEntityRef, WorldEpoch};
+    use mod_api::{EntityId as ModEntityId, EntityRef as ModEntityRef, Incarnation, WorldEpoch};
 
     use super::*;
     use crate::views::test_support::TestHost;
 
     #[test]
     fn entity_view_reads_handle_position_and_world() {
-        let entity_ref = ModEntityRef::new(WorldEpoch::new(1), 42);
+        let entity_ref = ModEntityRef::new(
+            WorldEpoch::new(1),
+            ModEntityId::new(42).expect("nonzero entity id"),
+            Incarnation::new(1).expect("nonzero incarnation"),
+        );
         let mut host = TestHost {
             position: Some([1.5, 64.0, -3.5]),
             rotation: Some([90.0, 15.0]),

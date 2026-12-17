@@ -395,10 +395,14 @@ fn coreprotect_plugin_boots_with_live_scheduler_and_logs_block_hooks() {
         );
         assert!(!break_cancelled, "block break hook was unexpectedly vetoed");
 
+        let player_entity = host
+            .player_body(player)
+            .expect("player has a body")
+            .entity();
         let mut place_cancelled = false;
         mod_api::dispatch_entity_place(
             host,
-            Some(player.entity()),
+            Some(player_entity),
             mod_api::BlockPos::new(9, 64, 8),
             stone,
             air,
@@ -501,7 +505,7 @@ fn smod_loader_validates_perms_directory_and_prepares_source_harness() {
     assert!(cargo_toml.contains("name = \"sunrise-sdk-bridge-source-harness\""));
     assert!(cargo_toml.contains("sunrise_perms = { package = \"sunrise-perms\""));
     assert!(cargo_toml.contains("sunrise-sdk-bridge = { path = "));
-    assert!(cargo_toml.contains("sunrise-mod-api = { path = "));
+    assert!(cargo_toml.contains("sunrise-mod-api = { git = \"https://github.com/sunrise-org/sunrise\", rev = \"f13a001ba3f9b0f7f8a209e84b01268c6c0ce31b\", features = [\"testing\"] }"));
 
     let main_rs = std::fs::read_to_string(&plan.harness_main).expect("read harness main");
     assert!(main_rs.contains("use sunrise_perms::SunrisePermsPlugin as PluginType;"));
@@ -613,6 +617,9 @@ fn sdk_command_with_permission_is_exported_at_level_zero_and_uses_provider() {
             command.usage
         );
 
+        let native_body = host
+            .player_body(native_player)
+            .expect("native player has a body");
         let invocation = mod_api::CommandInvocation::new(
             vec![
                 "lp".to_owned(),
@@ -625,7 +632,7 @@ fn sdk_command_with_permission_is_exported_at_level_zero_and_uses_provider() {
             [0.0, 0.0, 0.0],
             [0.0, 0.0],
         )
-        .with_player(native_player);
+        .with_player(native_body);
         let source = mod_api::CommandSource::Player {
             player: native_player,
             permission: PermissionLevel::All,

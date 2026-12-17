@@ -120,7 +120,11 @@ impl World for WorldView<'_> {
             let [yaw, pitch] = entity.rotation(host).unwrap_or([0.0, 0.0]);
             let location = Location::new(self.id.clone(), x, y, z, yaw, pitch);
             if bounds.contains(location.block_pos()) {
-                found.push(EntitySnapshot::new(u64::from(entity.id()), kind, location));
+                found.push(EntitySnapshot::new(
+                    u64::from(entity.id().get()),
+                    kind,
+                    location,
+                ));
             }
             ControlFlow::Continue(())
         });
@@ -250,7 +254,7 @@ impl World for WorldView<'_> {
             [location.x, location.y, location.z],
             Compound::new(),
         ) {
-            Ok(Some(entity)) => Ok(EntityId::new(u64::from(entity.id()))),
+            Ok(Some(entity)) => Ok(EntityId::new(u64::from(entity.id().get()))),
             Ok(None) => Err(SdkError::PluginError(format!(
                 "the host did not spawn {kind}"
             ))),
@@ -268,7 +272,7 @@ impl World for WorldView<'_> {
             native_stack,
             10,
         ) {
-            Ok(Some(entity)) => Ok(EntityId::new(u64::from(entity.id()))),
+            Ok(Some(entity)) => Ok(EntityId::new(u64::from(entity.id().get()))),
             Ok(None) => Err(SdkError::Unsupported("item drop was refused".to_owned())),
             Err(error) => Err(stack_write_error("item drop", error)),
         }
@@ -322,7 +326,7 @@ impl World for WorldView<'_> {
             [location.x + 4.0, location.y + 4.0, location.z + 4.0],
             &mut |entity| {
                 if entity_has_kind(host, entity, "minecraft:lightning_bolt") {
-                    found = Some(EntityId::new(u64::from(entity.id())));
+                    found = Some(EntityId::new(u64::from(entity.id().get())));
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
@@ -387,7 +391,7 @@ impl World for WorldView<'_> {
                     location.block_pos().z,
                 );
                 Some(RayTraceHit::entity(
-                    EntityId::new(u64::from(hit.entity.id())),
+                    EntityId::new(u64::from(hit.entity.id().get())),
                     block_pos,
                     location,
                     entered_face(direction),
@@ -494,7 +498,10 @@ impl World for WorldView<'_> {
         let Some(player) = self.host.player(player.as_u128()) else {
             return false;
         };
-        let mut view = EntityView::new(&mut *self.host, player.entity());
+        let Some(body) = player.body(&*self.host) else {
+            return false;
+        };
+        let mut view = EntityView::new(&mut *self.host, body.entity());
         f(&mut view);
         true
     }
@@ -668,8 +675,8 @@ fn level_write_error(operation: &str, error: LevelWriteError) -> SdkError {
         LevelWriteError::InvalidDispenser => {
             SdkError::Unsupported(format!("{operation}: invalid dispenser"))
         }
-        LevelWriteError::InTransaction => {
-            SdkError::Unsupported(format!("{operation}: cannot run inside a transaction"))
+        LevelWriteError::Unsettled => {
+            SdkError::Unsupported(format!("{operation}: level state is unsettled"))
         }
         _ => SdkError::Unsupported(format!("{operation} failed: {error:?}")),
     }

@@ -82,7 +82,11 @@ fn player_for_entity(host: &dyn mod_api::ServerHost, entity: mod_api::EntityRef)
     host.players()
         .server_players()
         .into_iter()
-        .find(|player| player.entity().id() == entity.id())
+        .find(|player| {
+            player
+                .body(host)
+                .is_some_and(|body| body.entity().id() == entity.id())
+        })
         .map(|player| PlayerId::new(player.uuid()))
         .unwrap_or(PlayerId::new(0))
 }
@@ -115,8 +119,8 @@ pub fn on_break_block(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::Br
         match host.players().acting_player() {
             Some(actor) => {
                 let world = actor
-                    .entity()
-                    .level(&*host)
+                    .body(&*host)
+                    .and_then(|body| body.entity().level(&*host))
                     .map(|level| world_id_for(level.dimension_id()))
                     .unwrap_or_else(|| world_id_for("minecraft:overworld"));
                 (PlayerId::new(actor.uuid()), world)
@@ -200,7 +204,8 @@ pub fn on_block_ignite(
             .server_players()
             .into_iter()
             .find(|player| player.uuid() == uuid)
-            .map(|player| EntityId::new(u64::from(player.entity().id()))),
+            .and_then(|player| player.body(host))
+            .map(|body| EntityId::new(u64::from(body.id().get()))),
         _ => None,
     };
     let mut sdk_event = BlockIgniteEvent {

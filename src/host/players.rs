@@ -26,16 +26,21 @@ impl NativePlayerHandle {
         self.player
     }
 
+    pub(crate) fn body(self, host: &dyn Host) -> Option<mod_api::PlayerBodyRef> {
+        self.player.body(host)
+    }
+
     pub(crate) fn uuid(self) -> PlayerId {
         PlayerId::new(self.player.uuid())
     }
 
-    pub(crate) fn native_entity_id(self) -> u32 {
-        self.player.entity().id()
+    pub(crate) fn native_entity_id(self, host: &dyn Host) -> Option<u32> {
+        self.player.body(host).map(|body| body.id().get())
     }
 
-    pub(crate) fn matches_entity(self, entity_id: EntityId) -> bool {
-        u64::from(self.native_entity_id()) == entity_id.as_u64()
+    pub(crate) fn matches_entity(self, host: &dyn Host, entity_id: EntityId) -> bool {
+        self.native_entity_id(host)
+            .is_some_and(|id| u64::from(id) == entity_id.as_u64())
     }
 
     pub(crate) fn to_sdk(self, host: &dyn Host) -> PlayerRef {
@@ -81,7 +86,9 @@ pub(crate) fn player_by_entity(host: &dyn ServerHost, entity_id: EntityId) -> Op
         .into_iter()
         .find_map(|player| {
             let handle = NativePlayerHandle::new(player);
-            handle.matches_entity(entity_id).then(|| handle.uuid())
+            handle
+                .matches_entity(&*host, entity_id)
+                .then(|| handle.uuid())
         })
 }
 
@@ -93,7 +100,9 @@ pub(crate) fn with_player(
     let Some(handle) = NativePlayerHandle::resolve(&*host, id) else {
         return false;
     };
-    let mut view = PlayerView::new(host, handle.player());
+    let Some(mut view) = PlayerView::new(host, handle.player()) else {
+        return false;
+    };
     f(&mut view);
     true
 }

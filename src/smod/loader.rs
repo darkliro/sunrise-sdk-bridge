@@ -8,8 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::package::{
-    CargoPluginInfo, SmodDiagnostic, SmodManifest, cargo_dependency_path, parse_cargo_plugin_info,
-    validate_smod_directory,
+    CargoPluginInfo, SmodDiagnostic, SmodManifest, cargo_dependency_fields,
+    parse_cargo_plugin_info, validate_smod_directory,
 };
 
 /// Planned source-build harness for one `.smod` plugin source tree.
@@ -168,7 +168,7 @@ fn resolve_bridge_root() -> Result<PathBuf, Vec<SmodDiagnostic>> {
 
 fn resolve_bridge_dependencies(
     bridge_root: &Path,
-) -> Result<(PathBuf, PathBuf), Vec<SmodDiagnostic>> {
+) -> Result<(PathBuf, String), Vec<SmodDiagnostic>> {
     let cargo_path = bridge_root.join("Cargo.toml");
     let text = fs::read_to_string(&cargo_path).map_err(|error| {
         vec![SmodDiagnostic::new(
@@ -177,23 +177,49 @@ fn resolve_bridge_dependencies(
             format!("failed to read bridge Cargo.toml: {error}"),
         )]
     })?;
-    let mod_api_path = cargo_dependency_path(&text, "sunrise-mod-api").ok_or_else(|| {
+    let fields = cargo_dependency_fields(&text, "sunrise-mod-api").ok_or_else(|| {
         vec![SmodDiagnostic::new(
             "E_SMOD_BRIDGE_DEPENDENCY",
             cargo_path.display().to_string(),
-            "bridge Cargo.toml does not declare a path dependency for sunrise-mod-api",
+            "bridge Cargo.toml does not declare a path or git dependency for sunrise-mod-api",
         )]
     })?;
     let bridge_dep = bridge_root.to_path_buf();
-    let mod_api_dep = resolve_relative(bridge_root, &mod_api_path);
-    let mod_api_dep = fs::canonicalize(&mod_api_dep).map_err(|error| {
-        vec![SmodDiagnostic::new(
-            "E_SMOD_BRIDGE_DEPENDENCY",
-            mod_api_dep.display().to_string(),
-            format!("unable to resolve sunrise-mod-api path dependency: {error}"),
-        )]
-    })?;
-    Ok((bridge_dep, mod_api_dep))
+    if let Some((_, path)) = fields.iter().find(|(key, _)| key == "path") {
+        let mod_api_dep = resolve_relative(bridge_root, path);
+        let mod_api_dep = fs::canonicalize(&mod_api_dep).map_err(|error| {
+            vec![SmodDiagnostic::new(
+                "E_SMOD_BRIDGE_DEPENDENCY",
+                mod_api_dep.display().to_string(),
+                format!("unable to resolve sunrise-mod-api path dependency: {error}"),
+            )]
+        })?;
+        return Ok((
+            bridge_dep,
+            format!(
+                "path = \"{}\"",
+                escape_toml_string(&mod_api_dep.display().to_string())
+            ),
+        ));
+    }
+    let git = fields
+        .iter()
+        .find(|(key, _)| key == "git")
+        .map(|(_, value)| value)
+        .ok_or_else(|| {
+            vec![SmodDiagnostic::new(
+                "E_SMOD_BRIDGE_DEPENDENCY",
+                cargo_path.display().to_string(),
+                "sunrise-mod-api dependency has neither path nor git",
+            )]
+        })?;
+    let mut spec = format!("git = \"{}\"", escape_toml_string(git));
+    for selector in ["rev", "tag", "branch"] {
+        if let Some((_, value)) = fields.iter().find(|(key, _)| key == selector) {
+            spec.push_str(&format!(", {selector} = \"{}\"", escape_toml_string(value)));
+        }
+    }
+    Ok((bridge_dep, spec))
 }
 
 fn resolve_relative(base: &Path, path: &str) -> PathBuf {
@@ -296,12 +322,12 @@ fn render_harness_cargo_toml(
     plugin: &CargoPluginInfo,
     source_dir: &Path,
     bridge_dep: &Path,
-    mod_api_dep: &Path,
+    mod_api_dep: &str,
 ) -> String {
     let package = escape_toml_string(&plugin.package_name);
     let plugin_path = escape_toml_string(&source_dir.display().to_string());
     let bridge_path = escape_toml_string(&bridge_dep.display().to_string());
-    let mod_api_path = escape_toml_string(&mod_api_dep.display().to_string());
+    let mod_api_spec = mod_api_dep;
     format!(
         "[package]\n\
 name = \"sunrise-sdk-bridge-source-harness\"\n\
@@ -318,7 +344,7 @@ path = \"src/main.rs\"\n\
 [dependencies]\n\
 {crate_ident} = {{ package = \"{package}\", path = \"{plugin_path}\" }}\n\
 sunrise-sdk-bridge = {{ path = \"{bridge_path}\" }}\n\
-sunrise-mod-api = {{ path = \"{mod_api_path}\", features = [\"testing\"] }}\n",
+sunrise-mod-api = {{ {mod_api_spec}, features = [\"testing\"] }}\n",
         crate_ident = plugin.crate_ident,
     )
 }

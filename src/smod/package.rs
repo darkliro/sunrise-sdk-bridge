@@ -2414,25 +2414,43 @@ pub fn is_supported_smod_api(api: &str) -> bool {
 
 /// Resolve a `path = "..."` dependency from `[dependencies]` in a Cargo.toml string.
 pub fn cargo_dependency_path(text: &str, dependency: &str) -> Option<String> {
+    cargo_dependency_fields(text, dependency)?
+        .into_iter()
+        .find(|(key, _)| key == "path")
+        .map(|(_, value)| value)
+}
+
+/// Resolve the inline fields of a dependency declared under `[dependencies]`.
+pub fn cargo_dependency_fields(text: &str, dependency: &str) -> Option<Vec<(String, String)>> {
     let entries = parse_toml_subset(text).ok()?;
-    let entry = entries.iter().rev().find(|entry| {
-        (entry.section == ["dependencies"] && entry.key == dependency)
-            || (entry.section == ["dependencies", dependency] && entry.key == "path")
-    })?;
-    if entry.section == ["dependencies", dependency] {
-        return parse_toml_string(&entry.raw);
+    if let Some(entry) = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.section == ["dependencies"] && entry.key == dependency)
+    {
+        let trimmed = entry.raw.trim();
+        let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
+        let mut fields = Vec::new();
+        for field in split_inline_fields(inner) {
+            let eq = find_unquoted(field, '=')?;
+            let key = field[..eq].trim().to_owned();
+            let value = parse_toml_string(field[eq + 1..].trim())?;
+            fields.push((key, value));
+        }
+        return Some(fields);
     }
-    let trimmed = entry.raw.trim();
-    let inner = trimmed.strip_prefix('{')?.strip_suffix('}')?;
-    for field in split_inline_fields(inner) {
-        let Some(eq) = find_unquoted(field, '=') else {
-            continue;
-        };
-        if field[..eq].trim() == "path" {
-            return parse_toml_string(field[eq + 1..].trim());
+    let mut fields = Vec::new();
+    for entry in entries.iter().rev() {
+        if entry.section == ["dependencies", dependency] {
+            let value = parse_toml_string(&entry.raw)?;
+            fields.push((entry.key.clone(), value));
         }
     }
-    None
+    if fields.is_empty() {
+        None
+    } else {
+        Some(fields)
+    }
 }
 
 fn split_inline_fields(inner: &str) -> Vec<&str> {

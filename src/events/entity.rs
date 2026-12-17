@@ -281,7 +281,7 @@ pub fn on_entity_join_level(
     event: &mut mod_api::EntityJoinLevelEvent<'_>,
 ) {
     let mut sdk_event = EntitySpawnEvent {
-        entity_id: entity_id(event.subject.id()),
+        entity_id: entity_id(event.subject.id().get()),
         entity_type: parse_key(event.kind),
         location: location_for(event.dimension, event.pos),
         cancelled: event.cancelled,
@@ -324,7 +324,11 @@ pub fn on_living_death(
             host.players()
                 .server_players()
                 .into_iter()
-                .find(|player| player.entity().id() == event.entity)
+                .find(|player| {
+                    player
+                        .body(&*host)
+                        .is_some_and(|body| body.id().get() == event.entity)
+                })
                 .map(|player| PlayerId::new(player.uuid()))
                 .unwrap_or(PlayerId::new(0))
         };
@@ -390,9 +394,9 @@ pub fn on_living_change_target(
     event: &mut mod_api::LivingChangeTargetEvent<'_>,
 ) {
     let initial_target = *event.new_target;
-    let initial_target_id = initial_target.map(|target| entity_id(target.id()));
+    let initial_target_id = initial_target.map(|target| entity_id(target.id().get()));
     let mut sdk_event = EntityTargetEvent {
-        entity_id: entity_id(event.mob.entity().id()),
+        entity_id: entity_id(event.mob.entity().id().get()),
         target: initial_target_id,
         reason: TargetReason::Custom,
         cancelled: event.cancelled,
@@ -438,7 +442,8 @@ pub fn on_item_picked_up(
     let player_entity = {
         let host = ctx.host();
         host.player(event.player)
-            .map(|player| player.entity().id())
+            .and_then(|player| player.body(&*host))
+            .map(|body| body.id().get())
             .unwrap_or(0)
     };
     let item = {
@@ -451,7 +456,7 @@ pub fn on_item_picked_up(
     };
     let mut sdk_event = EntityPickupItemEvent {
         entity_id: entity_id(player_entity),
-        item_entity_id: entity_id(event.item.entity().id()),
+        item_entity_id: entity_id(event.item.entity().id().get()),
         item,
         remaining: 0,
         cancelled: initial == mod_api::TriState::False,
@@ -501,7 +506,7 @@ pub fn on_explosion_start(
         let entity_id = event
             .explosion
             .source
-            .map(|source| entity_id(source.id()))
+            .map(|source| entity_id(source.id().get()))
             .unwrap_or(EntityId::new(0));
         EntityExplodeEvent {
             entity_id,
@@ -522,7 +527,8 @@ pub fn on_food_level_changed(
     let player_entity = {
         let host = ctx.host();
         host.player(event.player)
-            .map(|player| player.entity().id())
+            .and_then(|player| player.body(&*host))
+            .map(|body| body.id().get())
             .unwrap_or(0)
     };
     let mut sdk_event = FoodLevelChangeEvent {
