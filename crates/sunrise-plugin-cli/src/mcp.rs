@@ -2015,7 +2015,7 @@ mod tests {
             .find(|row| row["id"] == "batch")
             .cloned()
             .unwrap_or_else(|| panic!("batch row missing"));
-        assert_eq!(batch["sunrise_sdk_bridge"], "bridge-gap");
+        assert_eq!(batch["sunrise_sdk_bridge"], "supported");
         assert_eq!(batch["live_server_host"], "supported");
         assert_eq!(batch["trait_name"], "BatchHost");
         assert_eq!(batch["owner_method"], "batch_owner()");
@@ -2024,13 +2024,13 @@ mod tests {
             .find(|row| row["id"] == "multitick_scheduler")
             .cloned()
             .unwrap_or_else(|| panic!("recipe row missing"));
-        assert_eq!(recipe["sunrise_sdk_bridge"], "bridge-gap");
+        assert_eq!(recipe["sunrise_sdk_bridge"], "supported");
         let persistence = rows
             .iter()
             .find(|row| row["id"] == "crash_safe_persistence")
             .cloned()
             .unwrap_or_else(|| panic!("persistence row missing"));
-        assert_eq!(persistence["sunrise_sdk_bridge"], "partial");
+        assert_eq!(persistence["sunrise_sdk_bridge"], "supported");
     }
 
     #[test]
@@ -2220,15 +2220,11 @@ mod tests {
             let id = row["id"].as_str().unwrap_or_default();
             if matches!(
                 id,
-                "crash_safe_persistence"
-                    | "world_uuid_guard"
-                    | "async_off_tick_planning"
-                    | "dedicated_sqlite_wal_conn"
-                    | "chunked_purge"
+                "advancement" | "chunk_world" | "hologram" | "network" | "world_uuid_guard"
             ) {
                 assert_eq!(row["sunrise_sdk_bridge"], "partial", "id {id}");
             } else {
-                assert_eq!(row["sunrise_sdk_bridge"], "bridge-gap", "id {id}");
+                assert_eq!(row["sunrise_sdk_bridge"], "supported", "id {id}");
             }
             assert_eq!(row["live_server_host"], "supported", "id {id}");
         }

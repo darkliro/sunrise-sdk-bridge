@@ -22,7 +22,7 @@ pub struct Capability {
 pub const CAPABILITIES: [Capability; 18] = [
     Capability {
         id: "batch",
-        bridge_status: "bridge-gap",
+        bridge_status: "supported",
         title: "Atomic block batches",
         description: "Stage block writes over one inclusive world region and flush them atomically through a panic-safe, vetoable batch event.",
         api_stability: "8.0 core",
@@ -51,7 +51,7 @@ fn fill_region(server: &mut dyn ServerContext, owner: &BatchOwner, world: &World
     },
     Capability {
         id: "chunk_world",
-        bridge_status: "bridge-gap",
+        bridge_status: "partial",
         title: "Chunk tickets and world lifecycle",
         description: "Create, load, unload, and delete worlds; hold owner-bound chunk tickets; and run bounded pre-generation jobs.",
         api_stability: "8.0 core",
@@ -80,7 +80,7 @@ fn keep_chunk_loaded(
     },
     Capability {
         id: "display",
-        bridge_status: "bridge-gap",
+        bridge_status: "supported",
         title: "Sidebars, teams, and boss bars",
         description: "Drive per-player sidebars, teams, and boss bars through the host-rendered display surface with per-plugin packet budgets.",
         api_stability: "8.0 core",
@@ -109,7 +109,7 @@ fn show_sidebar(
     },
     Capability {
         id: "inventory_tx",
-        bridge_status: "bridge-gap",
+        bridge_status: "supported",
         title: "Atomic inventory transactions",
         description: "Lock inventories in total order, validate availability, stage item transfers, and commit atomically with stale-inventory detection.",
         api_stability: "8.0 core",
@@ -138,7 +138,7 @@ fn move_item(
     },
     Capability {
         id: "network",
-        bridge_status: "bridge-gap",
+        bridge_status: "partial",
         title: "Plugin channels and player transfer",
         description: "Register owner-bound plugin messaging channels, send plugin messages to players, and request cross-server player transfers.",
         api_stability: "8.0 core",
@@ -167,7 +167,7 @@ fn notify(
     },
     Capability {
         id: "hologram",
-        bridge_status: "bridge-gap",
+        bridge_status: "partial",
         title: "TextDisplay holograms",
         description: "Spawn, update, and remove owner-bound holograms rendered through the host's packet budget.",
         api_stability: "8.0 core",
@@ -196,7 +196,7 @@ fn spawn_label(
     },
     Capability {
         id: "effect",
-        bridge_status: "bridge-gap",
+        bridge_status: "supported",
         title: "Typed particles and sounds",
         description: "Emit typed particles at locations and play typed sounds to players, routed through the owning plugin's packet budget.",
         api_stability: "8.0 core",
@@ -225,7 +225,7 @@ fn play_effect(
     },
     Capability {
         id: "custom_entity",
-        bridge_status: "bridge-gap",
+        bridge_status: "supported",
         title: "Bounded NBT custom entities",
         description: "Spawn and remove bounded NBT custom entities bound to the owning plugin's identity and quota.",
         api_stability: "8.0 core",
@@ -254,7 +254,7 @@ fn spawn_marker(
     },
     Capability {
         id: "advancement",
-        bridge_status: "bridge-gap",
+        bridge_status: "partial",
         title: "Advancements and criteria",
         description: "Award and revoke advancements, track player progress, and optionally register custom advancements and criteria on the 8.1 additive host seam.",
         api_stability: "8.1 additive",
@@ -283,7 +283,7 @@ fn award(
     },
     Capability {
         id: "loot",
-        bridge_status: "bridge-gap",
+        bridge_status: "supported",
         title: "Loot table generation",
         description: "Generate owner-bound loot handles from requests and optionally register custom weighted loot tables on the 8.1 additive host seam.",
         api_stability: "8.1 additive",
@@ -312,7 +312,7 @@ fn roll_loot(server: &mut dyn ServerContext, owner: &LootOwner, world: &WorldId)
     },
     Capability {
         id: "enchantment",
-        bridge_status: "bridge-gap",
+        bridge_status: "supported",
         title: "Enchantment application",
         description: "Apply and remove owner-bound enchantments, read enchanted items, and optionally register custom enchantments on the 8.1 additive host seam.",
         api_stability: "8.1 additive",
@@ -341,7 +341,7 @@ fn enchant(
     },
     Capability {
         id: "multitick_scheduler",
-        bridge_status: "bridge-gap",
+        bridge_status: "supported",
         title: "Multitick repeating scheduler",
         description: "Store an owner-bound FoliaOwner and FoliaTaskId from GlobalRegionScheduler::run_at_fixed_rate and cancel the repeating task explicitly in on_disable.",
         api_stability: "recipe",
@@ -370,7 +370,7 @@ fn on_disable(state: &mut Scheduler, ctx: &mut PluginContext<'_>) -> SdkResult<(
     },
     Capability {
         id: "crash_safe_persistence",
-        bridge_status: "partial",
+        bridge_status: "supported",
         title: "Crash-safe atomic persistence",
         description: "Load and save dirty-tracked plugin state through ConfigStore::load_raw/save_raw (FileConfigStore writes atomically via a temporary file and rename), flushing on PlayerQuitEvent and in on_disable.",
         api_stability: "recipe",
@@ -380,7 +380,7 @@ fn on_disable(state: &mut Scheduler, ctx: &mut PluginContext<'_>) -> SdkResult<(
         owner_type: "EventOwner",
         owner_path: "sunrise_plugin_sdk::event::EventOwner",
         owner_method: "event_owner()",
-        cleanup_on_disable: "Flush the dirty store in on_disable with ConfigStore::save_raw so pending changes are atomically written, and flush again from the PlayerQuitEvent subscription; sunrise-sdk-bridge's MemoryConfigStore is in-memory only, so use FileConfigStore for persistence across restarts.",
+        cleanup_on_disable: "Flush the dirty store in on_disable with ConfigStore::save_raw so pending changes are atomically written, and flush again from the PlayerQuitEvent subscription; sunrise-sdk-bridge uses FileConfigStore rooted at the plugin data dir (atomic temp-file + rename writes).",
         snippet: r#"use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
 use sunrise_plugin_sdk::prelude::*;
 
@@ -428,7 +428,7 @@ impl Guard {
     },
     Capability {
         id: "async_off_tick_planning",
-        bridge_status: "partial",
+        bridge_status: "supported",
         title: "Async off-tick planning",
         description: "Plan expensive work on a dedicated std::thread::spawn worker fed by an mpsc::channel, drain finished plans with Receiver::try_recv on the tick, and never block the tick.",
         api_stability: "recipe",
@@ -457,7 +457,7 @@ fn on_disable(mut planner: Planner) -> SdkResult<()> {
     },
     Capability {
         id: "tick_budget_slicing",
-        bridge_status: "bridge-gap",
+        bridge_status: "supported",
         title: "Tick budget slicing",
         description: "Bound each tick's apply work to MAX_TICK_BUDGET with Instant::now and resume the chunked apply loop on the next tick instead of stalling the server.",
         api_stability: "recipe",
@@ -486,7 +486,7 @@ fn on_disable(budget: &mut Budget) { budget.pending.clear(); }"#,
     },
     Capability {
         id: "dedicated_sqlite_wal_conn",
-        bridge_status: "partial",
+        bridge_status: "supported",
         title: "Dedicated SQLite WAL connections",
         description: "Open separate writer and reader rusqlite::Connection handles in on_enable with WAL journal mode and NORMAL synchronous, keeping database opens off the tick path.",
         api_stability: "recipe",
@@ -515,7 +515,7 @@ fn on_disable(db: Db) -> SdkResult<()> {
     },
     Capability {
         id: "chunked_purge",
-        bridge_status: "partial",
+        bridge_status: "supported",
         title: "Chunked WAL purge",
         description: "Purge old rows in bounded 5_000-row DELETE FROM batches, checkpoint passively, and cap the WAL with PRAGMA journal_size_limit = 67108864 so disk usage stays flat.",
         api_stability: "recipe",
@@ -847,7 +847,7 @@ mod tests {
         assert!(
             persistence_capability
                 .cleanup_on_disable
-                .contains("MemoryConfigStore")
+                .contains("FileConfigStore")
         );
         let guard = find("world_uuid_guard")
             .unwrap_or_else(|| panic!("missing recipe"))
@@ -867,13 +867,13 @@ mod tests {
             find("multitick_scheduler")
                 .unwrap_or_else(|| panic!("missing recipe"))
                 .bridge_status,
-            "bridge-gap"
+            "supported"
         );
         assert_eq!(
             find("crash_safe_persistence")
                 .unwrap_or_else(|| panic!("missing recipe"))
                 .bridge_status,
-            "partial"
+            "supported"
         );
         let async_planning = find("async_off_tick_planning")
             .unwrap_or_else(|| panic!("missing recipe"))
@@ -887,7 +887,7 @@ mod tests {
             find("async_off_tick_planning")
                 .unwrap_or_else(|| panic!("missing recipe"))
                 .bridge_status,
-            "partial"
+            "supported"
         );
         let tick_slicing = find("tick_budget_slicing")
             .unwrap_or_else(|| panic!("missing recipe"))
@@ -901,7 +901,7 @@ mod tests {
             find("tick_budget_slicing")
                 .unwrap_or_else(|| panic!("missing recipe"))
                 .bridge_status,
-            "bridge-gap"
+            "supported"
         );
         let wal_conn = find("dedicated_sqlite_wal_conn")
             .unwrap_or_else(|| panic!("missing recipe"))
@@ -915,7 +915,7 @@ mod tests {
             find("dedicated_sqlite_wal_conn")
                 .unwrap_or_else(|| panic!("missing recipe"))
                 .bridge_status,
-            "partial"
+            "supported"
         );
         let purge = find("chunked_purge")
             .unwrap_or_else(|| panic!("missing recipe"))
@@ -936,11 +936,17 @@ mod tests {
             find("chunked_purge")
                 .unwrap_or_else(|| panic!("missing recipe"))
                 .bridge_status,
-            "partial"
+            "supported"
         );
+        let partial_hosts = ["advancement", "chunk_world", "hologram", "network"];
         for capability in all() {
             if capability.api_stability != "recipe" {
-                assert_eq!(capability.bridge_status, "bridge-gap");
+                let expected = if partial_hosts.contains(&capability.id) {
+                    "partial"
+                } else {
+                    "supported"
+                };
+                assert_eq!(capability.bridge_status, expected, "id {}", capability.id);
             }
         }
     }
