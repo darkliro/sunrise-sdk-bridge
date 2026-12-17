@@ -372,7 +372,7 @@ fn on_disable(state: &mut Scheduler, ctx: &mut PluginContext<'_>) -> SdkResult<(
         id: "crash_safe_persistence",
         bridge_status: "supported",
         title: "Crash-safe atomic persistence",
-        description: "Load and save dirty-tracked plugin state through ConfigStore::load_raw/save_raw (FileConfigStore writes atomically via a temporary file and rename), flushing on PlayerQuitEvent and in on_disable.",
+        description: "Load and save dirty-tracked plugin state through ConfigStore::load_raw/save_raw (FileConfigStore writes atomically via a temporary file and rename, without sync_all or directory fsync), flushing on PlayerQuitEvent and in on_disable.",
         api_stability: "recipe",
         host_trait: "PluginContext",
         trait_path: "sunrise_plugin_sdk::manager::PluginContext",
@@ -380,7 +380,7 @@ fn on_disable(state: &mut Scheduler, ctx: &mut PluginContext<'_>) -> SdkResult<(
         owner_type: "EventOwner",
         owner_path: "sunrise_plugin_sdk::event::EventOwner",
         owner_method: "event_owner()",
-        cleanup_on_disable: "Flush the dirty store in on_disable with ConfigStore::save_raw so pending changes are atomically written, and flush again from the PlayerQuitEvent subscription; sunrise-sdk-bridge uses FileConfigStore rooted at the plugin data dir (atomic temp-file + rename writes).",
+        cleanup_on_disable: "Flush the dirty store in on_disable with ConfigStore::save_raw so pending changes are atomically written, and flush again from the PlayerQuitEvent subscription; sunrise-sdk-bridge uses FileConfigStore rooted at the plugin data dir (atomic temp-file + rename writes, without sync_all or directory fsync).",
         snippet: r#"use sunrise_plugin_sdk::config::{ConfigStore, ScopedConfigStore};
 use sunrise_plugin_sdk::prelude::*;
 
