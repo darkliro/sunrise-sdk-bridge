@@ -75,10 +75,18 @@ const MAX_ASYNC_CALLBACKS_PER_TICK: usize = 32;
 const MAX_RETIRED_ENTITIES: usize = 10_000;
 const MILLIS_PER_TICK: u128 = 50;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum TaskSource {
+    Scheduled,
+    Handle,
+}
+
+type InFlightKey = (TaskSource, FoliaTaskId);
+
 #[derive(Default)]
 struct InFlightTasks {
-    owners: BTreeMap<FoliaTaskId, String>,
-    cancelled: BTreeSet<FoliaTaskId>,
+    owners: BTreeMap<InFlightKey, String>,
+    cancelled: BTreeSet<InFlightKey>,
 }
 
 /// Bridge implementation of the four Folia scheduler traits over a logical tick clock.
@@ -125,8 +133,12 @@ fn generation_valid_with(revoked: &Mutex<BTreeMap<String, u64>>, owner: &FoliaOw
         .is_none_or(|cutoff| owner.generation() > *cutoff)
 }
 
-fn in_flight_cancelled(in_flight: &Mutex<InFlightTasks>, id: FoliaTaskId) -> bool {
-    lock_in_flight(in_flight).cancelled.contains(&id)
+fn in_flight_cancelled(
+    in_flight: &Mutex<InFlightTasks>,
+    source: TaskSource,
+    id: FoliaTaskId,
+) -> bool {
+    lock_in_flight(in_flight).cancelled.contains(&(source, id))
 }
 
 pub struct DueOutcome {
@@ -171,7 +183,7 @@ impl DueTasks {
         }
 
         for (id, task) in tick_tasks {
-            if in_flight_cancelled(&in_flight, id) {
+            if in_flight_cancelled(&in_flight, TaskSource::Scheduled, id) {
                 continue;
             }
             let ScheduledTask {
@@ -196,7 +208,7 @@ impl DueTasks {
                     outcome.ran += 1;
                     if panicked
                         || task_handle.is_cancelled()
-                        || in_flight_cancelled(&in_flight, id)
+                        || in_flight_cancelled(&in_flight, TaskSource::Scheduled, id)
                         || !generation_valid_with(&revoked_before, &owner)
                     {
                         continue;
@@ -228,7 +240,7 @@ impl DueTasks {
 
         for task in submitted {
             let id = task.id();
-            if in_flight_cancelled(&in_flight, id) {
+            if in_flight_cancelled(&in_flight, TaskSource::Handle, id) {
                 continue;
             }
             if let (Some(plugin), Some(generation)) = (task.owner(), task.generation()) {
@@ -324,13 +336,13 @@ impl BridgeFoliaScheduler {
         removed += before - self.pending_retired.len();
         {
             let mut in_flight = lock_in_flight(&self.in_flight);
-            let matching: Vec<FoliaTaskId> = in_flight
+            let matching: Vec<InFlightKey> = in_flight
                 .owners
                 .iter()
-                .filter_map(|(&id, owner)| (owner == plugin_id).then_some(id))
+                .filter_map(|(&key, owner)| (owner == plugin_id).then_some(key))
                 .collect();
-            for id in matching {
-                in_flight.cancelled.insert(id);
+            for key in matching {
+                in_flight.cancelled.insert(key);
                 removed += 1;
             }
         }
@@ -458,18 +470,22 @@ impl BridgeFoliaScheduler {
         if !tick_tasks.is_empty() || !async_tasks.is_empty() || !submitted.is_empty() {
             let mut in_flight = lock_in_flight(&self.in_flight);
             for (id, task) in &tick_tasks {
-                in_flight
-                    .owners
-                    .insert(*id, task.owner.plugin_name().to_owned());
+                in_flight.owners.insert(
+                    (TaskSource::Scheduled, *id),
+                    task.owner.plugin_name().to_owned(),
+                );
             }
             for (id, task) in &async_tasks {
-                in_flight
-                    .owners
-                    .insert(*id, task.owner.plugin_name().to_owned());
+                in_flight.owners.insert(
+                    (TaskSource::Scheduled, *id),
+                    task.owner.plugin_name().to_owned(),
+                );
             }
             for task in &submitted {
                 if let Some(owner) = task.owner() {
-                    in_flight.owners.insert(task.id(), owner.to_owned());
+                    in_flight
+                        .owners
+                        .insert((TaskSource::Handle, task.id()), owner.to_owned());
                 }
             }
         }
@@ -491,7 +507,9 @@ impl BridgeFoliaScheduler {
             in_flight.cancelled.clone()
         };
         for (id, task) in outcome.tick_reschedule {
-            if cancelled.contains(&id) || !self.generation_valid(&task.owner) {
+            if cancelled.contains(&(TaskSource::Scheduled, id))
+                || !self.generation_valid(&task.owner)
+            {
                 continue;
             }
             if self.target_is_retired(&task.target) {
@@ -509,7 +527,9 @@ impl BridgeFoliaScheduler {
             self.tasks.insert(id, task);
         }
         for (id, task) in outcome.async_reschedule {
-            if cancelled.contains(&id) || !self.generation_valid(&task.owner) {
+            if cancelled.contains(&(TaskSource::Scheduled, id))
+                || !self.generation_valid(&task.owner)
+            {
                 continue;
             }
             self.async_tasks.insert(id, task);
@@ -599,9 +619,10 @@ impl BridgeFoliaScheduler {
         {
             let mut in_flight = lock_in_flight(&self.in_flight);
             for (id, task) in &tasks {
-                in_flight
-                    .owners
-                    .insert(*id, task.owner.plugin_name().to_owned());
+                in_flight.owners.insert(
+                    (TaskSource::Scheduled, *id),
+                    task.owner.plugin_name().to_owned(),
+                );
             }
         }
         let handle = self.folia_handle();
@@ -613,7 +634,9 @@ impl BridgeFoliaScheduler {
             in_flight.cancelled.clone()
         };
         for (id, task) in reschedule {
-            if cancelled.contains(&id) || !self.generation_valid(&task.owner) {
+            if cancelled.contains(&(TaskSource::Scheduled, id))
+                || !self.generation_valid(&task.owner)
+            {
                 continue;
             }
             self.async_tasks.insert(id, task);
@@ -759,12 +782,22 @@ impl BridgeFoliaScheduler {
             return Ok(());
         }
         let mut in_flight = lock_in_flight(&self.in_flight);
-        match in_flight.owners.get(&id) {
-            Some(task_plugin) if task_plugin == plugin => {
-                in_flight.cancelled.insert(id);
-                Ok(())
+        let mut cancelled = false;
+        for source in [TaskSource::Scheduled, TaskSource::Handle] {
+            let key = (source, id);
+            if in_flight
+                .owners
+                .get(&key)
+                .is_some_and(|task_plugin| task_plugin == plugin)
+            {
+                in_flight.cancelled.insert(key);
+                cancelled = true;
             }
-            _ => Err(SdkError::TaskNotFound(id.0)),
+        }
+        if cancelled {
+            Ok(())
+        } else {
+            Err(SdkError::TaskNotFound(id.0))
         }
     }
 }
@@ -778,7 +811,7 @@ fn run_async_tasks(
     let mut reschedule = Vec::new();
     let mut ran = 0;
     for (id, task) in tasks {
-        if in_flight_cancelled(in_flight, id) {
+        if in_flight_cancelled(in_flight, TaskSource::Scheduled, id) {
             continue;
         }
         let AsyncTask {
@@ -803,7 +836,7 @@ fn run_async_tasks(
                 ran += 1;
                 if panicked
                     || task_handle.is_cancelled()
-                    || in_flight_cancelled(in_flight, id)
+                    || in_flight_cancelled(in_flight, TaskSource::Scheduled, id)
                     || !generation_valid_with(revoked_before, &owner)
                 {
                     continue;
@@ -1284,6 +1317,86 @@ mod tests {
         assert_eq!(scheduler.tick(2, &mut host), 1);
         assert_eq!(fresh_hits.load(Ordering::SeqCst), 1);
         assert_eq!(old_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn scheduled_and_handle_task_ids_do_not_collide() {
+        let mut scheduler = BridgeFoliaScheduler::new();
+        let mut host = LiveServerHost::new();
+        let alpha = owner_for(&mut host, "alpha");
+        let beta = owner_for(&mut host, "beta");
+        let alpha_hits = Arc::new(AtomicU32::new(0));
+        let beta_hits = Arc::new(AtomicU32::new(0));
+
+        let hits = Arc::clone(&alpha_hits);
+        let scheduled = GlobalRegionScheduler::run_at_fixed_rate(
+            &mut scheduler,
+            &alpha,
+            1,
+            1,
+            Box::new(move |_, _| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .expect("scheduled repeating task");
+        assert_eq!(scheduled, FoliaTaskId(1));
+
+        let handle = scheduler.folia_handle().owned_by("beta", beta.generation());
+        let hits = Arc::clone(&beta_hits);
+        let submitted = handle
+            .submit(
+                FoliaTaskTarget::Global,
+                Box::new(move |_| {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .expect("handle submission");
+        assert_eq!(submitted, FoliaTaskId(1));
+
+        let due = scheduler.take_due_tasks(1);
+        let outcome = due.run(&mut host);
+        assert_eq!(alpha_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(beta_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(scheduler.cancel_plugin("beta"), 1);
+        scheduler.finish_due(outcome);
+        assert_eq!(scheduler.tick(2, &mut host), 1);
+        assert_eq!(alpha_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(beta_hits.load(Ordering::SeqCst), 1);
+
+        let mut scheduler = BridgeFoliaScheduler::new();
+        let mut host = LiveServerHost::new();
+        let gamma = owner_for(&mut host, "gamma");
+        let delta = owner_for(&mut host, "delta");
+        let gamma_hits = Arc::new(AtomicU32::new(0));
+        let delta_hits = Arc::new(AtomicU32::new(0));
+        let hits = Arc::clone(&gamma_hits);
+        let scheduled = GlobalRegionScheduler::run(
+            &mut scheduler,
+            &gamma,
+            Box::new(move |_| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .expect("gamma task");
+        let handle = scheduler
+            .folia_handle()
+            .owned_by("delta", delta.generation());
+        let hits = Arc::clone(&delta_hits);
+        let submitted = handle
+            .submit(
+                FoliaTaskTarget::Global,
+                Box::new(move |_| {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .expect("delta handle task");
+        assert_eq!(scheduled, submitted);
+        let due = scheduler.take_due_tasks(1);
+        assert_eq!(scheduler.cancel_plugin("gamma"), 1);
+        let outcome = due.run(&mut host);
+        assert_eq!(gamma_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(delta_hits.load(Ordering::SeqCst), 1);
+        scheduler.finish_due(outcome);
     }
 
     #[test]

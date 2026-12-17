@@ -15,6 +15,7 @@ use sunrise_plugin_sdk::server::MAX_DISPATCH_DEPTH;
 use crate::state::BridgeState;
 
 type DeferredAction = Box<dyn for<'a> FnOnce(&mut ActiveBridgeContext<'a>) + Send>;
+type DeferFactory<'a> = Box<dyn FnOnce() -> DeferredAction + 'a>;
 
 const BRIDGE_LOG_TARGET: &str = "sunrise-sdk-bridge";
 
@@ -125,7 +126,7 @@ impl BridgeRuntime {
         log_bridge(
             2,
             format_args!(
-                "bridge dropped {dropped} deferred reentrant hook(s): {reason}; total dropped: {total}"
+                "bridge dropped {dropped} reentrant hook(s): {reason}; total dropped: {total}"
             ),
         );
     }
@@ -206,46 +207,76 @@ impl BridgeMod {
         self.runtime.state()
     }
 
+    pub fn reentrant_drops(&self) -> usize {
+        self.runtime.reentrant_drops.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn dispatch_hook<R>(
         &self,
         host: &mut dyn ServerHost,
+        hook: &str,
         plugin: &str,
         f: impl FnOnce(&mut ActiveBridgeContext<'_>) -> R,
         defer: impl FnOnce() -> DeferredAction,
     ) -> Option<Result<R, String>> {
-        self.dispatch_with_host(BridgeHost::Server(host), plugin, f, defer)
+        self.dispatch_with_host(
+            BridgeHost::Server(host),
+            hook,
+            plugin,
+            f,
+            Some(Box::new(defer)),
+        )
     }
 
-    pub(crate) fn dispatch_shared_hook<R>(
+    pub(crate) fn dispatch_hook_non_deferrable<R>(
+        &self,
+        host: &mut dyn ServerHost,
+        hook: &str,
+        plugin: &str,
+        f: impl FnOnce(&mut ActiveBridgeContext<'_>) -> R,
+    ) -> Option<Result<R, String>> {
+        self.dispatch_with_host(BridgeHost::Server(host), hook, plugin, f, None)
+    }
+
+    pub(crate) fn dispatch_shared_hook_non_deferrable<R>(
         &self,
         host: &dyn ModHost,
+        hook: &str,
         plugin: &str,
         f: impl FnOnce(&mut ActiveBridgeContext<'_>) -> R,
-        defer: impl FnOnce() -> DeferredAction,
     ) -> Option<Result<R, String>> {
-        self.dispatch_with_host(BridgeHost::Shared(host), plugin, f, defer)
+        self.dispatch_with_host(BridgeHost::Shared(host), hook, plugin, f, None)
     }
 
-    pub(crate) fn dispatch_level_hook<R>(
+    pub(crate) fn dispatch_level_hook_non_deferrable<R>(
         &self,
         level: &dyn LevelHost,
+        hook: &str,
         plugin: &str,
         f: impl FnOnce(&mut ActiveBridgeContext<'_>) -> R,
-        defer: impl FnOnce() -> DeferredAction,
     ) -> Option<Result<R, String>> {
-        self.dispatch_with_host(BridgeHost::Level(level), plugin, f, defer)
+        self.dispatch_with_host(BridgeHost::Level(level), hook, plugin, f, None)
     }
 
     fn dispatch_with_host<R>(
         &self,
         mut host: BridgeHost<'_>,
+        hook: &str,
         plugin: &str,
         f: impl FnOnce(&mut ActiveBridgeContext<'_>) -> R,
-        defer: impl FnOnce() -> DeferredAction,
+        defer: Option<DeferFactory<'_>>,
     ) -> Option<Result<R, String>> {
         let Some(state) = self.runtime.take_state() else {
-            let action = defer();
-            self.runtime.push_deferred(action);
+            match defer {
+                Some(defer) => {
+                    let action = defer();
+                    self.runtime.push_deferred(action);
+                }
+                None => self.runtime.record_reentrant_drop(
+                    1,
+                    &format!("non-deferrable hook `{hook}` rejected while bridge state is owned"),
+                ),
+            }
             return None;
         };
         let runtime = Arc::downgrade(&self.runtime);
@@ -459,10 +490,12 @@ mod tests {
         let outer = bridge.dispatch_hook(
             &mut host,
             "outer",
+            "outer",
             move |ctx| {
                 ctx.state.booted = true;
                 let inner = handle.dispatch_hook(
                     &mut nested_host,
+                    "inner",
                     "inner",
                     |_ctx| unreachable!("reentrant callback must be deferred"),
                     move || {
@@ -492,6 +525,7 @@ mod tests {
         let outcome = bridge.dispatch_hook(
             &mut host,
             "exploding",
+            "exploding",
             |_ctx| -> () { panic!("boom") },
             || Box::new(|_ctx| {}),
         );
@@ -501,5 +535,32 @@ mod tests {
             .expect_err("panic must be contained");
         assert!(error.contains("plugin exploding panicked: boom"));
         assert!(bridge.state().booted);
+    }
+
+    #[test]
+    fn reentrant_non_deferrable_hook_is_rejected_and_counted() {
+        let bridge = BridgeMod::new();
+        let inner_bridge = bridge.clone();
+        let mut host = TestHost;
+        let mut nested_host = TestHost;
+
+        let outer = bridge.dispatch_hook(
+            &mut host,
+            "outer",
+            "outer",
+            move |_ctx| {
+                let inner = inner_bridge.dispatch_hook_non_deferrable(
+                    &mut nested_host,
+                    "player_move",
+                    "bridge",
+                    |_ctx| unreachable!("reentrant non-deferrable hook must be rejected"),
+                );
+                assert!(inner.is_none());
+            },
+            || Box::new(|_ctx| {}),
+        );
+
+        assert!(outer.is_some());
+        assert_eq!(bridge.reentrant_drops(), 1);
     }
 }

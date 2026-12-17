@@ -97,6 +97,12 @@ pub fn on_server_stopping(
     _event: &mut mod_api::ServerStoppingEvent,
 ) {
     disable_plugins_on_stop(ctx);
+    if let Some(host) = ctx.host.as_server_mut() {
+        let aux = &mut ctx.state.aux;
+        let _ = aux.hologram.flush_to(host);
+        let _ = aux.display.flush_to(host);
+        let _ = aux.effect.flush_to(host);
+    }
 }
 
 pub(crate) fn disable_plugins_on_stop(ctx: &mut ActiveBridgeContext<'_>) {

@@ -6,34 +6,58 @@ use crate::runtime::BridgeMod;
 use crate::{commands, events};
 
 macro_rules! dispatch_server_event {
-    ($self:expr, $host:expr, $ctx:ident, $body:expr) => {{
-        let _ = $self.dispatch_hook(
+    ($self:expr, $host:expr, $ctx:ident, $($path:ident)::+ ( $($args:tt)* )) => {{
+        let _ = $self.dispatch_hook_non_deferrable(
             $host,
+            stringify!($($path)::+),
+            "bridge",
+            |$ctx| $($path)::+($($args)*),
+        );
+    }};
+    ($self:expr, $host:expr, $ctx:ident, $body:expr) => {{
+        let _ = $self.dispatch_hook_non_deferrable(
+            $host,
+            "bridge_hook",
             "bridge",
             |$ctx| $body,
-            || Box::new(|_ctx: &mut crate::ActiveBridgeContext<'_>| {}),
         );
     }};
 }
 
 macro_rules! dispatch_shared_event {
-    ($self:expr, $host:expr, $ctx:ident, $body:expr) => {{
-        let _ = $self.dispatch_shared_hook(
+    ($self:expr, $host:expr, $ctx:ident, $($path:ident)::+ ( $($args:tt)* )) => {{
+        let _ = $self.dispatch_shared_hook_non_deferrable(
             $host,
+            stringify!($($path)::+),
+            "bridge",
+            |$ctx| $($path)::+($($args)*),
+        );
+    }};
+    ($self:expr, $host:expr, $ctx:ident, $body:expr) => {{
+        let _ = $self.dispatch_shared_hook_non_deferrable(
+            $host,
+            "bridge_hook",
             "bridge",
             |$ctx| $body,
-            || Box::new(|_ctx: &mut crate::ActiveBridgeContext<'_>| {}),
         );
     }};
 }
 
 macro_rules! dispatch_level_event {
-    ($self:expr, $level:expr, $ctx:ident, $body:expr) => {{
-        let _ = $self.dispatch_level_hook(
+    ($self:expr, $level:expr, $ctx:ident, $($path:ident)::+ ( $($args:tt)* )) => {{
+        let _ = $self.dispatch_level_hook_non_deferrable(
             $level,
+            stringify!($($path)::+),
+            "bridge",
+            |$ctx| $($path)::+($($args)*),
+        );
+    }};
+    ($self:expr, $level:expr, $ctx:ident, $body:expr) => {{
+        let _ = $self.dispatch_level_hook_non_deferrable(
+            $level,
+            "bridge_hook",
             "bridge",
             |$ctx| $body,
-            || Box::new(|_ctx: &mut crate::ActiveBridgeContext<'_>| {}),
         );
     }};
 }
@@ -52,6 +76,7 @@ impl Hooks for BridgeMod {
         let tick_end = matches!(&event.phase, mod_api::ServerTickPhase::ServerTickEnd { .. });
         let _ = self.dispatch_hook(
             host,
+            "server_tick",
             "bridge",
             |ctx| events::on_server_tick_phase(ctx, tick_end),
             move || Box::new(move |ctx| events::on_server_tick_phase(ctx, tick_end)),
@@ -65,6 +90,7 @@ impl Hooks for BridgeMod {
     fn server_stopping(&self, host: &mut dyn ServerHost, event: &mut mod_api::ServerStoppingEvent) {
         let _ = self.dispatch_hook(
             host,
+            "server_stopping",
             "bridge",
             |ctx| events::on_server_stopping(ctx, event),
             || Box::new(events::disable_plugins_on_stop),
@@ -587,12 +613,9 @@ impl Hooks for BridgeMod {
         host: &mut dyn ServerHost,
         event: &mut mod_api::PrepareItemCraftEvent<'_>,
     ) -> Option<mod_api::ItemStack> {
-        self.dispatch_hook(
-            host,
-            "bridge",
-            |ctx| events::inventory::on_prepare_item_craft(ctx, event),
-            || Box::new(|_ctx: &mut crate::ActiveBridgeContext<'_>| {}),
-        )
+        self.dispatch_hook_non_deferrable(host, "prepare_item_craft", "bridge", |ctx| {
+            events::inventory::on_prepare_item_craft(ctx, event)
+        })
         .and_then(Result::ok)
         .flatten()
     }
@@ -729,12 +752,9 @@ impl Hooks for BridgeMod {
     ) -> Option<mod_api::InteractionResult> {
         if let HostSide::Server(host) = host {
             return self
-                .dispatch_hook(
-                    host,
-                    "bridge",
-                    |ctx| events::inventory::on_entity_interact(ctx, event),
-                    || Box::new(|_ctx: &mut crate::ActiveBridgeContext<'_>| {}),
-                )
+                .dispatch_hook_non_deferrable(host, "entity_interact", "bridge", |ctx| {
+                    events::inventory::on_entity_interact(ctx, event)
+                })
                 .and_then(Result::ok)
                 .flatten();
         }
