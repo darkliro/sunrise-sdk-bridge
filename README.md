@@ -20,6 +20,8 @@ A native `side = "server"` bridge mod for vanilla Sunrise built on `sunrise-mod-
 
 ## Quickstart
 
+Download a pre-built `sunrise-plugin` binary for Linux, macOS (Intel and Apple Silicon), or Windows from [GitHub Releases](https://github.com/darkliro/sunrise-sdk-bridge/releases), or install from source:
+
 ```sh
 cargo install --git https://github.com/darkliro/sunrise-sdk-bridge sunrise-plugin-cli
 sunrise-plugin doctor
@@ -34,8 +36,6 @@ sunrise-plugin pack my-plugin my-plugin.smod
 ```
 
 Generate `Cargo.lock` with `cargo generate-lockfile` before running `check`, `verify`, or `pack`; launcher readiness requires a valid lockfile that pins `sunrise-plugin-sdk`.
-
-Precompiled `sunrise-plugin` binaries for Linux, macOS (Intel and Apple Silicon), and Windows are published on [GitHub Releases](https://github.com/darkliro/sunrise-sdk-bridge/releases). Alternatively, install from source with `cargo install --git https://github.com/darkliro/sunrise-sdk-bridge sunrise-plugin-cli`.
 
 ## Launcher source-build contract
 
