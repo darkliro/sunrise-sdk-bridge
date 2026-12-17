@@ -87,13 +87,17 @@ impl Hooks for BridgeMod {
         dispatch_server_event!(self, host, ctx, events::on_server_started(ctx, event));
     }
 
-    fn server_stopping(&self, host: &mut dyn ServerHost, event: &mut mod_api::ServerStoppingEvent) {
+    fn server_stopping(
+        &self,
+        host: &mut dyn ServerHost,
+        _event: &mut mod_api::ServerStoppingEvent,
+    ) {
         let _ = self.dispatch_hook(
             host,
             "server_stopping",
             "bridge",
-            |ctx| events::on_server_stopping(ctx, event),
-            || Box::new(events::disable_plugins_on_stop),
+            events::on_server_stopping,
+            || Box::new(events::on_server_stopping),
         );
     }
 

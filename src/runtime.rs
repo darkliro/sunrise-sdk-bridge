@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 use mod_api::{Host as ModHost, LevelHost, ServerHost};
 use sunrise_plugin_sdk::manager::PluginManager;
+use sunrise_plugin_sdk::permission::PermissionProvider;
 use sunrise_plugin_sdk::server::MAX_DISPATCH_DEPTH;
 
 use crate::state::BridgeState;
@@ -209,6 +210,14 @@ impl BridgeMod {
 
     pub fn reentrant_drops(&self) -> usize {
         self.runtime.reentrant_drops.load(Ordering::SeqCst)
+    }
+
+    pub fn set_permission_delegate(&self, delegate: Arc<dyn PermissionProvider + Send + Sync>) {
+        self.state().set_permission_delegate(delegate);
+    }
+
+    pub fn clear_permission_delegate(&self) {
+        self.state().clear_permission_delegate();
     }
 
     pub(crate) fn dispatch_hook<R>(

@@ -3,15 +3,18 @@ use std::ops::ControlFlow;
 
 use mod_api::prelude::{
     BlockStatesHost, Commands, EntitiesHost, EntityIdentityBackend, EntityPositionBackend,
-    LevelBlocksBackend, LevelBlocksBackendMut, Levels, LivingHost, Messages,
-    PlayerInventoryBackend, PlayerModesBackend, PlayerSessionBackend, PlayerWorldBackend, Players,
-    PlayersHost, ServicesServerHost, WorldEditBackendMut,
+    EntityStanceBackend, LevelBlocksBackend, LevelBlocksBackendMut, Levels, LivingHost, Messages,
+    PlayerExperienceBackend, PlayerExperienceBackendMut, PlayerFoodBackend, PlayerFoodBackendMut,
+    PlayerInventoryBackend, PlayerMessagesBackendMut, PlayerModesBackend, PlayerSessionBackend,
+    PlayerWorldBackend, Players, PlayersHost, ScoreboardServerHost, ServicesServerHost,
+    WorldEditBackendMut,
 };
 use mod_api::{
     Backend, BackendMut, BackendMutRef, BackendRef, BlockEdit, BlockEditError, BlockKey,
     BlockState, BlockUpdateFlags, DimensionKey, EntityRef, FluidKey, GameMode, Host, Identifier,
-    InventoryView, LevelRef, LevelWriteError, PlayerRef, ServerHost, ServerReadError, Text,
-    TextFormError, TransactionContext, TransactionScopeError, WorldEpoch,
+    InventoryView, LevelRef, LevelWriteError, ObjectiveError, PlayerAbilities, PlayerExperience,
+    PlayerFood, PlayerRef, PlayerWorldRefusal, ServerHost, ServerReadError, Sidebar, SoundSource,
+    TeamError, Text, TextFormError, TransactionContext, TransactionScopeError, WorldEpoch,
 };
 
 fn ensure_block_keys() {
@@ -129,7 +132,7 @@ impl Default for NativeHost {
 }
 
 mod_api::impl_host_areas!(NativeHost, except(block_states, entities, living, players));
-mod_api::impl_server_host_areas!(NativeHost, except(services));
+mod_api::impl_server_host_areas!(NativeHost, except(scoreboard, services));
 
 impl Host for NativeHost {
     fn backend(&self) -> Option<BackendRef<'_>> {
@@ -166,15 +169,27 @@ mod_api::impl_backend_areas!(
     except(
         entity_identity,
         entity_position,
+        entity_stance,
         level_blocks,
         player_inventory,
+        player_experience,
+        player_food,
         player_modes,
         player_session,
         player_world
     )
 );
 impl BackendMut for NativeHost {}
-mod_api::impl_backend_mut_areas!(NativeHost, except(level_blocks, world_edit));
+mod_api::impl_backend_mut_areas!(
+    NativeHost,
+    except(
+        level_blocks,
+        player_experience,
+        player_food,
+        player_messages,
+        world_edit
+    )
+);
 
 impl EntitiesHost for NativeHost {
     fn entity(&self, id: u32) -> Option<EntityRef> {
@@ -231,6 +246,78 @@ impl EntityIdentityBackend for NativeHost {
     fn entity_level(&self, entity: EntityRef) -> Option<LevelRef> {
         self.find_player_by_entity(entity)
             .map(|player| player.level)
+    }
+}
+
+impl EntityStanceBackend for NativeHost {
+    fn entity_spectator(&self, entity: EntityRef) -> Option<bool> {
+        self.find_player_by_entity(entity).map(|_| false)
+    }
+
+    fn entity_is_shift_key_down(&self, entity: EntityRef) -> Option<bool> {
+        self.find_player_by_entity(entity).map(|_| false)
+    }
+
+    fn entity_is_crouching(&self, entity: EntityRef) -> Option<bool> {
+        self.find_player_by_entity(entity).map(|_| false)
+    }
+
+    fn entity_is_sprinting(&self, entity: EntityRef) -> Option<bool> {
+        self.find_player_by_entity(entity).map(|_| false)
+    }
+
+    fn entity_is_swimming(&self, entity: EntityRef) -> Option<bool> {
+        self.find_player_by_entity(entity).map(|_| false)
+    }
+
+    fn entity_pose(&self, entity: EntityRef) -> Option<&'static str> {
+        self.find_player_by_entity(entity).map(|_| "standing")
+    }
+}
+
+impl ScoreboardServerHost for NativeHost {
+    fn objective(&self, _name: &str) -> Option<mod_api::ObjectiveRef> {
+        None
+    }
+
+    fn visit_objectives(
+        &self,
+        _visit: &mut dyn FnMut(mod_api::ObjectiveRef) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, ServerReadError> {
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn add_objective(
+        &mut self,
+        _name: &str,
+        _criteria: &str,
+        _display_name: Text,
+        _render_type: mod_api::ObjectiveRenderType,
+    ) -> Result<mod_api::ObjectiveRef, ObjectiveError> {
+        Err(ObjectiveError::NameTaken)
+    }
+
+    fn display_slot_objective(&self, _slot: mod_api::DisplaySlot) -> Option<mod_api::ObjectiveRef> {
+        None
+    }
+
+    fn team(&self, _name: &str) -> Option<mod_api::TeamRef> {
+        None
+    }
+
+    fn visit_teams(
+        &self,
+        _visit: &mut dyn FnMut(mod_api::TeamRef) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>, ServerReadError> {
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn add_team(&mut self, _name: &str) -> Result<mod_api::TeamRef, TeamError> {
+        Err(TeamError::NameTaken)
+    }
+
+    fn holder_team(&self, _holder: mod_api::ScoreHolder) -> Option<mod_api::TeamRef> {
+        None
     }
 }
 
@@ -295,6 +382,14 @@ impl PlayerModesBackend for NativeHost {
     fn player_may_build(&self, player: PlayerRef) -> Option<bool> {
         self.find_player_by_ref(player).map(|_| true)
     }
+
+    fn player_abilities(&self, _player: PlayerRef) -> Option<PlayerAbilities> {
+        None
+    }
+
+    fn player_may_fly(&self, player: PlayerRef) -> Option<bool> {
+        self.find_player_by_ref(player).map(|_| false)
+    }
 }
 
 impl PlayerSessionBackend for NativeHost {
@@ -306,6 +401,158 @@ impl PlayerSessionBackend for NativeHost {
     fn player_permission_level(&self, player: PlayerRef) -> Option<u8> {
         self.find_player_by_ref(player)
             .map(|player| player.permission_level)
+    }
+
+    fn player_latency(&self, player: PlayerRef) -> Result<i32, PlayerWorldRefusal> {
+        if self.find_player_by_ref(player).is_some() {
+            Ok(0)
+        } else {
+            Err(PlayerWorldRefusal::Stale)
+        }
+    }
+
+    fn player_language(&self, player: PlayerRef) -> Option<&str> {
+        self.find_player_by_ref(player).map(|_| "en_us")
+    }
+}
+
+impl PlayerExperienceBackend for NativeHost {
+    fn player_exp_cooldown(&self, _player: PlayerRef) -> Option<u32> {
+        None
+    }
+
+    fn player_experience(&self, _player: PlayerRef) -> Option<PlayerExperience> {
+        None
+    }
+
+    fn player_xp_needed_for_next_level(&self, _player: PlayerRef) -> Option<i32> {
+        None
+    }
+}
+
+impl PlayerExperienceBackendMut for NativeHost {
+    fn player_set_exp_cooldown(&mut self, player: PlayerRef, _ticks: u32) -> bool {
+        self.find_player_by_ref(player).is_some()
+    }
+
+    fn player_set_experience_points(&mut self, player: PlayerRef, _points: i32) -> bool {
+        self.find_player_by_ref(player).is_some()
+    }
+
+    fn player_set_experience_levels(&mut self, player: PlayerRef, _levels: i32) -> bool {
+        self.find_player_by_ref(player).is_some()
+    }
+
+    fn player_set_total_experience(&mut self, player: PlayerRef, _total: i32) -> bool {
+        self.find_player_by_ref(player).is_some()
+    }
+
+    fn player_give_experience_points(&mut self, player: PlayerRef, _points: i32) -> bool {
+        self.find_player_by_ref(player).is_some()
+    }
+
+    fn player_repair_items_with_xp(&mut self, _player: PlayerRef, _points: i32) -> Option<i32> {
+        None
+    }
+
+    fn player_give_levels(&mut self, player: PlayerRef, _levels: i32) -> bool {
+        self.find_player_by_ref(player).is_some()
+    }
+}
+
+impl PlayerMessagesBackendMut for NativeHost {
+    fn player_tell(&mut self, player: PlayerRef, _line: Text) -> Result<bool, TextFormError> {
+        Ok(self.find_player_by_ref(player).is_some())
+    }
+
+    fn player_action_bar(&mut self, player: PlayerRef, _line: Text) -> Result<bool, TextFormError> {
+        Ok(self.find_player_by_ref(player).is_some())
+    }
+
+    fn player_tab_list(
+        &mut self,
+        player: PlayerRef,
+        _header: &Text,
+        _footer: &Text,
+    ) -> Result<bool, TextFormError> {
+        Ok(self.find_player_by_ref(player).is_some())
+    }
+
+    fn player_set_sidebar(
+        &mut self,
+        player: PlayerRef,
+        _sidebar: Option<Sidebar>,
+    ) -> Result<bool, TextFormError> {
+        Ok(self.find_player_by_ref(player).is_some())
+    }
+
+    fn player_send_map(&mut self, player: PlayerRef, _map_id: i32, colors: &[u8]) -> bool {
+        colors.len() == 16384 && self.find_player_by_ref(player).is_some()
+    }
+
+    fn player_stop_sound(
+        &mut self,
+        player: PlayerRef,
+        _sound: Option<&str>,
+        _source: Option<SoundSource>,
+    ) -> bool {
+        self.find_player_by_ref(player).is_some()
+    }
+
+    fn player_play_sound(
+        &mut self,
+        player: PlayerRef,
+        _sound: &str,
+        _source: SoundSource,
+        _volume: f32,
+        _pitch: f32,
+    ) -> bool {
+        self.find_player_by_ref(player).is_some()
+    }
+}
+
+impl PlayerFoodBackend for NativeHost {
+    fn player_needs_food(&self, player: PlayerRef) -> Option<bool> {
+        self.find_player_by_ref(player).map(|_| false)
+    }
+
+    fn player_has_enough_food(&self, player: PlayerRef) -> Option<bool> {
+        self.find_player_by_ref(player).map(|_| true)
+    }
+
+    fn player_can_eat(&self, player: PlayerRef, always: bool) -> Option<bool> {
+        self.find_player_by_ref(player).map(|_| always)
+    }
+
+    fn player_food(&self, _player: PlayerRef) -> Option<PlayerFood> {
+        None
+    }
+}
+
+impl PlayerFoodBackendMut for NativeHost {
+    fn player_feed(
+        &mut self,
+        player: PlayerRef,
+        _nutrition: i32,
+        _saturation_modifier: f32,
+    ) -> bool {
+        self.find_player_by_ref(player).is_some()
+    }
+
+    fn player_add_exhaustion(&mut self, player: PlayerRef, _amount: f32) -> bool {
+        self.find_player_by_ref(player).is_some()
+    }
+
+    fn player_set_food_level(&mut self, player: PlayerRef, _level: i32) -> bool {
+        self.find_player_by_ref(player).is_some()
+    }
+
+    fn player_set_saturation(&mut self, player: PlayerRef, _saturation: f32) -> bool {
+        self.find_player_by_ref(player).is_some()
+    }
+
+    fn player_set_exhaustion(&mut self, player: PlayerRef, _exhaustion: f32) -> bool {
+        self.find_player_by_ref(player).is_some()
     }
 }
 

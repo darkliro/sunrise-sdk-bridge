@@ -16,6 +16,14 @@ sunrise-essentials = { path = "../sunrise-essentials" }
 sunrise-perms = { path = "../sunrise-perms" }
 sunrise-moderation = { path = "../sunrise-moderation" }
 sunrise-coreprotect = { path = "../sunrise-coreprotect" }
+sunrise-worldedit = { path = "../sunrise-worldedit" }
+sunrise-worldguard = { path = "../sunrise-worldguard" }
+sunrise-claims = { path = "../sunrise-claims" }
+sunrise-tab = { path = "../sunrise-tab" }
+sunrise-multiverse = { path = "../sunrise-multiverse" }
+sunrise-menus = { path = "../sunrise-menus" }
+sunrise-papi = { path = "../sunrise-papi" }
+sunrise-chunky = { path = "../sunrise-chunky" }
 sunrise-mod-api = { path = "../sunrise-integration/crates/sunrise-mod-api", features = ["testing"] }
 sunrise-mod-package = { path = "../sunrise-integration/crates/sunrise-mod-package", default-features = false }
 sunrise-mod-runtime = { path = "../sunrise-integration/crates/sunrise-mod-runtime" }

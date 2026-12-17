@@ -30,7 +30,6 @@ pub use player::{
     on_player_logged_out, on_player_login, on_player_move, on_player_respawned,
     on_player_teleported, on_server_chat,
 };
-pub(crate) use server::disable_plugins_on_stop;
 pub use server::{
     on_permissions_changed, on_server_started, on_server_stopping, on_server_tick,
     on_server_tick_phase,

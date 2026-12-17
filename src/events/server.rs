@@ -92,10 +92,7 @@ pub fn on_permissions_changed(
     }
 }
 
-pub fn on_server_stopping(
-    ctx: &mut ActiveBridgeContext<'_>,
-    _event: &mut mod_api::ServerStoppingEvent,
-) {
+pub fn on_server_stopping(ctx: &mut ActiveBridgeContext<'_>) {
     disable_plugins_on_stop(ctx);
     if let Some(host) = ctx.host.as_server_mut() {
         let aux = &mut ctx.state.aux;

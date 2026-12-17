@@ -1,11 +1,13 @@
 //! Persistent bridge state and scoped auxiliary sub-states.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use sunrise_plugin_sdk::admin::{BanList, BanType, OperatorList, Whitelist};
 use sunrise_plugin_sdk::command::{CommandDispatcher, CommandSpec};
 use sunrise_plugin_sdk::event::EventBus;
 use sunrise_plugin_sdk::manager::PluginManager;
+use sunrise_plugin_sdk::permission::PermissionProvider;
 use sunrise_plugin_sdk::plugin::ServiceRegistry;
 use sunrise_plugin_sdk::recipe::RecipeRegistry;
 use sunrise_plugin_sdk::scheduler::TestScheduler;
@@ -44,6 +46,14 @@ pub struct BridgeState {
 impl BridgeState {
     pub fn permissions_mut(&mut self) -> &mut BridgePermissionProvider {
         &mut self.aux.permissions
+    }
+
+    pub fn set_permission_delegate(&mut self, delegate: Arc<dyn PermissionProvider + Send + Sync>) {
+        self.aux.permissions.set_delegate(delegate);
+    }
+
+    pub fn clear_permission_delegate(&mut self) {
+        self.aux.permissions.clear_delegate();
     }
 
     pub fn feedback_sink(&self) -> &BridgeFeedbackSink {

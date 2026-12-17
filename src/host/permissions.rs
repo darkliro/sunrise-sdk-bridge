@@ -1,6 +1,7 @@
 //! Permission provider seam for the bridge host.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use mod_api::PermissionLevel;
@@ -30,11 +31,21 @@ impl NativeLevelsHandle {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct BridgePermissionProvider {
     overrides: MapPermissionProvider,
     native_levels: NativeLevelsHandle,
     op_threshold: PermissionLevel,
+    delegate: Option<Arc<dyn PermissionProvider + Send + Sync>>,
+}
+
+impl fmt::Debug for BridgePermissionProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BridgePermissionProvider")
+            .field("op_threshold", &self.op_threshold)
+            .field("has_delegate", &self.delegate.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for BridgePermissionProvider {
@@ -49,7 +60,20 @@ impl BridgePermissionProvider {
             overrides: MapPermissionProvider::new(),
             native_levels: NativeLevelsHandle::new(),
             op_threshold: PermissionLevel::Gamemasters,
+            delegate: None,
         }
+    }
+
+    pub fn set_delegate(&mut self, delegate: Arc<dyn PermissionProvider + Send + Sync>) {
+        self.delegate = Some(delegate);
+    }
+
+    pub fn clear_delegate(&mut self) {
+        self.delegate = None;
+    }
+
+    pub fn has_delegate(&self) -> bool {
+        self.delegate.is_some()
     }
 
     pub fn with_op_threshold(mut self, threshold: PermissionLevel) -> Self {
@@ -109,6 +133,12 @@ impl PermissionProvider for BridgePermissionProvider {
             Tristate::True => Tristate::True,
             Tristate::False => Tristate::False,
             _ => {
+                if let Some(delegate) = &self.delegate {
+                    let state = delegate.check_permission(player, node);
+                    if state != Tristate::Undefined {
+                        return state;
+                    }
+                }
                 if self.is_op(player) {
                     Tristate::True
                 } else {
@@ -178,6 +208,74 @@ mod tests {
         assert_eq!(
             provider.check_permission(target, "sunrise.perms.admin"),
             Tristate::False
+        );
+    }
+
+    struct FixedDelegate(PlayerId, &'static str, Tristate);
+
+    impl PermissionProvider for FixedDelegate {
+        fn check_permission(&self, player: PlayerId, node: &str) -> Tristate {
+            if player == self.0 && node == self.1 {
+                self.2
+            } else {
+                Tristate::Undefined
+            }
+        }
+    }
+
+    #[test]
+    fn delegate_decides_when_overrides_are_undefined() {
+        let mut provider = BridgePermissionProvider::new();
+        let target = player(1);
+        provider.set_delegate(Arc::new(FixedDelegate(
+            target,
+            "essentials.home",
+            Tristate::True,
+        )));
+        assert_eq!(
+            provider.check_permission(target, "essentials.home"),
+            Tristate::True
+        );
+        assert_eq!(
+            provider.check_permission(target, "essentials.warp"),
+            Tristate::Undefined
+        );
+    }
+
+    #[test]
+    fn explicit_override_beats_delegate() {
+        let mut provider = BridgePermissionProvider::new();
+        let target = player(1);
+        provider.set_delegate(Arc::new(FixedDelegate(
+            target,
+            "essentials.home",
+            Tristate::True,
+        )));
+        provider.set_permission(target, "essentials.home", false);
+        assert_eq!(
+            provider.check_permission(target, "essentials.home"),
+            Tristate::False
+        );
+    }
+
+    #[test]
+    fn delegate_undefined_falls_through_to_op_fallback() {
+        let mut provider = BridgePermissionProvider::new();
+        let target = player(1);
+        provider.sync_native_op_level(target, PermissionLevel::Gamemasters);
+        provider.set_delegate(Arc::new(FixedDelegate(
+            target,
+            "essentials.home",
+            Tristate::Undefined,
+        )));
+        assert_eq!(
+            provider.check_permission(target, "essentials.warp"),
+            Tristate::True
+        );
+        provider.clear_delegate();
+        assert_eq!(
+            provider.check_permission(target, "essentials.home"),
+            Tristate::True
         );
     }
 }
