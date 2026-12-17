@@ -601,6 +601,7 @@ fn tristate_label(state: Tristate) -> &'static str {
         Tristate::True => "true",
         Tristate::False => "false",
         Tristate::Undefined => "undefined",
+        _ => "unknown",
     }
 }
 
@@ -2132,6 +2133,7 @@ mod tests {
             false,
         );
         assert!(source.contains(".unwrap_or(Tristate::Undefined)"));
+        assert!(source.contains("_ => \"unknown\""));
         assert!(!source.contains("None => Tristate::True"));
         assert!(source.contains("const CASE_NAME: &str = \"basic-case\";"));
         assert!(source.contains("&[\"grant_perm\", \"Alice\", \"demo.use\"]"));

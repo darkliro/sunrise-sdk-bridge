@@ -39,9 +39,9 @@ jobs:
             doctor /tmp/ci-smoke-plugin
           cargo run --locked --manifest-path crates/sunrise-plugin-cli/Cargo.toml -- \
             check /tmp/ci-smoke-plugin
-      - name: v0.7.0 CLI surface check
+      - name: v0.7.1 CLI surface check
         run: |
           set -euo pipefail
-          cargo run --locked --manifest-path crates/sunrise-plugin-cli/Cargo.toml -- --version | grep -Fx 'sunrise-plugin 0.7.0'
+          cargo run --locked --manifest-path crates/sunrise-plugin-cli/Cargo.toml -- --version | grep -Fx 'sunrise-plugin 0.7.1'
           cargo run --locked --manifest-path crates/sunrise-plugin-cli/Cargo.toml -- lookup list \
             | python3 -c 'import json, sys; caps = json.load(sys.stdin)["capabilities"]; assert len(caps) == 18, f"expected 18 catalog entries, got {len(caps)}"; print(f"catalog entries: {len(caps)}")'

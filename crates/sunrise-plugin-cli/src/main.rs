@@ -682,7 +682,7 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
 
 fn print_usage() {
     println!(
-        "sunrise-plugin - Sunrise SDK 8.1.2 plugin toolkit v0.7.0\n\
+        "sunrise-plugin - Sunrise SDK 8.1.2 plugin toolkit v0.7.1\n\
 \n\
 USAGE:\n\
     sunrise-plugin scaffold [name] [--capabilities <csv>] [--variant minimal|standard|storage] [--from-audit <audit.json> | --java-dir <java_dir>] [--out <dir>]\n\
