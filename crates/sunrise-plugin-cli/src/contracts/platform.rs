@@ -2,11 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const CLI_VERSION: &str = "0.7.2";
+pub const CLI_VERSION: &str = "0.8.0";
 pub const SDK_TAG: &str = "v8.1.2";
 pub const LAUNCHER_API: &str = "0.2";
 pub const NATIVE_GAME: &str = "26.3";
-pub const NATIVE_SUNRISE: &str = "72f9a5b6c515ff687ef9df646bb2b897d59b4f8c";
+pub const NATIVE_SUNRISE: &str = "608da278572b173ce8ad16035da8e1691347cd08";
 pub const MAX_LOCATIONS: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

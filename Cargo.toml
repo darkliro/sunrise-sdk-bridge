@@ -1,6 +1,6 @@
 [package]
 name = "sunrise-sdk-bridge"
-version = "0.1.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.95"
 license = "PolyForm-Shield-1.0.0"
@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 sunrise-plugin-sdk = { path = "../sunrise-plugin-sdk", version = "8.0.0" }
-sunrise-mod-api = { git = "https://github.com/sunrise-org/sunrise", rev = "f13a001ba3f9b0f7f8a209e84b01268c6c0ce31b" }
+sunrise-mod-api = { git = "https://github.com/sunrise-org/sunrise", rev = "608da278572b173ce8ad16035da8e1691347cd08" }
 
 [dev-dependencies]
 sunrise-vault = { path = "../sunrise-vault" }
@@ -24,9 +24,9 @@ sunrise-multiverse = { path = "../sunrise-multiverse" }
 sunrise-menus = { path = "../sunrise-menus" }
 sunrise-papi = { path = "../sunrise-papi" }
 sunrise-chunky = { path = "../sunrise-chunky" }
-sunrise-mod-api = { git = "https://github.com/sunrise-org/sunrise", rev = "f13a001ba3f9b0f7f8a209e84b01268c6c0ce31b", features = ["testing"] }
-sunrise-mod-package = { git = "https://github.com/sunrise-org/sunrise", rev = "f13a001ba3f9b0f7f8a209e84b01268c6c0ce31b", default-features = false }
-sunrise-mod-runtime = { git = "https://github.com/sunrise-org/sunrise", rev = "f13a001ba3f9b0f7f8a209e84b01268c6c0ce31b" }
+sunrise-mod-api = { git = "https://github.com/sunrise-org/sunrise", rev = "608da278572b173ce8ad16035da8e1691347cd08", features = ["testing"] }
+sunrise-mod-package = { git = "https://github.com/sunrise-org/sunrise", rev = "608da278572b173ce8ad16035da8e1691347cd08", default-features = false }
+sunrise-mod-runtime = { git = "https://github.com/sunrise-org/sunrise", rev = "608da278572b173ce8ad16035da8e1691347cd08" }
 zip = { version = "9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [patch."https://github.com/darkliro/sunrise-plugin-sdk"]
