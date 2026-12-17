@@ -1,0 +1,4 @@
+total 112112
+-rwxrwxr-x 1 dark dark   3291544 Dec 17 21:25 sunrise-bots
+-rwxrwxr-x 1 dark dark 102066936 Dec 17 21:25 sunrise-engine
+-rwxrwxr-x 1 dark dark   9441200 Dec 17 21:25 sunrise-server

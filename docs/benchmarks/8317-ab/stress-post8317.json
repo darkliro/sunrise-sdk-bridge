@@ -1,0 +1,647 @@
+{
+  "revision": "post8317",
+  "config": {
+    "rev": "post8317",
+    "stages": [
+      100,
+      250,
+      500,
+      1000
+    ],
+    "behaviour": "walk",
+    "join_every": 0.05,
+    "warmup": 10.0,
+    "steady": 30.0,
+    "out": "/srv/build/bench-results/stress-post8317.json"
+  },
+  "stages": [
+    {
+      "revision": "post8317",
+      "target_bots": 100,
+      "connected_bots": 100,
+      "status": "ok",
+      "notes": [],
+      "boot_seconds": 2.8,
+      "supervisor_pid": 755636,
+      "engine_pid": 755645,
+      "boot": {
+        "rss_bytes": 499421184,
+        "hwm_bytes": 505106432
+      },
+      "join_seconds": 6.0,
+      "failed_bots": 0,
+      "connected_start": 100,
+      "online_min_steady": 100,
+      "online_max_steady": 100,
+      "tick_queries": 15,
+      "tick_queries_connected": 15,
+      "tick_samples": [
+        {
+          "average": 20.0,
+          "p50": 19.8,
+          "p95": 22.1,
+          "p99": 23.0,
+          "online": 100
+        },
+        {
+          "average": 20.0,
+          "p50": 19.8,
+          "p95": 22.2,
+          "p99": 22.7,
+          "online": 100
+        },
+        {
+          "average": 20.2,
+          "p50": 20.2,
+          "p95": 22.3,
+          "p99": 24.0,
+          "online": 100
+        },
+        {
+          "average": 20.6,
+          "p50": 20.6,
+          "p95": 22.8,
+          "p99": 24.1,
+          "online": 100
+        },
+        {
+          "average": 20.9,
+          "p50": 20.9,
+          "p95": 22.9,
+          "p99": 24.1,
+          "online": 100
+        },
+        {
+          "average": 20.6,
+          "p50": 20.7,
+          "p95": 22.1,
+          "p99": 23.7,
+          "online": 100
+        },
+        {
+          "average": 20.5,
+          "p50": 20.6,
+          "p95": 22.0,
+          "p99": 23.0,
+          "online": 100
+        },
+        {
+          "average": 20.4,
+          "p50": 20.2,
+          "p95": 22.1,
+          "p99": 23.0,
+          "online": 100
+        },
+        {
+          "average": 20.3,
+          "p50": 20.1,
+          "p95": 22.7,
+          "p99": 23.5,
+          "online": 100
+        },
+        {
+          "average": 20.4,
+          "p50": 20.3,
+          "p95": 22.7,
+          "p99": 23.5,
+          "online": 100
+        },
+        {
+          "average": 20.3,
+          "p50": 20.2,
+          "p95": 22.0,
+          "p99": 22.7,
+          "online": 100
+        },
+        {
+          "average": 20.3,
+          "p50": 20.2,
+          "p95": 22.0,
+          "p99": 22.4,
+          "online": 100
+        },
+        {
+          "average": 20.1,
+          "p50": 20.0,
+          "p95": 21.9,
+          "p99": 22.4,
+          "online": 100
+        },
+        {
+          "average": 20.1,
+          "p50": 20.1,
+          "p95": 22.0,
+          "p99": 22.4,
+          "online": 100
+        },
+        {
+          "average": 20.1,
+          "p50": 20.1,
+          "p95": 21.9,
+          "p99": 23.2,
+          "online": 100
+        }
+      ],
+      "mspt": {
+        "average": 20.32,
+        "p50": 20.253,
+        "p95": 22.247,
+        "p99": 23.18
+      },
+      "tps": 20.0,
+      "active": {
+        "rss_mean_bytes": 777355674,
+        "rss_max_bytes": 812412928,
+        "hwm_max_bytes": 813764608,
+        "online_min": 100,
+        "online_max": 100
+      },
+      "status_players": null,
+      "idle": {
+        "rss_bytes": 716808192,
+        "hwm_bytes": 813764608
+      },
+      "idle_players": null,
+      "steady_seconds": 35.01,
+      "server_log_counts": {
+        "server_closed": 0,
+        "disconnected": 100,
+        "timed_out": 0,
+        "joined": 100,
+        "moved_too_quickly": 0
+      }
+    },
+    {
+      "revision": "post8317",
+      "target_bots": 250,
+      "connected_bots": 250,
+      "status": "ok",
+      "notes": [],
+      "boot_seconds": 2.8,
+      "supervisor_pid": 766273,
+      "engine_pid": 766282,
+      "boot": {
+        "rss_bytes": 494833664,
+        "hwm_bytes": 500666368
+      },
+      "join_seconds": 13.01,
+      "failed_bots": 0,
+      "connected_start": 250,
+      "online_min_steady": 250,
+      "online_max_steady": 250,
+      "tick_queries": 15,
+      "tick_queries_connected": 15,
+      "tick_samples": [
+        {
+          "average": 54.3,
+          "p50": 54.3,
+          "p95": 58.4,
+          "p99": 59.5,
+          "online": 250
+        },
+        {
+          "average": 54.3,
+          "p50": 54.3,
+          "p95": 58.2,
+          "p99": 59.3,
+          "online": 250
+        },
+        {
+          "average": 54.1,
+          "p50": 54.0,
+          "p95": 57.5,
+          "p99": 60.1,
+          "online": 250
+        },
+        {
+          "average": 54.7,
+          "p50": 54.8,
+          "p95": 58.5,
+          "p99": 60.1,
+          "online": 250
+        },
+        {
+          "average": 54.7,
+          "p50": 54.8,
+          "p95": 58.5,
+          "p99": 60.1,
+          "online": 250
+        },
+        {
+          "average": 54.3,
+          "p50": 54.3,
+          "p95": 58.5,
+          "p99": 60.6,
+          "online": 250
+        },
+        {
+          "average": 54.0,
+          "p50": 54.0,
+          "p95": 57.8,
+          "p99": 60.6,
+          "online": 250
+        },
+        {
+          "average": 53.8,
+          "p50": 53.9,
+          "p95": 57.4,
+          "p99": 60.6,
+          "online": 250
+        },
+        {
+          "average": 53.3,
+          "p50": 53.2,
+          "p95": 56.2,
+          "p99": 58.7,
+          "online": 250
+        },
+        {
+          "average": 53.1,
+          "p50": 52.9,
+          "p95": 56.9,
+          "p99": 58.4,
+          "online": 250
+        },
+        {
+          "average": 53.2,
+          "p50": 53.1,
+          "p95": 57.4,
+          "p99": 61.3,
+          "online": 250
+        },
+        {
+          "average": 53.3,
+          "p50": 53.3,
+          "p95": 56.9,
+          "p99": 61.3,
+          "online": 250
+        },
+        {
+          "average": 53.7,
+          "p50": 53.6,
+          "p95": 57.6,
+          "p99": 61.3,
+          "online": 250
+        },
+        {
+          "average": 53.4,
+          "p50": 53.4,
+          "p95": 56.9,
+          "p99": 58.4,
+          "online": 250
+        },
+        {
+          "average": 53.2,
+          "p50": 53.1,
+          "p95": 57.5,
+          "p99": 58.4,
+          "online": 250
+        }
+      ],
+      "mspt": {
+        "average": 53.827,
+        "p50": 53.8,
+        "p95": 57.613,
+        "p99": 59.913
+      },
+      "tps": 18.58,
+      "active": {
+        "rss_mean_bytes": 930498489,
+        "rss_max_bytes": 967118848,
+        "hwm_max_bytes": 976084992,
+        "online_min": 250,
+        "online_max": 250
+      },
+      "status_players": null,
+      "idle": {
+        "rss_bytes": 775536640,
+        "hwm_bytes": 976084992
+      },
+      "idle_players": null,
+      "steady_seconds": 35.04,
+      "server_log_counts": {
+        "server_closed": 0,
+        "disconnected": 250,
+        "timed_out": 0,
+        "joined": 250,
+        "moved_too_quickly": 0
+      }
+    },
+    {
+      "revision": "post8317",
+      "target_bots": 500,
+      "connected_bots": 500,
+      "status": "ok",
+      "notes": [],
+      "boot_seconds": 2.8,
+      "supervisor_pid": 779806,
+      "engine_pid": 779815,
+      "boot": {
+        "rss_bytes": 499150848,
+        "hwm_bytes": 504598528
+      },
+      "join_seconds": 26.02,
+      "failed_bots": 0,
+      "connected_start": 500,
+      "online_min_steady": 500,
+      "online_max_steady": 500,
+      "tick_queries": 15,
+      "tick_queries_connected": 15,
+      "tick_samples": [
+        {
+          "average": 232.8,
+          "p50": 253.4,
+          "p95": 329.6,
+          "p99": 350.5,
+          "online": 500
+        },
+        {
+          "average": 247.0,
+          "p50": 284.6,
+          "p95": 329.6,
+          "p99": 350.5,
+          "online": 500
+        },
+        {
+          "average": 260.1,
+          "p50": 286.0,
+          "p95": 329.6,
+          "p99": 350.5,
+          "online": 500
+        },
+        {
+          "average": 272.2,
+          "p50": 287.2,
+          "p95": 329.6,
+          "p99": 350.5,
+          "online": 500
+        },
+        {
+          "average": 277.6,
+          "p50": 288.2,
+          "p95": 329.6,
+          "p99": 350.5,
+          "online": 500
+        },
+        {
+          "average": 286.8,
+          "p50": 288.4,
+          "p95": 329.6,
+          "p99": 350.5,
+          "online": 500
+        },
+        {
+          "average": 292.8,
+          "p50": 288.7,
+          "p95": 329.6,
+          "p99": 350.5,
+          "online": 500
+        },
+        {
+          "average": 296.3,
+          "p50": 288.7,
+          "p95": 329.6,
+          "p99": 350.5,
+          "online": 500
+        },
+        {
+          "average": 296.8,
+          "p50": 288.9,
+          "p95": 329.6,
+          "p99": 350.5,
+          "online": 500
+        },
+        {
+          "average": 293.8,
+          "p50": 287.8,
+          "p95": 327.7,
+          "p99": 333.1,
+          "online": 500
+        },
+        {
+          "average": 290.4,
+          "p50": 287.0,
+          "p95": 314.2,
+          "p99": 322.5,
+          "online": 500
+        },
+        {
+          "average": 288.0,
+          "p50": 286.6,
+          "p95": 301.8,
+          "p99": 311.0,
+          "online": 500
+        },
+        {
+          "average": 287.1,
+          "p50": 286.4,
+          "p95": 297.6,
+          "p99": 301.8,
+          "online": 500
+        },
+        {
+          "average": 285.9,
+          "p50": 285.6,
+          "p95": 292.4,
+          "p99": 296.6,
+          "online": 500
+        },
+        {
+          "average": 285.7,
+          "p50": 285.6,
+          "p95": 292.4,
+          "p99": 293.5,
+          "online": 500
+        }
+      ],
+      "mspt": {
+        "average": 279.553,
+        "p50": 284.873,
+        "p95": 319.5,
+        "p99": 334.2
+      },
+      "tps": 3.58,
+      "active": {
+        "rss_mean_bytes": 1369302509,
+        "rss_max_bytes": 1434730496,
+        "hwm_max_bytes": 1468133376,
+        "online_min": 500,
+        "online_max": 500
+      },
+      "status_players": null,
+      "idle": {
+        "rss_bytes": 949624832,
+        "hwm_bytes": 1468133376
+      },
+      "idle_players": null,
+      "steady_seconds": 35.04,
+      "server_log_counts": {
+        "server_closed": 0,
+        "disconnected": 500,
+        "timed_out": 0,
+        "joined": 500,
+        "moved_too_quickly": 0
+      }
+    },
+    {
+      "revision": "post8317",
+      "target_bots": 1000,
+      "connected_bots": 921,
+      "status": "ok",
+      "notes": [
+        "921/1000 connected; 79 failed",
+        "online dropped: start=921, min=921, end=921, target=1000"
+      ],
+      "boot_seconds": 2.9,
+      "supervisor_pid": 789545,
+      "engine_pid": 789554,
+      "boot": {
+        "rss_bytes": 496197632,
+        "hwm_bytes": 500826112
+      },
+      "join_seconds": 53.04,
+      "failed_bots": 79,
+      "connected_start": 921,
+      "online_min_steady": 921,
+      "online_max_steady": 921,
+      "degraded": true,
+      "tick_queries": 15,
+      "tick_queries_connected": 15,
+      "tick_samples": [
+        {
+          "average": 499.7,
+          "p50": 337.4,
+          "p95": 1176.7,
+          "p99": 1360.0,
+          "online": 921
+        },
+        {
+          "average": 519.9,
+          "p50": 350.8,
+          "p95": 1176.7,
+          "p99": 1360.0,
+          "online": 921
+        },
+        {
+          "average": 530.0,
+          "p50": 353.6,
+          "p95": 1176.7,
+          "p99": 1360.0,
+          "online": 921
+        },
+        {
+          "average": 550.9,
+          "p50": 372.5,
+          "p95": 1179.7,
+          "p99": 1360.0,
+          "online": 921
+        },
+        {
+          "average": 571.1,
+          "p50": 437.6,
+          "p95": 1179.7,
+          "p99": 1360.0,
+          "online": 921
+        },
+        {
+          "average": 590.8,
+          "p50": 463.6,
+          "p95": 1179.7,
+          "p99": 1360.0,
+          "online": 921
+        },
+        {
+          "average": 600.7,
+          "p50": 464.3,
+          "p95": 1179.7,
+          "p99": 1360.0,
+          "online": 921
+        },
+        {
+          "average": 620.6,
+          "p50": 493.5,
+          "p95": 1179.7,
+          "p99": 1360.0,
+          "online": 921
+        },
+        {
+          "average": 639.9,
+          "p50": 538.1,
+          "p95": 1179.7,
+          "p99": 1360.0,
+          "online": 921
+        },
+        {
+          "average": 658.8,
+          "p50": 549.7,
+          "p95": 1179.7,
+          "p99": 1360.0,
+          "online": 921
+        },
+        {
+          "average": 677.4,
+          "p50": 607.5,
+          "p95": 1179.7,
+          "p99": 1360.0,
+          "online": 921
+        },
+        {
+          "average": 686.8,
+          "p50": 615.4,
+          "p95": 1179.7,
+          "p99": 1360.0,
+          "online": 921
+        },
+        {
+          "average": 704.9,
+          "p50": 658.4,
+          "p95": 1179.7,
+          "p99": 1360.0,
+          "online": 921
+        },
+        {
+          "average": 722.5,
+          "p50": 719.5,
+          "p95": 1179.7,
+          "p99": 1360.0,
+          "online": 921
+        },
+        {
+          "average": 740.3,
+          "p50": 790.7,
+          "p95": 1179.7,
+          "p99": 1360.0,
+          "online": 921
+        }
+      ],
+      "mspt": {
+        "average": 620.953,
+        "p50": 516.84,
+        "p95": 1179.1,
+        "p99": 1360.0
+      },
+      "tps": 1.61,
+      "active": {
+        "rss_mean_bytes": 2502357144,
+        "rss_max_bytes": 2774224896,
+        "hwm_max_bytes": 2804645888,
+        "online_min": 921,
+        "online_max": 921
+      },
+      "status_players": null,
+      "idle": {
+        "rss_bytes": 2007539712,
+        "hwm_bytes": 2804645888
+      },
+      "idle_players": null,
+      "steady_seconds": 35.15,
+      "server_log_counts": {
+        "server_closed": 0,
+        "disconnected": 921,
+        "timed_out": 0,
+        "joined": 921,
+        "moved_too_quickly": 1013
+      }
+    }
+  ]
+}
