@@ -2,13 +2,48 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use sunrise_plugin_sdk::event::dispatch_event_observe;
-use sunrise_plugin_sdk::events::player::PlayerJoinEvent;
+use sunrise_plugin_sdk::component::Component;
+use sunrise_plugin_sdk::event::{dispatch_event, dispatch_event_observe};
+use sunrise_plugin_sdk::events::player::{
+    AsyncChatEvent, AsyncPlayerPreLoginEvent, LoginResult, PlayerCommandPreprocessEvent,
+    PlayerGameModeChangeEvent, PlayerJoinEvent, PlayerKickEvent, PlayerMoveEvent, PlayerQuitEvent,
+    PlayerRespawnEvent, PlayerTeleportEvent, TeleportCause,
+};
 use sunrise_plugin_sdk::identity::PlayerId;
+use sunrise_plugin_sdk::spatial::Location;
 
+use crate::host::worlds::world_id_for;
 use crate::runtime::ActiveBridgeContext;
+use crate::views::{mod_game_mode_to_sdk, sdk_game_mode_to_mod};
 
-pub fn on_player_login(ctx: &mut ActiveBridgeContext<'_>, player: PlayerId) {
+fn plain_text_from_mod_text(text: &mod_api::Text) -> String {
+    let mut out = String::new();
+    match &text.content {
+        mod_api::text::TextContent::Literal(value) => out.push_str(value),
+        mod_api::text::TextContent::Translatable { key, fallback, .. } => {
+            out.push_str(fallback.as_deref().unwrap_or(key))
+        }
+        mod_api::text::TextContent::Keybind(key) => out.push_str(key),
+        mod_api::text::TextContent::Selector { pattern, .. } => out.push_str(pattern),
+        mod_api::text::TextContent::Score { name, .. } => out.push_str(name),
+        mod_api::text::TextContent::Nbt { path, .. } => out.push_str(path),
+        mod_api::text::TextContent::Object(_) => {}
+    }
+    for child in &text.children {
+        out.push_str(&plain_text_from_mod_text(child));
+    }
+    out
+}
+
+fn component_from_mod_text(text: &mod_api::Text) -> Component {
+    Component::text(plain_text_from_mod_text(text))
+}
+
+fn mod_text_from_component(component: &Component) -> mod_api::Text {
+    mod_api::Text::literal(component.to_plain_text())
+}
+
+fn dispatch_player_join(ctx: &mut ActiveBridgeContext<'_>, player: PlayerId) {
     let mut event = PlayerJoinEvent {
         player,
         join_message: None,
@@ -18,11 +53,177 @@ pub fn on_player_login(ctx: &mut ActiveBridgeContext<'_>, player: PlayerId) {
     }));
 }
 
+pub fn on_player_login(
+    ctx: &mut ActiveBridgeContext<'_>,
+    event: &mut mod_api::PlayerLoginEvent<'_>,
+) {
+    let initial_reason = event.reason.as_ref().map(plain_text_from_mod_text);
+    let mut sdk_event = AsyncPlayerPreLoginEvent {
+        player: PlayerId::new(event.player),
+        name: event.name.to_owned(),
+        result: if event.cancelled {
+            LoginResult::KickOther
+        } else {
+            LoginResult::Allowed
+        },
+        kick_message: initial_reason
+            .map(Component::text)
+            .unwrap_or_else(Component::empty),
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch_event_observe(ctx, &mut sdk_event);
+    }));
+    event.cancelled = sdk_event.result != LoginResult::Allowed;
+    let reason = sdk_event.kick_message.to_plain_text();
+    if !reason.is_empty() {
+        *event.reason = Some(mod_api::Text::literal(reason));
+    }
+}
+
 pub fn on_player_logged_in(
     ctx: &mut ActiveBridgeContext<'_>,
     event: &mut mod_api::PlayerLoggedInEvent<'_>,
 ) {
-    on_player_login(ctx, PlayerId(event.player));
+    dispatch_player_join(ctx, PlayerId::new(event.player));
+}
+
+pub fn on_player_logged_out(
+    ctx: &mut ActiveBridgeContext<'_>,
+    event: &mut mod_api::PlayerLoggedOutEvent<'_>,
+) {
+    let mut sdk_event = PlayerQuitEvent {
+        player: PlayerId::new(event.player),
+        quit_message: None,
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch_event_observe(ctx, &mut sdk_event);
+    }));
+}
+
+pub fn on_player_kicked(
+    ctx: &mut ActiveBridgeContext<'_>,
+    event: &mut mod_api::PlayerKickedEvent<'_>,
+) {
+    let mut sdk_event = PlayerKickEvent {
+        player: PlayerId::new(event.player),
+        reason: Component::text(event.reason),
+        leave_message: None,
+        cancelled: false,
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch_event(ctx, &mut sdk_event);
+    }));
+}
+
+pub fn on_server_chat(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::ServerChatEvent<'_>) {
+    let message = component_from_mod_text(event.message);
+    let mut sdk_event = AsyncChatEvent {
+        player: PlayerId::new(event.player),
+        original_message: message.clone(),
+        message,
+        viewers: Vec::new(),
+        renderer: None,
+        cancelled: event.cancelled,
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch_event(ctx, &mut sdk_event);
+    }));
+    event.cancelled = sdk_event.cancelled;
+    if sdk_event.message != sdk_event.original_message {
+        *event.message = mod_text_from_component(&sdk_event.message);
+    }
+}
+
+pub fn on_player_command(
+    ctx: &mut ActiveBridgeContext<'_>,
+    event: &mut mod_api::PlayerCommandEvent<'_, '_>,
+) {
+    let mut sdk_event = PlayerCommandPreprocessEvent {
+        player: PlayerId::new(event.player),
+        message: event.command.to_owned(),
+        cancelled: event.cancelled,
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch_event(ctx, &mut sdk_event);
+    }));
+    event.cancelled = sdk_event.cancelled;
+}
+
+pub fn on_player_move(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::PlayerMoveEvent) {
+    let world = world_id_for("minecraft:overworld");
+    let mut sdk_event = PlayerMoveEvent {
+        player: PlayerId::new(event.player),
+        from: Location::new(
+            world.clone(),
+            event.from[0],
+            event.from[1],
+            event.from[2],
+            event.from_rotation[0],
+            event.from_rotation[1],
+        ),
+        to: Location::new(
+            world,
+            event.to[0],
+            event.to[1],
+            event.to[2],
+            event.to_rotation[0],
+            event.to_rotation[1],
+        ),
+        cancelled: event.cancelled,
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch_event(ctx, &mut sdk_event);
+    }));
+    event.cancelled = sdk_event.cancelled;
+}
+
+pub fn on_player_teleported(
+    ctx: &mut ActiveBridgeContext<'_>,
+    event: &mut mod_api::PlayerTeleportedEvent<'_>,
+) {
+    let world = world_id_for(event.dimension);
+    let mut sdk_event = PlayerTeleportEvent {
+        player: PlayerId::new(event.player),
+        from: Location::at(world.clone(), event.from[0], event.from[1], event.from[2]),
+        to: Location::at(world, event.to[0], event.to[1], event.to[2]),
+        cause: TeleportCause::Command,
+        cancelled: false,
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch_event(ctx, &mut sdk_event);
+    }));
+}
+
+pub fn on_player_respawned(
+    ctx: &mut ActiveBridgeContext<'_>,
+    event: &mut mod_api::PlayerRespawnedEvent<'_>,
+) {
+    let world = world_id_for("minecraft:overworld");
+    let mut sdk_event = PlayerRespawnEvent {
+        player: PlayerId::new(event.player),
+        respawn_location: Location::at(world, 0.0, 0.0, 0.0),
+        is_bed_spawn: false,
+        is_anchor_spawn: false,
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch_event_observe(ctx, &mut sdk_event);
+    }));
+}
+
+pub fn on_player_game_mode_changed(
+    ctx: &mut ActiveBridgeContext<'_>,
+    event: &mut mod_api::PlayerGameModeChangedEvent<'_>,
+) {
+    let mut sdk_event = PlayerGameModeChangeEvent {
+        player: PlayerId::new(event.player),
+        new_game_mode: mod_game_mode_to_sdk(*event.to),
+        cancelled: event.cancelled,
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch_event(ctx, &mut sdk_event);
+    }));
+    *event.to = sdk_game_mode_to_mod(sdk_event.new_game_mode);
+    event.cancelled = sdk_event.cancelled;
 }
 
 #[cfg(test)]
@@ -63,7 +264,7 @@ mod tests {
         );
         let mut host = TestHost;
         let mut ctx = ActiveBridgeContext::new(&mut host, &mut state);
-        on_player_login(&mut ctx, PlayerId(7));
+        dispatch_player_join(&mut ctx, PlayerId(7));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
@@ -91,7 +292,7 @@ mod tests {
         );
         let mut host = TestHost;
         let mut ctx = ActiveBridgeContext::new(&mut host, &mut state);
-        on_player_login(&mut ctx, PlayerId(9));
+        dispatch_player_join(&mut ctx, PlayerId(9));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

@@ -52,61 +52,96 @@ pub fn disable_all_plugins(ctx: &mut ActiveBridgeContext<'_>) -> SdkResult<()> {
 
 pub fn cleanup_plugin(ctx: &mut ActiveBridgeContext<'_>, name: &str) {
     sunrise_plugin_sdk::manager::PluginManager::cleanup_plugin(ctx, name);
+    ctx.state.aux.batch.cleanup_plugin(name);
+    ctx.state.aux.chunk_world.cleanup_plugin(name);
+    ctx.state.aux.effect.cleanup_plugin(name);
+    ctx.state.aux.display.cleanup_plugin(name);
+    ctx.state.aux.hologram.cleanup_plugin(name);
+    ctx.state.aux.inventory_tx.cleanup_plugin(name);
+    ctx.state.aux.network.cleanup_plugin(name);
+    ctx.state.aux.custom_entity.cleanup_plugin(name);
+    ctx.state.aux.advancement.cleanup_plugin(name);
+    ctx.state.aux.loot.cleanup_plugin(name);
+    ctx.state.aux.enchantment.cleanup_plugin(name);
+    ctx.state.aux.folia.cancel_plugin(name);
 }
 
 impl ServerContext for ActiveBridgeContext<'_> {
-    fn with_world(&mut self, _id: &WorldId, _f: &mut dyn FnMut(&mut dyn World)) -> bool {
-        false
+    fn with_world(&mut self, id: &WorldId, f: &mut dyn FnMut(&mut dyn World)) -> bool {
+        match self.server_host() {
+            Some(host) => worlds::with_world(host, id, f),
+            None => false,
+        }
     }
 
     fn with_container_world(
         &mut self,
-        _id: &WorldId,
-        _f: &mut dyn FnMut(&mut dyn ContainerWorld),
+        id: &WorldId,
+        f: &mut dyn FnMut(&mut dyn ContainerWorld),
     ) -> bool {
-        false
+        match self.server_host() {
+            Some(host) => worlds::with_container_world(host, id, f),
+            None => false,
+        }
     }
 
     fn batch_host(&mut self) -> Option<&mut dyn sunrise_plugin_sdk::capabilities::BatchHost> {
-        None
+        Some(&mut self.state.aux.batch)
     }
 
     fn chunk_world_host(
         &mut self,
     ) -> Option<&mut dyn sunrise_plugin_sdk::chunk_world::ChunkWorldHost> {
-        None
+        Some(&mut self.state.aux.chunk_world)
     }
 
     fn display_host(&mut self) -> Option<&mut dyn sunrise_plugin_sdk::display::DisplayHost> {
-        None
+        Some(&mut self.state.aux.display)
     }
 
     fn inventory_tx_host(
         &mut self,
     ) -> Option<&mut dyn sunrise_plugin_sdk::inventory_tx::InventoryTxHost> {
-        None
+        Some(&mut self.state.aux.inventory_tx)
     }
 
     fn network_host(&mut self) -> Option<&mut dyn sunrise_plugin_sdk::network::NetworkHost> {
-        None
+        Some(&mut self.state.aux.network)
     }
 
     fn custom_entity_host(
         &mut self,
     ) -> Option<&mut dyn sunrise_plugin_sdk::custom_entity::CustomEntityHost> {
-        None
+        Some(&mut self.state.aux.custom_entity)
     }
 
     fn effect_host(&mut self) -> Option<&mut dyn sunrise_plugin_sdk::effect::EffectHost> {
-        None
+        Some(&mut self.state.aux.effect)
     }
 
     fn hologram_host(&mut self) -> Option<&mut dyn sunrise_plugin_sdk::hologram::HologramHost> {
-        None
+        Some(&mut self.state.aux.hologram)
     }
 
-    fn player_by_entity(&self, _id: EntityId) -> Option<PlayerId> {
-        None
+    fn advancement_host(
+        &mut self,
+    ) -> Option<&mut dyn sunrise_plugin_sdk::advancement::AdvancementHost> {
+        Some(&mut self.state.aux.advancement)
+    }
+
+    fn loot_host(&mut self) -> Option<&mut dyn sunrise_plugin_sdk::loot::LootHost> {
+        Some(&mut self.state.aux.loot)
+    }
+
+    fn enchantment_host(
+        &mut self,
+    ) -> Option<&mut dyn sunrise_plugin_sdk::enchantment::EnchantmentHost> {
+        Some(&mut self.state.aux.enchantment)
+    }
+
+    fn player_by_entity(&self, id: EntityId) -> Option<PlayerId> {
+        self.server_host_ref()
+            .and_then(|host| players::player_by_entity(host, id))
     }
 
     fn is_primary_thread(&self) -> bool {
@@ -114,27 +149,37 @@ impl ServerContext for ActiveBridgeContext<'_> {
     }
 
     fn tick_phase(&self) -> TickPhase {
-        TickPhase::Idle
+        worlds::tick_phase()
     }
 
     fn world_ids(&self) -> Vec<WorldId> {
-        worlds::world_ids()
+        self.server_host_ref()
+            .map(worlds::world_ids)
+            .unwrap_or_default()
     }
 
     fn online_players(&self) -> Vec<PlayerRef> {
-        players::online_players()
+        self.server_host_ref()
+            .map(players::online_players)
+            .unwrap_or_default()
     }
 
-    fn with_player(&mut self, _id: PlayerId, _f: &mut dyn FnMut(&mut dyn Player)) -> bool {
-        false
+    fn with_player(&mut self, id: PlayerId, f: &mut dyn FnMut(&mut dyn Player)) -> bool {
+        match self.server_host() {
+            Some(host) => players::with_player(host, id, f),
+            None => false,
+        }
     }
 
-    fn player_by_name(&self, _name: &str) -> Option<PlayerId> {
-        None
+    fn player_by_name(&self, name: &str) -> Option<PlayerId> {
+        self.server_host_ref()
+            .and_then(|host| players::player_by_name(host, name))
     }
 
     fn online_player_ids(&self) -> Vec<PlayerId> {
-        players::online_player_ids()
+        self.server_host_ref()
+            .map(players::online_player_ids)
+            .unwrap_or_default()
     }
 
     fn offline_player(&self, _id: PlayerId) -> Option<&dyn OfflinePlayer> {
@@ -145,7 +190,26 @@ impl ServerContext for ActiveBridgeContext<'_> {
         None
     }
 
-    fn broadcast(&mut self, _msg: &Component) {}
+    fn broadcast(&mut self, msg: &Component) {
+        let text = mod_api::Text::literal(msg.to_plain_text());
+        if let Some(host) = self.server_host() {
+            let _ = feedback::broadcast_message(host, &text);
+        }
+    }
+
+    fn send_plugin_message(
+        &mut self,
+        player: PlayerId,
+        channel: &str,
+        data: &[u8],
+    ) -> SdkResult<()> {
+        match self.server_host() {
+            Some(host) => feedback::send_plugin_message(host, player, channel, data),
+            None => Err(SdkError::Unsupported(
+                "plugin messages are unavailable in this hook context".to_owned(),
+            )),
+        }
+    }
 
     fn feedback_mut(&mut self) -> &mut dyn FeedbackSink {
         &mut self.state.aux.feedback
@@ -172,7 +236,7 @@ impl ServerContext for ActiveBridgeContext<'_> {
     }
 
     fn folia_handle(&self) -> FoliaSchedulerHandle {
-        FoliaSchedulerHandle::new()
+        self.state.aux.folia.folia_handle()
     }
 
     fn scheduler_mut(&mut self) -> &mut dyn DynScheduler {
@@ -284,8 +348,8 @@ impl CommandHost for ActiveBridgeContext<'_> {
 }
 
 impl FoliaHost for ActiveBridgeContext<'_> {
-    fn cancel_plugin(&mut self, _plugin: &str) -> usize {
-        0
+    fn cancel_plugin(&mut self, plugin: &str) -> usize {
+        self.state.aux.folia.cancel_plugin(plugin)
     }
 }
 

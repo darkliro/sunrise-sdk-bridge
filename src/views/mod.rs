@@ -65,6 +65,23 @@ pub(crate) fn sdk_block_state_to_mod(host: &dyn Host, state: &BlockState) -> Opt
     host.block_state_id(&format_block_state(state))
 }
 
+pub(crate) fn mod_block_state_to_sdk_level(
+    level: &dyn mod_api::LevelHost,
+    state: ModBlockState,
+) -> BlockState {
+    level
+        .state_string(state)
+        .map(|raw| parse_block_state(&raw))
+        .unwrap_or_else(|| parse_block_state("minecraft:air"))
+}
+
+pub(crate) fn sdk_block_state_to_mod_level(
+    level: &dyn mod_api::LevelHost,
+    state: &BlockState,
+) -> Option<ModBlockState> {
+    level.block_state_id(&format_block_state(state))
+}
+
 pub(crate) fn mod_rule_to_sdk(value: ModGameRuleValue) -> GameRuleValue {
     match value {
         ModGameRuleValue::Bool(value) => GameRuleValue::Bool(value),
@@ -153,7 +170,7 @@ pub(crate) mod test_support {
             Some(mod_api::__private::backend_ref(self))
         }
     }
-    mod_api::impl_host_areas!(TestHost);
+    mod_api::impl_host_areas!(TestHost, except(living));
     impl ServerHost for TestHost {}
     mod_api::impl_server_host_areas!(TestHost);
     impl Backend for TestHost {}
@@ -204,7 +221,28 @@ pub(crate) mod test_support {
 
     impl EntitiesBackend for TestHost {}
 
+    impl mod_api::prelude::LivingHost for TestHost {
+        fn living(&self, _entity: ModEntityRef) -> Option<mod_api::LivingRef> {
+            None
+        }
+    }
+
     impl EntityIdentityBackend for TestHost {
+        fn entity_name(&self, _entity: ModEntityRef) -> Option<String> {
+            None
+        }
+
+        fn entity_custom_name(
+            &self,
+            _entity: ModEntityRef,
+        ) -> Result<Option<mod_api::Text>, mod_api::TextFormError> {
+            Ok(None)
+        }
+
+        fn entity_kind(&self, _entity: ModEntityRef) -> Option<mod_api::EntityTypeKey> {
+            None
+        }
+
         fn entity_level(&self, _entity: ModEntityRef) -> Option<LevelRef> {
             Some(LevelRef::new(WorldEpoch::new(1), DimensionKey::OVERWORLD))
         }

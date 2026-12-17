@@ -1,4 +1,7 @@
-//! Runtime `.smod` loading seam (wired in wave 1-4).
+//! Runtime `.smod` loading seam: manifest/archive validation and source-build harness planning.
 
 pub mod loader;
 pub mod package;
+
+pub use loader::*;
+pub use package::*;

@@ -1,50 +1,124 @@
 //! SDK `Player` view over a scoped bridge host borrow.
 
+use std::collections::HashMap;
+
 use mod_api::{
-    Host, PlayerAbilities as ModPlayerAbilities, PlayerRef as ModPlayerRef, ServerHost, Text,
+    Host, MenuRef as ModMenuRef, MenuReplace, PlayerAbilities as ModPlayerAbilities,
+    PlayerRef as ModPlayerRef, Pose as ModPose, ServerHost, Text,
 };
 use sunrise_plugin_sdk::admin::ResourcePackRequest;
 use sunrise_plugin_sdk::attribute::{Attribute, AttributeInstance};
 use sunrise_plugin_sdk::component::Component;
+use sunrise_plugin_sdk::component_json;
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::feedback::Title;
 use sunrise_plugin_sdk::identity::{InventoryId, PlayerId, PlayerRef as SdkPlayerRef};
 use sunrise_plugin_sdk::inventory::{Inventory, InventoryKind, InventoryView};
-use sunrise_plugin_sdk::item::MaterialId;
+use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::pdc::PersistentDataContainer;
 use sunrise_plugin_sdk::player::Player;
 use sunrise_plugin_sdk::potion::{PotionEffect, PotionEffectType};
 use sunrise_plugin_sdk::spatial::{Location, Vec3};
 use sunrise_plugin_sdk::world_services::GameMode;
 
+use super::entity::{
+    flush_living_attributes, load_living_snapshot, mod_stack_view_to_sdk, sdk_effect_to_mod,
+    sdk_stack_to_mod,
+};
 use super::{default_abilities, mod_game_mode_to_sdk, sdk_game_mode_to_mod};
+use crate::host::players::NativePlayerHandle;
 use crate::host::worlds::world_id_for;
+
+fn load_player_inventory(host: &dyn Host, player: ModPlayerRef) -> Inventory {
+    let kind = InventoryKind::Player;
+    let size = kind.size();
+    let slots = player
+        .with_inventory(host, |view| {
+            let mut slots = vec![None; size];
+            for (slot, stack) in view.iter() {
+                if let Some(target) = slots.get_mut(slot as usize) {
+                    *target = mod_stack_view_to_sdk(host, &stack);
+                }
+            }
+            slots
+        })
+        .unwrap_or_else(|| vec![None; size]);
+    let mut inventory = Inventory::new(kind);
+    let _ = inventory.set_contents(slots);
+    inventory
+}
+
+fn load_ender_chest(host: &dyn Host, player: ModPlayerRef) -> Inventory {
+    let kind = InventoryKind::EnderChest;
+    let size = kind.size();
+    let slots = player
+        .with_ender_chest(host, |view| {
+            let mut slots = vec![None; size];
+            for (slot, stack) in view.iter() {
+                if let Some(target) = slots.get_mut(slot as usize) {
+                    *target = mod_stack_view_to_sdk(host, &stack);
+                }
+            }
+            slots
+        })
+        .unwrap_or_else(|| vec![None; size]);
+    let mut inventory = Inventory::new(kind);
+    let _ = inventory.set_contents(slots);
+    inventory
+}
 
 /// SDK `Player` view over a scoped bridge host borrow and a live player handle.
 pub struct PlayerView<'a> {
     host: &'a mut dyn ServerHost,
-    player: ModPlayerRef,
+    handle: NativePlayerHandle,
     inventory: Inventory,
+    original_inventory: Vec<Option<ItemStack>>,
     ender_chest: Inventory,
+    original_ender_chest: Vec<Option<ItemStack>>,
     pdc: PersistentDataContainer,
+    attributes: HashMap<Attribute, AttributeInstance>,
+    original_attributes: HashMap<Attribute, AttributeInstance>,
+    potion_effects: Vec<PotionEffect>,
     tab_header: Option<Component>,
     tab_footer: Option<Component>,
     list_name: Option<Component>,
-    potion_effects: Vec<PotionEffect>,
+    open_view: Option<InventoryView>,
+    open_menu: Option<ModMenuRef>,
+    open_original_items: Vec<Option<ItemStack>>,
 }
 
 impl<'a> PlayerView<'a> {
     pub fn new(host: &'a mut dyn ServerHost, player: ModPlayerRef) -> Self {
+        let handle = NativePlayerHandle::new(player);
+        let entity = handle.player().entity();
+        let (snapshot, inventory, ender_chest) = {
+            let host_ref: &dyn Host = &*host;
+            (
+                load_living_snapshot(host_ref, entity),
+                load_player_inventory(host_ref, handle.player()),
+                load_ender_chest(host_ref, handle.player()),
+            )
+        };
+        let original_inventory = inventory.get_contents();
+        let original_ender_chest = ender_chest.get_contents();
+        let original_attributes = snapshot.attributes.clone();
         Self {
             host,
-            player,
-            inventory: Inventory::new(InventoryKind::Player),
-            ender_chest: Inventory::new(InventoryKind::EnderChest),
+            handle,
+            inventory,
+            original_inventory,
+            ender_chest,
+            original_ender_chest,
             pdc: PersistentDataContainer::new(),
+            attributes: snapshot.attributes,
+            original_attributes,
+            potion_effects: snapshot.potion_effects,
             tab_header: None,
             tab_footer: None,
             list_name: None,
-            potion_effects: Vec::new(),
+            open_view: None,
+            open_menu: None,
+            open_original_items: Vec::new(),
         }
     }
 
@@ -52,52 +126,136 @@ impl<'a> PlayerView<'a> {
         &*self.host
     }
 
+    fn player(&self) -> ModPlayerRef {
+        self.handle.player()
+    }
+
+    fn entity(&self) -> mod_api::EntityRef {
+        self.handle.player().entity()
+    }
+
     fn current_abilities(&self) -> ModPlayerAbilities {
-        self.player
+        self.player()
             .abilities(self.host_ref())
             .unwrap_or_else(default_abilities)
     }
 
     fn update_abilities(&mut self, update: impl FnOnce(&mut ModPlayerAbilities)) {
         let mut abilities = self
-            .player
+            .player()
             .abilities(&*self.host)
             .unwrap_or_else(default_abilities);
         update(&mut abilities);
-        let _ = self.player.set_abilities(&mut *self.host, abilities);
+        let _ = self.player().set_abilities(&mut *self.host, abilities);
+    }
+
+    fn flush_open_view_items(&mut self) {
+        let Some(view) = self.open_view.as_ref() else {
+            return;
+        };
+        let Some(menu) = self.open_menu else {
+            return;
+        };
+        let current = view.top.get_contents();
+        if current == self.open_original_items {
+            return;
+        }
+        let rows = view.top.size().div_ceil(9).clamp(1, 6);
+        let mut items = vec![None; rows * 9];
+        for (index, stack) in current.iter().enumerate() {
+            if index < items.len() {
+                items[index] = stack
+                    .as_ref()
+                    .and_then(|stack| sdk_stack_to_mod(self.host_ref(), stack));
+            }
+        }
+        let _ = menu.set_items(&mut *self.host, items);
+        self.open_original_items = current;
+    }
+
+    fn flush_inventory(&mut self) {
+        let current = self.inventory.get_contents();
+        let changed: Vec<(usize, Option<ItemStack>)> = current
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(slot, stack)| self.original_inventory.get(*slot) != Some(stack))
+            .collect();
+        for (slot, stack) in changed {
+            let native = stack
+                .as_ref()
+                .and_then(|stack| sdk_stack_to_mod(self.host_ref(), stack));
+            let _ = self
+                .player()
+                .set_inventory_slot(&mut *self.host, slot as u32, native);
+        }
+        self.original_inventory = current;
+    }
+
+    fn flush_ender_chest(&mut self) {
+        let current = self.ender_chest.get_contents();
+        let changed: Vec<(usize, Option<ItemStack>)> = current
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(slot, stack)| self.original_ender_chest.get(*slot) != Some(stack))
+            .collect();
+        for (slot, stack) in changed {
+            let native = stack
+                .as_ref()
+                .and_then(|stack| sdk_stack_to_mod(self.host_ref(), stack));
+            let _ = self
+                .player()
+                .set_ender_chest_slot(&mut *self.host, slot as u32, native);
+        }
+        self.original_ender_chest = current;
+    }
+}
+
+impl Drop for PlayerView<'_> {
+    fn drop(&mut self) {
+        self.flush_open_view_items();
+        self.flush_inventory();
+        self.flush_ender_chest();
+        let entity = self.entity();
+        flush_living_attributes(
+            &mut *self.host,
+            entity,
+            &self.attributes,
+            &self.original_attributes,
+        );
     }
 }
 
 impl Player for PlayerView<'_> {
     fn id(&self) -> PlayerId {
-        PlayerId::new(self.player.uuid())
+        self.handle.uuid()
     }
 
     fn name(&self) -> &str {
-        self.player.name(self.host_ref()).unwrap_or("")
+        self.player().name(self.host_ref()).unwrap_or("")
     }
 
     fn player_ref(&self) -> SdkPlayerRef {
-        let name = self.player.name(self.host_ref()).unwrap_or("").to_owned();
-        SdkPlayerRef::new(PlayerId::new(self.player.uuid()), name)
+        self.handle.to_sdk(self.host_ref())
     }
 
     fn location(&self) -> Location {
         let host = self.host_ref();
         let world = world_id_for(
-            self.player
+            self.player()
                 .level(host)
                 .map(|level| level.dimension_id())
                 .unwrap_or("minecraft:overworld"),
         );
-        let entity = self.player.entity();
+        let entity = self.entity();
         let [x, y, z] = entity.position(host).unwrap_or([0.0; 3]);
         let [yaw, pitch] = entity.rotation(host).unwrap_or([0.0; 2]);
         Location::new(world, x, y, z, yaw, pitch)
     }
 
     fn teleport(&mut self, dest: Location) -> SdkResult<()> {
-        if self.player.entity().teleport_to(
+        if self.entity().teleport_to(
             &mut *self.host,
             [dest.x, dest.y, dest.z],
             Some([dest.yaw, dest.pitch]),
@@ -111,7 +269,7 @@ impl Player for PlayerView<'_> {
     }
 
     fn game_mode(&self) -> GameMode {
-        self.player
+        self.player()
             .game_mode(self.host_ref())
             .map(mod_game_mode_to_sdk)
             .unwrap_or(GameMode::Survival)
@@ -119,13 +277,13 @@ impl Player for PlayerView<'_> {
 
     fn set_game_mode(&mut self, mode: GameMode) {
         let _ = self
-            .player
+            .player()
             .set_game_mode(&mut *self.host, sdk_game_mode_to_mod(mode));
     }
 
     fn health(&self) -> f64 {
         let host = self.host_ref();
-        host.living(self.player.entity())
+        host.living(self.entity())
             .and_then(|living| living.health(host))
             .map(f64::from)
             .unwrap_or(0.0)
@@ -137,7 +295,7 @@ impl Player for PlayerView<'_> {
                 "health must be finite".to_owned(),
             ));
         }
-        let living = self.host_ref().living(self.player.entity());
+        let living = self.host_ref().living(self.entity());
         let applied = living
             .map(|living| living.set_health(&mut *self.host, health as f32))
             .unwrap_or(false);
@@ -149,7 +307,7 @@ impl Player for PlayerView<'_> {
     }
 
     fn food_level(&self) -> u8 {
-        self.player
+        self.player()
             .food(self.host_ref())
             .map(|food| food.level.clamp(0, 20) as u8)
             .unwrap_or(0)
@@ -157,7 +315,7 @@ impl Player for PlayerView<'_> {
 
     fn set_food_level(&mut self, level: u8) {
         let _ = self
-            .player
+            .player()
             .set_food_level(&mut *self.host, i32::from(level.min(20)));
     }
 
@@ -171,20 +329,20 @@ impl Player for PlayerView<'_> {
 
     fn send_component(&mut self, msg: &Component) {
         let text = Text::literal(msg.to_plain_text());
-        let _ = self.player.tell(&mut *self.host, text);
+        let _ = self.player().tell(&mut *self.host, text);
     }
 
     fn kick(&mut self, reason: &Component) {
         let text = Text::literal(reason.to_plain_text());
-        let _ = self.player.disconnect(&mut *self.host, text);
+        let _ = self.player().disconnect(&mut *self.host, text);
     }
 
     fn is_online(&self) -> bool {
-        self.player.level(self.host_ref()).is_some()
+        self.player().level(self.host_ref()).is_some()
     }
 
     fn exp_level(&self) -> u32 {
-        self.player
+        self.player()
             .experience(self.host_ref())
             .map(|experience| experience.level.max(0) as u32)
             .unwrap_or(0)
@@ -192,12 +350,12 @@ impl Player for PlayerView<'_> {
 
     fn set_exp_level(&mut self, level: u32) {
         let _ = self
-            .player
+            .player()
             .set_experience_levels(&mut *self.host, level.min(i32::MAX as u32) as i32);
     }
 
     fn exp_progress(&self) -> f32 {
-        self.player
+        self.player()
             .experience(self.host_ref())
             .map(|experience| experience.progress)
             .unwrap_or(0.0)
@@ -207,17 +365,17 @@ impl Player for PlayerView<'_> {
         if !progress.is_finite() || !(0.0..=1.0).contains(&progress) {
             return Err(SdkError::InvalidProgress(format!("{progress}")));
         }
-        if let Some(needed) = self.player.xp_needed_for_next_level(self.host_ref()) {
-            if needed > 0 {
-                let points = (progress * needed as f32).round() as i32;
-                let _ = self.player.set_experience_points(&mut *self.host, points);
-            }
+        if let Some(needed) = self.player().xp_needed_for_next_level(self.host_ref())
+            && needed > 0
+        {
+            let points = (progress * needed as f32).round() as i32;
+            let _ = self.player().set_experience_points(&mut *self.host, points);
         }
         Ok(())
     }
 
     fn total_experience(&self) -> u32 {
-        self.player
+        self.player()
             .experience(self.host_ref())
             .map(|experience| experience.total.max(0) as u32)
             .unwrap_or(0)
@@ -225,13 +383,13 @@ impl Player for PlayerView<'_> {
 
     fn set_total_experience(&mut self, total: u32) {
         let _ = self
-            .player
+            .player()
             .set_total_experience(&mut *self.host, total.min(i32::MAX as u32) as i32);
     }
 
     fn get_cooldown(&self, material: &MaterialId) -> u32 {
         let group = material.to_string();
-        self.player
+        self.player()
             .item_cooldowns(self.host_ref())
             .and_then(|cooldowns| cooldowns.into_iter().find(|entry| entry.group == group))
             .map(|entry| entry.ticks_left.max(0) as u32)
@@ -240,7 +398,7 @@ impl Player for PlayerView<'_> {
 
     fn set_cooldown(&mut self, material: MaterialId, ticks: u32) {
         let group = material.to_string();
-        let _ = self.player.set_item_cooldown(
+        let _ = self.player().set_item_cooldown(
             &mut *self.host,
             &group,
             ticks.min(i32::MAX as u32) as i32,
@@ -317,7 +475,7 @@ impl Player for PlayerView<'_> {
                 .unwrap_or_default(),
         );
         let _ = self
-            .player
+            .player()
             .tab_list(&mut *self.host, &header_text, &footer_text);
         self.tab_header = header;
         self.tab_footer = footer;
@@ -329,13 +487,16 @@ impl Player for PlayerView<'_> {
 
     fn set_player_list_name(&mut self, name: Option<Component>) {
         let plain = name.as_ref().map(Component::to_plain_text);
-        if self.player.set_nickname(&mut *self.host, plain.as_deref()) {
+        if self
+            .player()
+            .set_nickname(&mut *self.host, plain.as_deref())
+        {
             self.list_name = name;
         }
     }
 
     fn ping_ms(&self) -> u32 {
-        self.player
+        self.player()
             .latency(self.host_ref())
             .ok()
             .map(|latency| latency.max(0) as u32)
@@ -343,7 +504,7 @@ impl Player for PlayerView<'_> {
     }
 
     fn locale(&self) -> &str {
-        "en_us"
+        self.player().language(self.host_ref()).unwrap_or("en_us")
     }
 
     fn send_resource_pack(&mut self, req: ResourcePackRequest) {
@@ -351,20 +512,67 @@ impl Player for PlayerView<'_> {
     }
 
     fn open_inventory(&mut self, inventory: Inventory, title: Component) -> SdkResult<InventoryId> {
-        let _ = (inventory, title);
-        Err(SdkError::Unsupported(
-            "opening inventories from the bridge is not supported".to_owned(),
-        ))
+        if self.open_view.is_some() {
+            self.flush_open_view_items();
+        }
+        let title_component = inventory.title().cloned().unwrap_or(title);
+        let rows = inventory.size().div_ceil(9).clamp(1, 6) as u8;
+        let mut items = vec![None; usize::from(rows) * 9];
+        for (index, stack) in inventory.get_contents().iter().enumerate() {
+            if index < items.len() {
+                items[index] = stack
+                    .as_ref()
+                    .and_then(|stack| sdk_stack_to_mod(self.host_ref(), stack));
+            }
+        }
+        let native_title = Text::literal(title_component.to_plain_text());
+        let player = self.player();
+        let menu = match player.open_chest_menu(
+            &mut *self.host,
+            rows,
+            native_title,
+            items,
+            MenuReplace::CloseFirst,
+        ) {
+            Ok(menu) => menu,
+            Err(_) => {
+                return Err(SdkError::Unsupported(
+                    "opening inventories was refused".to_owned(),
+                ));
+            }
+        };
+        let id = menu
+            .container_id(self.host_ref())
+            .filter(|id| *id > 0)
+            .map(|id| InventoryId::new(id as u64))
+            .unwrap_or_else(|| inventory.id());
+        let top = inventory.with_id(id);
+        self.open_original_items = top.get_contents();
+        self.open_view = Some(InventoryView {
+            viewer: self.id(),
+            top,
+            bottom_kind: InventoryKind::Player,
+            title: title_component,
+        });
+        self.open_menu = Some(menu);
+        Ok(id)
     }
 
-    fn close_inventory(&mut self) {}
+    fn close_inventory(&mut self) {
+        self.flush_open_view_items();
+        if let Some(menu) = self.open_menu.take() {
+            let _ = menu.close_container(&mut *self.host);
+        }
+        self.open_view = None;
+        self.open_original_items.clear();
+    }
 
     fn open_view(&self) -> Option<&InventoryView> {
-        None
+        self.open_view.as_ref()
     }
 
     fn open_view_mut(&mut self) -> Option<&mut InventoryView> {
-        None
+        self.open_view.as_mut()
     }
 
     fn ender_chest(&self) -> &Inventory {
@@ -377,14 +585,14 @@ impl Player for PlayerView<'_> {
 
     fn has_permission(&self, node: &str) -> bool {
         let _ = node;
-        self.player
+        self.player()
             .permission_level(self.host_ref())
             .map(|level| level > 0)
             .unwrap_or(false)
     }
 
     fn is_op(&self) -> bool {
-        self.player
+        self.player()
             .permission_level(self.host_ref())
             .map(|level| level >= 2)
             .unwrap_or(false)
@@ -407,89 +615,135 @@ impl Player for PlayerView<'_> {
     }
 
     fn add_potion_effect(&mut self, effect: PotionEffect) {
-        self.potion_effects.push(effect);
+        if let Some(existing) = self
+            .potion_effects
+            .iter_mut()
+            .find(|current| current.effect_type() == effect.effect_type())
+        {
+            *existing = effect.clone();
+        } else {
+            self.potion_effects.push(effect.clone());
+        }
+        let Some(living) = self.host_ref().living(self.entity()) else {
+            return;
+        };
+        if let Some(native) = sdk_effect_to_mod(self.host_ref(), &effect) {
+            let _ = living.add_effect(&mut *self.host, &native);
+        }
     }
 
     fn remove_potion_effect(&mut self, kind: &PotionEffectType) {
-        let _ = kind;
+        self.potion_effects
+            .retain(|effect| effect.effect_type() != kind);
+        let id = kind.to_string();
+        let living = self.host_ref().living(self.entity());
+        let key = self.host_ref().effect_key(&id);
+        if let (Some(living), Some(key)) = (living, key) {
+            let _ = living.remove_effect(&mut *self.host, key);
+        }
     }
 
     fn attribute(&self, attr: Attribute) -> Option<&AttributeInstance> {
-        let _ = attr;
-        None
+        self.attributes.get(&attr)
     }
 
     fn attribute_mut(&mut self, attr: Attribute) -> Option<&mut AttributeInstance> {
-        let _ = attr;
-        None
+        self.attributes.get_mut(&attr)
     }
 
     fn velocity(&self) -> Vec3 {
-        self.player
-            .entity()
+        self.entity()
             .delta_movement(self.host_ref())
             .map(|[x, y, z]| Vec3::new(x, y, z))
             .unwrap_or_default()
     }
 
     fn set_velocity(&mut self, v: Vec3) {
-        let entity = self.player.entity();
+        let entity = self.entity();
         let _ = entity.set_delta_movement(&mut *self.host, [v.x, v.y, v.z]);
         let _ = entity.sync_velocity(&mut *self.host);
     }
 
     fn is_sneaking(&self) -> bool {
-        self.player
-            .entity()
-            .is_crouching(self.host_ref())
-            .unwrap_or(false)
+        self.entity().is_crouching(self.host_ref()).unwrap_or(false)
     }
 
     fn set_sneaking(&mut self, sneaking: bool) {
-        let _ = sneaking;
+        let pose = if sneaking {
+            ModPose::Crouching
+        } else {
+            ModPose::Standing
+        };
+        let entity = self.entity();
+        let _ = entity.set_pose(&mut *self.host, pose, sneaking);
     }
 
     fn eye_location(&self) -> Location {
         let host = self.host_ref();
         let world = world_id_for(
-            self.player
+            self.player()
                 .level(host)
                 .map(|level| level.dimension_id())
                 .unwrap_or("minecraft:overworld"),
         );
-        let entity = self.player.entity();
+        let entity = self.entity();
         let [x, y, z] = entity.eye_position(host).unwrap_or([0.0; 3]);
         let [yaw, pitch] = entity.rotation(host).unwrap_or([0.0; 2]);
         Location::new(world, x, y, z, yaw, pitch)
     }
 
     fn is_vanished(&self) -> bool {
-        self.player.hidden(self.host_ref()).ok().flatten().is_some()
+        self.player()
+            .hidden(self.host_ref())
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     fn set_vanished(&mut self, vanished: bool) {
         let _ = self
-            .player
+            .player()
             .hide(&mut *self.host, if vanished { Some(0) } else { None });
     }
 
     fn ip_address(&self) -> Option<&str> {
-        self.player.address(self.host_ref())
+        self.player().address(self.host_ref())
     }
 
     fn perform_command(&mut self, cmd: &str) -> SdkResult<bool> {
-        let _ = cmd;
-        Err(SdkError::Unsupported(
-            "commands from the bridge are not supported".to_owned(),
-        ))
+        let command = cmd.trim().trim_start_matches('/');
+        if command.is_empty() {
+            return Err(SdkError::InvalidArgument(
+                "command must not be empty".to_owned(),
+            ));
+        }
+        Ok(self.host.commands().run_command(command))
     }
 
     fn send_action_bar(&mut self, msg: &Component) {
         let text = Text::literal(msg.to_plain_text());
-        let _ = self.player.action_bar(&mut *self.host, text);
+        let _ = self.player().action_bar(&mut *self.host, text);
     }
 
     fn send_title(&mut self, title: &Title) {
-        let _ = title;
+        let Some(name) = self.player().name(self.host_ref()).map(str::to_owned) else {
+            return;
+        };
+        let times = format!(
+            "/title {name} times {} {} {}",
+            title.fade_in_ticks, title.stay_ticks, title.fade_out_ticks
+        );
+        let subtitle = format!(
+            "/title {name} subtitle {}",
+            component_json::to_mc_json(&title.subtitle)
+        );
+        let title_line = format!(
+            "/title {name} title {}",
+            component_json::to_mc_json(&title.title)
+        );
+        let commands = self.host.commands();
+        let _ = commands.run_command(&times);
+        let _ = commands.run_command(&subtitle);
+        let _ = commands.run_command(&title_line);
     }
 }

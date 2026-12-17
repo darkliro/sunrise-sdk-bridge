@@ -1,36 +1,308 @@
 //! SDK `Entity`/`LivingEntity` view over a scoped bridge host borrow.
 
-use mod_api::{EntityRef as ModEntityRef, Host, RemovalReason, ServerHost};
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+
+use mod_api::{
+    ActiveEffect as ModActiveEffect, AttributeOperation as ModAttributeOperation,
+    EntityRef as ModEntityRef, EquipmentSlot as ModEquipmentSlot, Host, Identifier,
+    ItemStack as ModItemStack, ItemStackView as ModItemStackView, RemovalReason, ServerHost,
+};
+use sunrise_plugin_sdk::attribute::{
+    Attribute, AttributeInstance, AttributeModifier, AttributeOperation,
+};
 use sunrise_plugin_sdk::component::Component;
-use sunrise_plugin_sdk::entity::{Entity, EntityId, EntityUuid, LivingEntity};
+use sunrise_plugin_sdk::entity::{
+    Entity, EntityId, EntityUuid, EquipmentHolder, EquipmentSlot, EquipmentSlotGroup, LivingEntity,
+};
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
+use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::pdc::{NamespacedKey, PersistentDataContainer};
+use sunrise_plugin_sdk::potion::{PotionEffect, PotionEffectType};
 use sunrise_plugin_sdk::spatial::{Location, Vec3};
 
 use crate::host::worlds::world_id_for;
+
+pub(crate) fn plain_text_from_mod_text(text: &mod_api::Text) -> String {
+    let mut out = String::new();
+    match &text.content {
+        mod_api::text::TextContent::Literal(value) => out.push_str(value),
+        mod_api::text::TextContent::Translatable { key, fallback, .. } => {
+            out.push_str(fallback.as_deref().unwrap_or(key))
+        }
+        mod_api::text::TextContent::Keybind(key) => out.push_str(key),
+        mod_api::text::TextContent::Selector { pattern, .. } => out.push_str(pattern),
+        mod_api::text::TextContent::Score { name, .. } => out.push_str(name),
+        mod_api::text::TextContent::Nbt { path, .. } => out.push_str(path),
+        mod_api::text::TextContent::Object(_) => {}
+    }
+    for child in &text.children {
+        out.push_str(&plain_text_from_mod_text(child));
+    }
+    out
+}
+
+pub(crate) fn mod_stack_view_to_sdk(
+    host: &dyn Host,
+    view: &ModItemStackView<'_>,
+) -> Option<ItemStack> {
+    let name = mod_api::backend_of(host)?.item_key_id(view.item())?;
+    let material = MaterialId::parse(name).ok()?;
+    let amount = view.count().min(u32::from(u8::MAX)) as u8;
+    if amount == 0 {
+        return None;
+    }
+    let mut stack = ItemStack::new(material, amount).ok()?;
+    if view.damage() > 0 {
+        stack = stack.with_damage(view.damage());
+    }
+    Some(stack)
+}
+
+pub(crate) fn sdk_stack_to_mod(host: &dyn Host, stack: &ItemStack) -> Option<ModItemStack> {
+    if stack.amount == 0 {
+        return None;
+    }
+    let identifier = Identifier::parse(&stack.material.to_string()).ok()?;
+    let key = host.item_key(&identifier)?;
+    let mut native = ModItemStack::new(key, u32::from(stack.amount))?;
+    if let Some(damage) = stack.components.damage {
+        native.set_damage(damage);
+    }
+    Some(native)
+}
+
+fn mod_operation_to_sdk(operation: ModAttributeOperation) -> Option<AttributeOperation> {
+    match operation {
+        ModAttributeOperation::AddValue => Some(AttributeOperation::AddNumber),
+        ModAttributeOperation::AddMultipliedBase => Some(AttributeOperation::AddScalar),
+        ModAttributeOperation::AddMultipliedTotal => Some(AttributeOperation::MultiplyScalar1),
+        _ => None,
+    }
+}
+
+fn sdk_operation_to_mod(operation: AttributeOperation) -> Option<ModAttributeOperation> {
+    match operation {
+        AttributeOperation::AddNumber => Some(ModAttributeOperation::AddValue),
+        AttributeOperation::AddScalar => Some(ModAttributeOperation::AddMultipliedBase),
+        AttributeOperation::MultiplyScalar1 => Some(ModAttributeOperation::AddMultipliedTotal),
+        _ => None,
+    }
+}
+
+pub(crate) fn mod_effect_to_sdk(host: &dyn Host, effect: ModActiveEffect) -> Option<PotionEffect> {
+    let name = mod_api::backend_of(host)?.effect_key_id(effect.id)?;
+    let key = NamespacedKey::parse(name).ok()?;
+    PotionEffect::new(
+        PotionEffectType::from(key),
+        effect.duration,
+        effect.amplifier.clamp(0, 255) as u8,
+        effect.ambient,
+        effect.visible,
+        effect.show_icon,
+    )
+    .ok()
+}
+
+pub(crate) fn sdk_effect_to_mod(host: &dyn Host, effect: &PotionEffect) -> Option<ModActiveEffect> {
+    let id = effect.effect_type().to_string();
+    let key = host.effect_key(&id)?;
+    Some(ModActiveEffect::new(
+        key,
+        effect.duration_ticks(),
+        i32::from(effect.amplifier()),
+        effect.ambient(),
+        effect.particles(),
+        effect.icon(),
+    ))
+}
+
+pub(crate) struct LivingSnapshot {
+    pub(crate) attributes: HashMap<Attribute, AttributeInstance>,
+    pub(crate) potion_effects: Vec<PotionEffect>,
+}
+
+pub(crate) fn load_living_snapshot(host: &dyn Host, entity: ModEntityRef) -> LivingSnapshot {
+    let mut attributes = HashMap::new();
+    let mut potion_effects = Vec::new();
+    let Some(living) = host.living(entity) else {
+        return LivingSnapshot {
+            attributes,
+            potion_effects,
+        };
+    };
+    let mut ids = Vec::new();
+    let _ = living.visit_attributes(host, &mut |id| {
+        ids.push(id.to_owned());
+        ControlFlow::Continue(())
+    });
+    for id in ids {
+        let Ok(key) = NamespacedKey::parse(&id) else {
+            continue;
+        };
+        let Some(attribute) = Attribute::from_key(&key) else {
+            continue;
+        };
+        let Some(base) = living.attribute_base(host, &id) else {
+            continue;
+        };
+        let mut instance = AttributeInstance::with_base_value(attribute, base)
+            .unwrap_or_else(|_| AttributeInstance::new(attribute));
+        let mut modifiers = Vec::new();
+        let _ = living.visit_attribute_modifiers(host, &id, &mut |modifier| {
+            if let (Ok(key), Some(operation)) = (
+                NamespacedKey::parse(modifier.id),
+                mod_operation_to_sdk(modifier.operation),
+            ) && let Ok(converted) =
+                AttributeModifier::new(key, modifier.amount, operation, EquipmentSlotGroup::Any)
+            {
+                modifiers.push(converted);
+            }
+            ControlFlow::Continue(())
+        });
+        for modifier in modifiers {
+            instance.add_modifier(modifier);
+        }
+        attributes.insert(attribute, instance);
+    }
+    let _ = living.visit_effects(host, &mut |effect| {
+        if let Some(effect) = mod_effect_to_sdk(host, effect) {
+            potion_effects.push(effect);
+        }
+        ControlFlow::Continue(())
+    });
+    LivingSnapshot {
+        attributes,
+        potion_effects,
+    }
+}
+
+pub(crate) fn flush_living_attributes(
+    host: &mut dyn ServerHost,
+    entity: ModEntityRef,
+    current: &HashMap<Attribute, AttributeInstance>,
+    original: &HashMap<Attribute, AttributeInstance>,
+) {
+    let living = {
+        let host_ref: &dyn Host = &*host;
+        host_ref.living(entity)
+    };
+    let Some(living) = living else {
+        return;
+    };
+    for (attribute, instance) in current {
+        let key = attribute.key();
+        let attribute_id = key.to_string();
+        let Some(old) = original.get(attribute) else {
+            let _ = living.set_attribute_base(&mut *host, &attribute_id, instance.base_value());
+            continue;
+        };
+        if instance.base_value() != old.base_value() {
+            let _ = living.set_attribute_base(&mut *host, &attribute_id, instance.base_value());
+        }
+        for modifier_key in old.modifiers().keys() {
+            if !instance.modifiers().contains_key(modifier_key)
+                && let Ok(identifier) = Identifier::parse(&modifier_key.to_string())
+            {
+                let _ = living.remove_attribute_modifier(&mut *host, &attribute_id, &identifier);
+            }
+        }
+        for (modifier_key, modifier) in instance.modifiers() {
+            if old.modifiers().get(modifier_key) == Some(modifier) {
+                continue;
+            }
+            let (Ok(identifier), Some(operation)) = (
+                Identifier::parse(&modifier_key.to_string()),
+                sdk_operation_to_mod(modifier.operation()),
+            ) else {
+                continue;
+            };
+            let native = mod_api::AttributeModifier::new(identifier, modifier.amount(), operation);
+            let _ = living.replace_attribute_modifier(
+                &mut *host,
+                &attribute_id,
+                native,
+                mod_api::ModifierLifetime::Permanent,
+            );
+        }
+    }
+}
+
+fn entity_kind_for(host: &dyn Host, entity: ModEntityRef) -> NamespacedKey {
+    entity
+        .kind(host)
+        .and_then(|key| {
+            mod_api::backend_of(host).and_then(|backend| backend.entity_type_key_id(key))
+        })
+        .and_then(|name| NamespacedKey::parse(name.as_str()).ok())
+        .unwrap_or_else(|| NamespacedKey::minecraft_static("unknown"))
+}
+
+fn sdk_equipment_slot_to_mod(slot: EquipmentSlot) -> Option<ModEquipmentSlot> {
+    match slot {
+        EquipmentSlot::Hand => Some(ModEquipmentSlot::MainHand),
+        EquipmentSlot::OffHand => Some(ModEquipmentSlot::OffHand),
+        EquipmentSlot::Feet => Some(ModEquipmentSlot::Feet),
+        EquipmentSlot::Legs => Some(ModEquipmentSlot::Legs),
+        EquipmentSlot::Chest => Some(ModEquipmentSlot::Chest),
+        EquipmentSlot::Head => Some(ModEquipmentSlot::Head),
+        EquipmentSlot::Body => Some(ModEquipmentSlot::Body),
+        _ => None,
+    }
+}
 
 /// SDK `Entity`/`LivingEntity` view over a scoped bridge host borrow and a live entity handle.
 pub struct EntityView<'a> {
     host: &'a mut dyn ServerHost,
     entity: ModEntityRef,
+    uuid: EntityUuid,
     kind: NamespacedKey,
     custom_name: Option<Component>,
     pdc: PersistentDataContainer,
+    attributes: HashMap<Attribute, AttributeInstance>,
+    original_attributes: HashMap<Attribute, AttributeInstance>,
+    potion_effects: Vec<PotionEffect>,
 }
 
 impl<'a> EntityView<'a> {
     pub fn new(host: &'a mut dyn ServerHost, entity: ModEntityRef) -> Self {
+        let uuid = entity
+            .uuid(&mut *host)
+            .map(EntityUuid::new)
+            .unwrap_or_else(|| EntityUuid::new(u128::from(entity.id())));
+        let kind = entity_kind_for(&*host, entity);
+        let custom_name = entity
+            .custom_name(&*host)
+            .ok()
+            .flatten()
+            .map(|text| Component::text(plain_text_from_mod_text(&text)));
+        let snapshot = load_living_snapshot(&*host, entity);
         Self {
             host,
             entity,
-            kind: NamespacedKey::minecraft_static("unknown"),
-            custom_name: None,
+            uuid,
+            kind,
+            custom_name,
             pdc: PersistentDataContainer::new(),
+            original_attributes: snapshot.attributes.clone(),
+            attributes: snapshot.attributes,
+            potion_effects: snapshot.potion_effects,
         }
     }
 
     fn host_ref(&self) -> &dyn Host {
         &*self.host
+    }
+}
+
+impl Drop for EntityView<'_> {
+    fn drop(&mut self) {
+        flush_living_attributes(
+            &mut *self.host,
+            self.entity,
+            &self.attributes,
+            &self.original_attributes,
+        );
     }
 }
 
@@ -40,7 +312,7 @@ impl Entity for EntityView<'_> {
     }
 
     fn entity_uuid(&self) -> EntityUuid {
-        EntityUuid::new(u128::from(self.entity.id()))
+        self.uuid
     }
 
     fn kind(&self) -> &NamespacedKey {
@@ -168,6 +440,57 @@ impl Entity for EntityView<'_> {
     }
 }
 
+impl EquipmentHolder for EntityView<'_> {
+    fn with_equipment(
+        &mut self,
+        slot: EquipmentSlot,
+        f: &mut dyn FnMut(Option<&ItemStack>),
+    ) -> bool {
+        let Some(slot) = sdk_equipment_slot_to_mod(slot) else {
+            return false;
+        };
+        let host = self.host_ref();
+        let Some(living) = host.living(self.entity) else {
+            return false;
+        };
+        let item = living
+            .with_equipment(host, slot, |view| mod_stack_view_to_sdk(host, &view))
+            .flatten();
+        f(item.as_ref());
+        true
+    }
+
+    fn set_equipment(&mut self, slot: EquipmentSlot, item: Option<ItemStack>) -> SdkResult<()> {
+        let Some(slot) = sdk_equipment_slot_to_mod(slot) else {
+            return Err(SdkError::Unsupported(
+                "entity has no such equipment slot".to_owned(),
+            ));
+        };
+        let Some(living) = self.host_ref().living(self.entity) else {
+            return Err(SdkError::Unsupported(
+                "entity equipment write was refused".to_owned(),
+            ));
+        };
+        let native = match item.as_ref() {
+            Some(stack) if !stack.is_empty() => {
+                Some(sdk_stack_to_mod(self.host_ref(), stack).ok_or_else(|| {
+                    SdkError::InvalidArgument("equipment stack cannot be represented".to_owned())
+                })?)
+            }
+            _ => None,
+        };
+        match living.set_equipment(&mut *self.host, slot, native) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(SdkError::Unsupported(
+                "entity equipment write was refused".to_owned(),
+            )),
+            Err(_) => Err(SdkError::InvalidArgument(
+                "equipment stack was refused".to_owned(),
+            )),
+        }
+    }
+}
+
 impl LivingEntity for EntityView<'_> {
     fn health(&self) -> f64 {
         let host = self.host_ref();
@@ -186,10 +509,23 @@ impl LivingEntity for EntityView<'_> {
     }
 
     fn damage(&mut self, amount: f64) -> SdkResult<()> {
-        let _ = amount;
-        Err(SdkError::Unsupported(
-            "direct damage from the bridge is not supported".to_owned(),
-        ))
+        if !amount.is_finite() || amount < 0.0 {
+            return Err(SdkError::InvalidArgument(format!(
+                "invalid damage amount: {amount}"
+            )));
+        }
+        match self.entity.hurt(
+            &mut *self.host,
+            "minecraft:generic",
+            amount as f32,
+            None,
+            None,
+        ) {
+            Some(true) => Ok(()),
+            Some(false) | None => Err(SdkError::Unsupported(
+                "direct damage from the bridge was refused".to_owned(),
+            )),
+        }
     }
 
     fn ai_enabled(&self) -> bool {
@@ -205,6 +541,47 @@ impl LivingEntity for EntityView<'_> {
             return;
         };
         let _ = mob.set_no_ai(&mut *self.host, !enabled);
+    }
+
+    fn attribute(&self, attr: Attribute) -> Option<&AttributeInstance> {
+        self.attributes.get(&attr)
+    }
+
+    fn attribute_mut(&mut self, attr: Attribute) -> Option<&mut AttributeInstance> {
+        self.attributes.get_mut(&attr)
+    }
+
+    fn potion_effects(&self) -> &[PotionEffect] {
+        &self.potion_effects
+    }
+
+    fn add_potion_effect(&mut self, effect: PotionEffect) {
+        if let Some(existing) = self
+            .potion_effects
+            .iter_mut()
+            .find(|current| current.effect_type() == effect.effect_type())
+        {
+            *existing = effect.clone();
+        } else {
+            self.potion_effects.push(effect.clone());
+        }
+        let Some(living) = self.host_ref().living(self.entity) else {
+            return;
+        };
+        if let Some(native) = sdk_effect_to_mod(self.host_ref(), &effect) {
+            let _ = living.add_effect(&mut *self.host, &native);
+        }
+    }
+
+    fn remove_potion_effect(&mut self, kind: &PotionEffectType) {
+        self.potion_effects
+            .retain(|effect| effect.effect_type() != kind);
+        let id = kind.to_string();
+        let living = self.host_ref().living(self.entity);
+        let key = self.host_ref().effect_key(&id);
+        if let (Some(living), Some(key)) = (living, key) {
+            let _ = living.remove_effect(&mut *self.host, key);
+        }
     }
 }
 

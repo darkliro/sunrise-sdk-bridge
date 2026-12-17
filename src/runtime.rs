@@ -7,13 +7,29 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
-use mod_api::ServerHost;
+use mod_api::{Host as ModHost, LevelHost, ServerHost};
 use sunrise_plugin_sdk::manager::PluginManager;
 use sunrise_plugin_sdk::server::MAX_DISPATCH_DEPTH;
 
 use crate::state::BridgeState;
 
 type DeferredAction = Box<dyn for<'a> FnOnce(&mut ActiveBridgeContext<'a>) + Send>;
+
+pub(crate) enum BridgeHost<'a> {
+    Server(&'a mut dyn ServerHost),
+    Shared(&'a dyn ModHost),
+    Level(&'a dyn LevelHost),
+}
+
+impl<'a> BridgeHost<'a> {
+    fn reborrow<'b>(&'b mut self) -> BridgeHost<'b> {
+        match self {
+            BridgeHost::Server(host) => BridgeHost::Server(&mut **host),
+            BridgeHost::Shared(host) => BridgeHost::Shared(&**host),
+            BridgeHost::Level(level) => BridgeHost::Level(&**level),
+        }
+    }
+}
 
 thread_local! {
     // Counts checked-out BridgeState values owned by this thread (runtime hook or StateGuard).
@@ -101,7 +117,7 @@ impl BridgeRuntime {
 
     fn drain_deferred(
         &self,
-        host: &mut dyn ServerHost,
+        host: &mut BridgeHost<'_>,
         state: &mut BridgeState,
         runtime: Weak<BridgeRuntime>,
     ) {
@@ -109,7 +125,8 @@ impl BridgeRuntime {
             let Some(action) = self.take_deferred() else {
                 return;
             };
-            let mut ctx = ActiveBridgeContext::new(host, state).with_runtime(runtime.clone());
+            let mut ctx = ActiveBridgeContext::with_host(host.reborrow(), &mut *state)
+                .with_runtime(runtime.clone());
             let _ = ctx.run_scoped("bridge", |ctx| action(ctx));
         }
     }
@@ -155,6 +172,36 @@ impl BridgeMod {
         f: impl FnOnce(&mut ActiveBridgeContext<'_>) -> R,
         defer: impl FnOnce() -> DeferredAction,
     ) -> Option<Result<R, String>> {
+        self.dispatch_with_host(BridgeHost::Server(host), plugin, f, defer)
+    }
+
+    pub(crate) fn dispatch_shared_hook<R>(
+        &self,
+        host: &dyn ModHost,
+        plugin: &str,
+        f: impl FnOnce(&mut ActiveBridgeContext<'_>) -> R,
+        defer: impl FnOnce() -> DeferredAction,
+    ) -> Option<Result<R, String>> {
+        self.dispatch_with_host(BridgeHost::Shared(host), plugin, f, defer)
+    }
+
+    pub(crate) fn dispatch_level_hook<R>(
+        &self,
+        level: &dyn LevelHost,
+        plugin: &str,
+        f: impl FnOnce(&mut ActiveBridgeContext<'_>) -> R,
+        defer: impl FnOnce() -> DeferredAction,
+    ) -> Option<Result<R, String>> {
+        self.dispatch_with_host(BridgeHost::Level(level), plugin, f, defer)
+    }
+
+    fn dispatch_with_host<R>(
+        &self,
+        mut host: BridgeHost<'_>,
+        plugin: &str,
+        f: impl FnOnce(&mut ActiveBridgeContext<'_>) -> R,
+        defer: impl FnOnce() -> DeferredAction,
+    ) -> Option<Result<R, String>> {
         let Some(mut state) = self.runtime.take_state() else {
             let action = defer();
             self.runtime.push_deferred(action);
@@ -162,10 +209,11 @@ impl BridgeMod {
         };
         let runtime = Arc::downgrade(&self.runtime);
         let result = {
-            let mut ctx = ActiveBridgeContext::new(host, &mut state).with_runtime(runtime.clone());
+            let mut ctx = ActiveBridgeContext::with_host(host.reborrow(), &mut state)
+                .with_runtime(runtime.clone());
             ctx.run_scoped(plugin, f)
         };
-        self.runtime.drain_deferred(host, &mut state, runtime);
+        self.runtime.drain_deferred(&mut host, &mut state, runtime);
         self.runtime.restore_state(state);
         Some(result)
     }
@@ -221,13 +269,21 @@ impl Drop for StateGuard<'_> {
 
 /// Scoped borrow of the server host for one callback, plus per-plugin panic isolation.
 pub struct ActiveBridgeContext<'a> {
-    host: &'a mut dyn ServerHost,
+    host: BridgeHost<'a>,
     pub state: &'a mut BridgeState,
     pub(crate) runtime: Option<Weak<BridgeRuntime>>,
 }
 
 impl<'a> ActiveBridgeContext<'a> {
     pub fn new(host: &'a mut dyn ServerHost, state: &'a mut BridgeState) -> Self {
+        Self {
+            host: BridgeHost::Server(host),
+            state,
+            runtime: None,
+        }
+    }
+
+    pub(crate) fn with_host(host: BridgeHost<'a>, state: &'a mut BridgeState) -> Self {
         Self {
             host,
             state,
@@ -241,7 +297,32 @@ impl<'a> ActiveBridgeContext<'a> {
     }
 
     pub fn host(&mut self) -> &mut dyn ServerHost {
-        self.host
+        match &mut self.host {
+            BridgeHost::Server(host) => &mut **host,
+            _ => panic!("server host is unavailable in this hook context"),
+        }
+    }
+
+    pub(crate) fn server_host(&mut self) -> Option<&mut dyn ServerHost> {
+        match &mut self.host {
+            BridgeHost::Server(host) => Some(&mut **host),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn server_host_ref(&self) -> Option<&dyn ServerHost> {
+        match &self.host {
+            BridgeHost::Server(host) => Some(&**host),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn shared_host(&self) -> Option<&dyn ModHost> {
+        match &self.host {
+            BridgeHost::Server(host) => Some(&**host),
+            BridgeHost::Shared(host) => Some(*host),
+            BridgeHost::Level(_) => None,
+        }
     }
 
     pub fn run_scoped<R>(
