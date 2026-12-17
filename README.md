@@ -1,6 +1,13 @@
 # Sunrise SDK Bridge
 
-A native `side = "server"` bridge mod for vanilla Sunrise built on `sunrise-mod-api`. It ships the `sunrise-plugin` v0.7.0 CLI and MCP server plus a portable `SKILL.md` agent toolkit for building, checking, simulating, benchmarking, verifying, and packaging Sunrise SDK 8.1.2 plugins as `.smod` artifacts.
+A native `side = "server"` bridge mod for vanilla Sunrise built on `sunrise-mod-api`. It targets upstream `sunrise-org/sunrise` `main` (`608da278`, post-#8317 core-triad merge) and ships the `sunrise-plugin` v0.8.0 CLI and MCP server plus a portable `SKILL.md` agent toolkit for building, checking, simulating, benchmarking, verifying, installing, and packaging Sunrise SDK `v8.1.3` plugins as `.smod` artifacts.
+
+## What's new in v0.8.0
+
+- **Upstream Sunrise `main` (`608da278`, post-#8317)** — full adaptation to the merged core-triad engine (`PlayerBodyRef`, `EntityId`/`Incarnation`, `LevelWriteError::Unsettled`/`InvalidStack`), **51/51 bridge tests passing** (33 unit + 18 integration, including 12-plugin simultaneous SMP soak at p50 0.293 ms / p99 0.393 ms MSPT), 0 clippy warnings.
+- **Catalog installer (`sunrise-plugin install`)** — `sunrise-plugin install <name>` and `sunrise-plugin install --list` pull verified `.smod` releases from the 18-plugin [`darkliro/sunrise-plugins`](https://github.com/darkliro/sunrise-plugins) catalog (SHA-256 + `verify_smod` check).
+- **Registry v2 scaffolding** — `sunrise-plugin scaffold` now emits `page.toml` and `.github/workflows/sunrise-release.yml` (`sunrise-org/sunrise-mods/.github/workflows/release.yml@release-v1`) out of the box for [`https://playsunrise.net/mods`](https://playsunrise.net/mods) and Sunrise Launcher Discover.
+- **217/217 CLI tests passing** on `+1.88.0` (`fmt` + `clippy -D warnings` clean).
 
 ## What's new in v0.7.0
 
@@ -15,7 +22,7 @@ A native `side = "server"` bridge mod for vanilla Sunrise built on `sunrise-mod-
 
 - **Bridge mod** — adapts 67 `sunrise-mod-api` server `Hooks` methods across six event domains (`player`, `server`, `block`, `entity`, `inventory`, `world`) to the Sunrise Plugin SDK 8.x host traits, with a reentrancy-safe `BridgeRuntime`, persistent `FileConfigStore`, `BridgePermissionProvider`, `BridgeFoliaScheduler`, all 11 SDK capability hosts, typed bidirectional commands, and a `.smod` archive validator/source-build loader. The wired surface and remaining gaps are documented in [docs/SEAM-MAP.md](docs/SEAM-MAP.md).
 - **`.smod` starter** — a turnkey plugin template and packaging/verification flow.
-- **Agent toolkit** — `sunrise-plugin` v0.7.0 with `doctor`, `scaffold` (`--variant`, `--from-audit`, `--java-dir`), `lookup` (including `--search`), `check` (`--cargo`), `sim` (Sim v3, `--host live|bridge-strict`, inline actions and declarative `.sim.toml` scenarios with `[[cases]]`), `bench`, `port-slice`, `verify`, `pack`, `audit-java` (`--markdown`), `compat`, and `mcp` (protocol `2025-06-18`).
+- **Agent toolkit** — `sunrise-plugin` v0.8.0 with `doctor`, `install`, `scaffold` (`--variant`, `--from-audit`, `--java-dir`), `lookup` (including `--search`), `check` (`--cargo`), `sim` (Sim v3, `--host live|bridge-strict`, inline actions and declarative `.sim.toml` scenarios with `[[cases]]`), `bench`, `port-slice`, `verify`, `pack`, `audit-java` (`--markdown`), `compat`, and `mcp` (protocol `2025-06-18`).
 - **Portable skill** — [skills/sunrise-plugin/SKILL.md](skills/sunrise-plugin/SKILL.md).
 
 ## Quickstart
@@ -152,7 +159,7 @@ The bridge mod now wires the full server runtime surface (see [docs/SEAM-MAP.md]
 
 ### Round 2 hardening (verified)
 
-- **43/43 bridge tests pass** (`cargo test --all-targets` on `feat/bridge-runtime-8317`).
+- **51/51 bridge tests pass** (`cargo test --all-targets` on `main`, pinned to `sunrise-org/sunrise` `608da278`).
 - **Folia handle drain + in-place tick** — `FoliaSchedulerHandle` submissions are drained on each tick; due tick/async/retired tasks run through `take_due_tasks`/`due.run(ctx)`/`finish_due` against the live bridge state without moving the scheduler out, with in-flight cancellation tracked and the retired-entity set bounded (`MAX_RETIRED_ENTITIES = 10_000`).
 - **Non-op permissioned commands** — SDK `CommandSpec`s with permissions are exported at native permission level 0 (`mod_api::Command::new`) so the bridge permission provider decides access; the invoking player's native op level is read at dispatch time and restored afterwards. A non-op is denied unless an explicit permission override grants access.
 - **Drop-on-panic suppression** — `PlayerView` and `EntityView` `Drop` implementations skip pending inventory/menu/attribute flushes while `std::thread::panicking()`, so a panicked callback cannot commit partial state. Runtime state/plugin-manager/command guards restore or clean up on unwind.
@@ -162,7 +169,6 @@ The bridge mod now wires the full server runtime surface (see [docs/SEAM-MAP.md]
 
 ### Honest remaining gaps
 
-- **Partial `#8317` upstream seam** — `NativePlayerHandle` (`src/host/players.rs`) covers the `PlayerView` and exported `commands.rs` lookups as a partial seam, and the bridge still uses direct `mod_api::PlayerRef` calls in some views/capabilities (for example `WorldView`, `display`, and `effect` player resolvers); those call sites will still be updated on the `#8317` `PlayerBodyRef` / `Incarnation` / `HookList` rebase.
 - **Dynamic prebuilt `cdylib` drop-in loading** — not implemented; the `.smod` loader validates archives and uses the source-build harness path (`prepare_source_harness`) rather than dlopening prebuilt libraries.
 - **Client-side SDK surface** — the bridge is server-side only (`side = "server"`); no client capability host is exposed.
 - **Partial capability details** — `AdvancementHost` criteria/custom registration, `NetworkHost` player transfer, `HologramHost` per-player visibility, and `ChunkWorldHost` engine-backed world UUID lookups (not synchronized with native levels) remain partial, as reflected by `bridge_status: "partial"` in the CLI compat matrix. Chunk-load flushing, bounded pregen ticking, and network message flushing are now driven from `ServerTickEnd`.
