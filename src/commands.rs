@@ -998,7 +998,7 @@ mod tests {
         {
             let mut state = handle.state();
             let live = LiveServerHost::new();
-            let mut guard = CommandHostGuard::new(live, &mut *state);
+            let mut guard = CommandHostGuard::new(live, &mut state);
             let mut plugin_ctx = guard.host.plugin_context("demo");
             let hits_for_handler = Arc::clone(&hits);
             plugin_ctx

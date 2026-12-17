@@ -13,6 +13,16 @@ sunrise-mod-api = { path = "../sunrise-integration/crates/sunrise-mod-api" }
 [dev-dependencies]
 sunrise-vault = { path = "../sunrise-vault" }
 sunrise-essentials = { path = "../sunrise-essentials" }
+sunrise-perms = { path = "../sunrise-perms" }
+sunrise-moderation = { path = "../sunrise-moderation" }
+sunrise-coreprotect = { path = "../sunrise-coreprotect" }
 sunrise-mod-api = { path = "../sunrise-integration/crates/sunrise-mod-api", features = ["testing"] }
 sunrise-mod-package = { path = "../sunrise-integration/crates/sunrise-mod-package", default-features = false }
+sunrise-mod-runtime = { path = "../sunrise-integration/crates/sunrise-mod-runtime" }
 zip = { version = "9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[patch."https://github.com/darkliro/sunrise-plugin-sdk"]
+sunrise-plugin-sdk = { path = "../sunrise-plugin-sdk" }
+
+[patch."https://github.com/darkliro/sunrise-vault"]
+sunrise-vault = { path = "../sunrise-vault" }

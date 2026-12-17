@@ -78,17 +78,20 @@ fn dispatch_through_bridge(
     (result, sink.0)
 }
 
-fn assert_fork_only_capabilities_are_none(bridge: &BridgeMod, host: &mut FakeHost) {
+fn assert_all_capability_hosts_are_present(bridge: &BridgeMod, host: &mut FakeHost) {
     let mut state = bridge.state();
     let mut ctx = ActiveBridgeContext::new(host, &mut state);
-    assert!(ctx.batch_host().is_none());
-    assert!(ctx.chunk_world_host().is_none());
-    assert!(ctx.display_host().is_none());
-    assert!(ctx.inventory_tx_host().is_none());
-    assert!(ctx.network_host().is_none());
-    assert!(ctx.custom_entity_host().is_none());
-    assert!(ctx.effect_host().is_none());
-    assert!(ctx.hologram_host().is_none());
+    assert!(ctx.batch_host().is_some());
+    assert!(ctx.chunk_world_host().is_some());
+    assert!(ctx.display_host().is_some());
+    assert!(ctx.inventory_tx_host().is_some());
+    assert!(ctx.network_host().is_some());
+    assert!(ctx.custom_entity_host().is_some());
+    assert!(ctx.effect_host().is_some());
+    assert!(ctx.hologram_host().is_some());
+    assert!(ctx.advancement_host().is_some());
+    assert!(ctx.loot_host().is_some());
+    assert!(ctx.enchantment_host().is_some());
 }
 
 #[test]
@@ -180,7 +183,7 @@ fn vault_and_essentials_plugins_share_registry_and_tear_down_cleanly() {
             "unexpected /vault output: {status}"
         );
 
-        assert_fork_only_capabilities_are_none(&handle, &mut host);
+        assert_all_capability_hosts_are_present(&handle, &mut host);
 
         mod_api::dispatch_server_stopping(&mut host, true);
 
@@ -268,7 +271,7 @@ fn essentials_falls_back_cleanly_when_vault_registry_service_is_absent() {
             dispatch_through_bridge(&handle, &mut host, &CommandActor::console(), "/vault");
         assert!(result.is_err());
 
-        assert_fork_only_capabilities_are_none(&handle, &mut host);
+        assert_all_capability_hosts_are_present(&handle, &mut host);
 
         mod_api::dispatch_server_stopping(&mut host, true);
 
