@@ -1,0 +1,134 @@
+Round 2 CPU Profile at 20 TPS knee (250 bots, post8317 / 608da278572b173ce8ad16035da8e1691347cd08)
+
+== Profiler status ==
+date: 2026-12-17T23:39:58Z
+kernel: 7.0.0-48-generic
+perf_event_paranoid: 4
+yama/ptrace_scope: 1
+CapEff: CapEff: 0000000000000000
+perf version: perf version 7.0.14
+samply: absent
+eu-stack: absent
+gdb: /usr/bin/gdb
+sudo -n: sudo: interactive authentication is required
+--- perf record test ---
+Missing support for build id in kernel mmap events.
+Disable this warning with --no-buildid-mmap
+Error:
+Failure to open event 'cpu/cycles/Pu' on PMU 'cpu' which will be removed.
+Access to performance monitoring and observability operations is limited.
+Consider adjusting /proc/sys/kernel/perf_event_paranoid setting to open
+access to performance monitoring and observability operations for processes
+without CAP_PERFMON, CAP_SYS_PTRACE or CAP_SYS_ADMIN Linux capability.
+More information can be found at 'Perf events and tool security' document:
+https://www.kernel.org/doc/html/latest/admin-guide/perf-security.html
+--- perf stat test ---
+
+ Performance counter stats for 'true':
+
+   <not supported>      cpu-cycles:u                     #      nan GHz  cycles_frequency     
+
+       0,001346110 seconds time elapsed
+
+       0,000000000 seconds user
+
+perf was blocked by perf_event_paranoid=4 (no CAP_PERFMON/CAP_SYS_PTRACE/CAP_SYS_ADMIN, sudo non-interactive unavailable); samply and eu-stack are absent. The engine-built-in sunrise-report sampler (no special privileges) recorded 30 s at 250 bots: capture profile-captures/profile-20261217-233919Z.hzperf, 5914 CPU samples on the tick thread (folded export profile-folded.txt).
+
+== sunrise-perf summary (tick phases + hot functions) ==
+profile-20261217-233919Z.hzperf: dedicated server, 30.0 s, Sunrise 0.1.0 release, Linux x86_64, 12 threads
+health  TPS 18.0/20 (1m 18.3) · MSPT avg 55.4 · worst-second p95 63.1 · max 63.1 ms · 539 of 539 ticks over 50 ms
+        CPU 2.1 cores (system 2.5 of 12) · RSS 912 MB (-40 MB over the window) · 250 players · 897 chunks · 773 entities
+tick phases                        ms/tick   %MSPT        cpu ms        waited
+  level_overworld                     43.9    79.3          32.2          11.8   [s:level_overworld]
+    level_tick                        43.4    78.3          31.6          11.8   [s:level_tick]
+      tick_lan                        25.8    46.5          14.3          11.5   [s:tick_lan]
+        lan_post_sync                 19.4    35.0           8.2          11.3   [s:lan_post_sync]
+        lan_tick_level                 5.1     9.2           4.8           0.3   [s:lan_tick_level]
+          lan_track_entities           3.2     5.7           3.0           0.2   [s:lan_track_entities]
+            lan_track_visibility       5.0     9.0           4.6           0.5   [s:lan_track_visibility]
+          lan_chunks                   1.9     3.4           1.8           0.0   [s:lan_chunks]
+      tick_entities                    6.6    11.9           6.6           0.0   [s:tick_entities]
+        tick_entities_walk             6.3    11.4           6.3           0.0   [s:tick_entities_walk]
+      tick_chunk_map                   4.9     8.9           4.7           0.2   [s:tick_chunk_map]
+        lan_track_diff_encode_fanout     1.7     3.0           1.7           0.0   [s:lan_track_diff_encode_fanout]
+      spawn_natural                    2.9     5.2           2.9           0.0   [s:spawn_natural]
+        sn_attempts                    2.4     4.4           2.4           0.0   [s:sn_attempts]
+  lan_guest_connections                5.9    10.7           5.9           0.0   [s:lan_guest_connections]
+    lan_guest_sim                      5.7    10.3  not measured  not measured   [s:lan_guest_sim]
+  tick_lan_ingress                     4.3     7.7           4.3           0.0   [s:tick_lan_ingress]
+    lan_events                         2.0     3.7           2.0           0.0   [s:lan_events]
+      lan_events_move                  1.6     2.8  not measured  not measured   [s:lan_events_move]
+    lan_drain                          1.5     2.7           1.5           0.0   [s:lan_drain]
+hot functions, tick thread, CPU, all ticks    self ms/tick total ms/tick
+  eq                                                  2.17          2.62   [f:0ytkjjy3]
+  any                                                 1.99          4.23   [f:342j08yd]
+  {closure}                                           1.75         41.71   [f:jedxydj2]
+  mi_page_malloc_zero                                 1.46          1.47   [f:xnxwy087]
+  as_ref                                              1.30          1.31   [f:a3hw0mvq]
+  madvise                                             1.27          1.27   [f:rhk2pnfw]
+  clone                                               0.93          1.76   [f:jm9q58f2]
+  on_free                                             0.87          0.94   [f:r6y8t63k]
+by entity type (sampled ms/tick): minecraft:creeper 0.5 [e:minecraft:creeper] · minecraft:skeleton 0.4 [e:minecraft:skeleton] · minecraft:zombie 0.4 [e:minecraft:zombie] · mob_spawner 0.3 [e:mob_spawner]
+by block type (sampled ms/tick): minecraft:water 0.2 [b:minecraft:water] · minecraft:grass_block 0.2 [b:minecraft:grass_block] · minecraft:lava 0.1 [b:minecraft:lava]
+
+== Top 25 self & inclusive functions from folded CPU stacks (profile-folded.txt) ==
+
+## Top 25 self frames
+
+| rank | % of total | samples | function |
+|---:|---:|---:|---|
+| 1 | 4.95% | 293 | `eq` |
+| 2 | 4.53% | 268 | `any` |
+| 3 | 3.99% | 236 | `{closure}` |
+| 4 | 3.33% | 197 | `mi_page_malloc_zero` |
+| 5 | 2.96% | 175 | `as_ref` |
+| 6 | 2.91% | 172 | `madvise` |
+| 7 | 2.11% | 125 | `clone` |
+| 8 | 2.00% | 118 | `on_free` |
+| 9 | 1.86% | 110 | `[unknown]` |
+| 10 | 1.83% | 108 | `write` |
+| 11 | 1.83% | 108 | `get` |
+| 12 | 1.79% | 106 | `likely` |
+| 13 | 0.96% | 57 | `min_f64` |
+| 14 | 0.86% | 51 | `sunrise_sim::lan::conn::PlayerSender::queue_body` |
+| 15 | 0.83% | 49 | `raw` |
+| 16 | 0.83% | 49 | `drop` |
+| 17 | 0.79% | 47 | `dense_index` |
+| 18 | 0.74% | 44 | `_mm_movemask_epi8` |
+| 19 | 0.73% | 43 | `next` |
+| 20 | 0.69% | 41 | `[libc.so.6 0x197d73]` |
+| 21 | 0.69% | 41 | `keys` |
+| 22 | 0.66% | 39 | `is_empty` |
+| 23 | 0.66% | 39 | `sunrise_world::block_collision_scan::BlockCollisionScan::find_next` |
+| 24 | 0.66% | 39 | `sunrise_sim::lan::entity::scan_viewer` |
+| 25 | 0.64% | 38 | `[libc.so.6 0x197759]` |
+
+## Top 25 inclusive frames
+
+| rank | % of total | samples | function |
+|---:|---:|---:|---|
+| 1 | 100.00% | 5914 | `server` |
+| 2 | 100.00% | 5914 | `tick` |
+| 3 | 95.21% | 5631 | `{closure}` |
+| 4 | 58.62% | 3467 | `call_once` |
+| 5 | 57.22% | 3384 | `do_call` |
+| 6 | 57.22% | 3384 | `catch_unwind` |
+| 7 | 55.92% | 3307 | `time` |
+| 8 | 37.37% | 2210 | `in_level` |
+| 9 | 32.87% | 1944 | `sunrise_gameplay::game::ServerGame::tick_server` |
+| 10 | 32.13% | 1900 | `sunrise_gameplay::game::ServerGame::tick_lan` |
+| 11 | 30.64% | 1812 | `tick_server_body` |
+| 12 | 29.93% | 1770 | `sunrise_gameplay::game::ServerGame::tick_world` |
+| 13 | 28.27% | 1672 | `std::panicking::catch_unwind::do_call` |
+| 14 | 28.27% | 1672 | `with_turn` |
+| 15 | 27.92% | 1651 | `tick_server_spans` |
+| 16 | 27.92% | 1651 | `tick_server_recorded` |
+| 17 | 26.43% | 1563 | `sunrise_gameplay::game::ServerGame::run_dedicated_inner` |
+| 18 | 22.44% | 1327 | `sunrise_gameplay::game::ServerGame::tick_server_body::{closure}` |
+| 19 | 21.19% | 1253 | `tick_first_level` |
+| 20 | 21.19% | 1253 | `tick_server_first` |
+| 21 | 19.23% | 1137 | `run_level_tick` |
+| 22 | 19.23% | 1137 | `run_installed_level_tick` |
+| 23 | 18.92% | 1119 | `sunrise_level::spans::time` |
+| 24 | 18.36% | 1086 | `sunrise_gameplay::game::ServerGame::lan_update_waypoints` |
+| 25 | 18.21% | 1077 | `sunrise_gameplay::game::ServerGame::guest_turn` |
