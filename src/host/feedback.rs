@@ -186,10 +186,15 @@ pub fn send_plugin_message(
         })
 }
 
+pub const MAX_QUEUED_FEEDBACK: usize = 512;
+
 /// SDK feedback sink that records plugin feedback and flushes supported events to the native host.
 #[derive(Debug, Default)]
 pub struct BridgeFeedbackSink {
     events: Vec<FeedbackEvent>,
+    dropped_unsupported: usize,
+    dropped_overflow: usize,
+    dropped_offline: usize,
 }
 
 impl BridgeFeedbackSink {
@@ -217,7 +222,40 @@ impl BridgeFeedbackSink {
         self.events.is_empty()
     }
 
-    /// Forwards recorded action-bar and sound events to `host`, retaining unsupported ones.
+    pub fn dropped_unsupported(&self) -> usize {
+        self.dropped_unsupported
+    }
+
+    pub fn dropped_overflow(&self) -> usize {
+        self.dropped_overflow
+    }
+
+    pub fn dropped_offline(&self) -> usize {
+        self.dropped_offline
+    }
+
+    /// Removes every queued event addressed to `player`.
+    pub fn cleanup_player(&mut self, player: PlayerId) -> usize {
+        let before = self.events.len();
+        self.events.retain(|event| match event {
+            FeedbackEvent::ActionBar { player: target, .. }
+            | FeedbackEvent::Title { player: target, .. }
+            | FeedbackEvent::Sound { player: target, .. }
+            | FeedbackEvent::BossBar { player: target, .. } => *target != player,
+            _ => true,
+        });
+        before - self.events.len()
+    }
+
+    fn enqueue(&mut self, event: FeedbackEvent) {
+        if self.events.len() >= MAX_QUEUED_FEEDBACK {
+            self.dropped_overflow = self.dropped_overflow.saturating_add(1);
+            return;
+        }
+        self.events.push(event);
+    }
+
+    /// Forwards supported events to `host`; unsupported and undeliverable ones are dropped.
     pub fn flush_to(&mut self, host: &mut dyn ServerHost) -> usize {
         let pending = std::mem::take(&mut self.events);
         let mut forwarded = 0;
@@ -228,17 +266,19 @@ impl BridgeFeedbackSink {
                     if player_action_bar(host, player, &rendered).unwrap_or(false) {
                         forwarded += 1;
                     } else {
-                        self.events.push(FeedbackEvent::ActionBar { player, text });
+                        self.dropped_offline = self.dropped_offline.saturating_add(1);
                     }
                 }
                 FeedbackEvent::Sound { player, sound } => {
                     if player_play_sound(host, player, &sound) {
                         forwarded += 1;
                     } else {
-                        self.events.push(FeedbackEvent::Sound { player, sound });
+                        self.dropped_offline = self.dropped_offline.saturating_add(1);
                     }
                 }
-                other => self.events.push(other),
+                _ => {
+                    self.dropped_unsupported = self.dropped_unsupported.saturating_add(1);
+                }
             }
         }
         forwarded
@@ -247,21 +287,21 @@ impl BridgeFeedbackSink {
 
 impl FeedbackSink for BridgeFeedbackSink {
     fn send_action_bar(&mut self, player: PlayerId, text: &Component) {
-        self.events.push(FeedbackEvent::ActionBar {
+        self.enqueue(FeedbackEvent::ActionBar {
             player,
             text: text.clone(),
         });
     }
 
     fn send_title(&mut self, player: PlayerId, title: &sunrise_plugin_sdk::feedback::Title) {
-        self.events.push(FeedbackEvent::Title {
+        self.enqueue(FeedbackEvent::Title {
             player,
             title: title.clone(),
         });
     }
 
     fn play_sound(&mut self, player: PlayerId, sound: &Sound) {
-        self.events.push(FeedbackEvent::Sound {
+        self.enqueue(FeedbackEvent::Sound {
             player,
             sound: sound.clone(),
         });
@@ -272,14 +312,14 @@ impl FeedbackSink for BridgeFeedbackSink {
         location: &sunrise_plugin_sdk::spatial::Location,
         particle: &sunrise_plugin_sdk::feedback::Particle,
     ) {
-        self.events.push(FeedbackEvent::Particle {
+        self.enqueue(FeedbackEvent::Particle {
             location: location.clone(),
             particle: particle.clone(),
         });
     }
 
     fn show_boss_bar(&mut self, player: PlayerId, bar: &sunrise_plugin_sdk::feedback::BossBar) {
-        self.events.push(FeedbackEvent::BossBar {
+        self.enqueue(FeedbackEvent::BossBar {
             player,
             bar: bar.clone(),
         });
@@ -331,7 +371,24 @@ mod tests {
         assert!(!sink.is_empty());
         let mut host = FakeHost::new();
         assert_eq!(sink.flush_to(&mut host), 0);
-        assert_eq!(sink.len(), 1);
+        assert!(sink.is_empty());
+        assert_eq!(sink.dropped_offline(), 1);
+        sink.send_title(
+            PlayerId::new(7),
+            &sunrise_plugin_sdk::feedback::Title::new(
+                Component::text("t"),
+                Component::text("s"),
+                0,
+                20,
+                0,
+            ),
+        );
+        assert_eq!(sink.flush_to(&mut host), 0);
+        assert!(sink.is_empty());
+        assert_eq!(sink.dropped_unsupported(), 1);
+        sink.send_action_bar(PlayerId::new(7), &Component::text("bar"));
+        assert_eq!(sink.cleanup_player(PlayerId::new(7)), 1);
+        assert!(sink.is_empty());
         sink.clear();
         assert!(sink.is_empty());
     }

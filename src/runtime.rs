@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 use mod_api::{Host as ModHost, LevelHost, ServerHost};
@@ -14,6 +15,12 @@ use sunrise_plugin_sdk::server::MAX_DISPATCH_DEPTH;
 use crate::state::BridgeState;
 
 type DeferredAction = Box<dyn for<'a> FnOnce(&mut ActiveBridgeContext<'a>) + Send>;
+
+const BRIDGE_LOG_TARGET: &str = "sunrise-sdk-bridge";
+
+fn log_bridge(level: u8, args: std::fmt::Arguments<'_>) {
+    mod_api::__private::native_log::record(level, BRIDGE_LOG_TARGET, args, None, None);
+}
 
 pub(crate) enum BridgeHost<'a> {
     Server(&'a mut dyn ServerHost),
@@ -27,6 +34,13 @@ impl<'a> BridgeHost<'a> {
             BridgeHost::Server(host) => BridgeHost::Server(&mut **host),
             BridgeHost::Shared(host) => BridgeHost::Shared(&**host),
             BridgeHost::Level(level) => BridgeHost::Level(&**level),
+        }
+    }
+
+    pub(crate) fn as_server_mut(&mut self) -> Option<&mut dyn ServerHost> {
+        match self {
+            BridgeHost::Server(host) => Some(&mut **host),
+            _ => None,
         }
     }
 }
@@ -56,6 +70,7 @@ struct RuntimeCell {
 pub(crate) struct BridgeRuntime {
     cell: Mutex<RuntimeCell>,
     ready: Condvar,
+    reentrant_drops: AtomicUsize,
 }
 
 impl BridgeRuntime {
@@ -66,6 +81,7 @@ impl BridgeRuntime {
                 deferred: VecDeque::new(),
             }),
             ready: Condvar::new(),
+            reentrant_drops: AtomicUsize::new(0),
         }
     }
 
@@ -104,11 +120,25 @@ impl BridgeRuntime {
         self.ready.notify_all();
     }
 
+    fn record_reentrant_drop(&self, dropped: usize, reason: &str) {
+        let total = self.reentrant_drops.fetch_add(dropped, Ordering::SeqCst) + dropped;
+        log_bridge(
+            2,
+            format_args!(
+                "bridge dropped {dropped} deferred reentrant hook(s): {reason}; total dropped: {total}"
+            ),
+        );
+    }
+
     fn push_deferred(&self, action: DeferredAction) {
-        let mut cell = self.lock();
-        if cell.deferred.len() < MAX_DISPATCH_DEPTH {
-            cell.deferred.push_back(action);
+        {
+            let mut cell = self.lock();
+            if cell.deferred.len() < MAX_DISPATCH_DEPTH {
+                cell.deferred.push_back(action);
+                return;
+            }
         }
+        self.record_reentrant_drop(1, "deferred queue reached MAX_DISPATCH_DEPTH");
     }
 
     fn take_deferred(&self) -> Option<DeferredAction> {
@@ -127,7 +157,18 @@ impl BridgeRuntime {
             };
             let mut ctx = ActiveBridgeContext::with_host(host.reborrow(), &mut *state)
                 .with_runtime(runtime.clone());
-            let _ = ctx.run_scoped("bridge", |ctx| action(ctx));
+            if let Err(error) = ctx.run_scoped("bridge", |ctx| action(ctx)) {
+                log_bridge(1, format_args!("{error}"));
+            }
+        }
+        let leftover = {
+            let mut cell = self.lock();
+            std::mem::take(&mut cell.deferred)
+        };
+        if !leftover.is_empty() {
+            let dropped = leftover.len();
+            drop(leftover);
+            self.record_reentrant_drop(dropped, "deferred drain exceeded MAX_DISPATCH_DEPTH");
         }
     }
 }
@@ -202,20 +243,45 @@ impl BridgeMod {
         f: impl FnOnce(&mut ActiveBridgeContext<'_>) -> R,
         defer: impl FnOnce() -> DeferredAction,
     ) -> Option<Result<R, String>> {
-        let Some(mut state) = self.runtime.take_state() else {
+        let Some(state) = self.runtime.take_state() else {
             let action = defer();
             self.runtime.push_deferred(action);
             return None;
         };
         let runtime = Arc::downgrade(&self.runtime);
-        let result = {
-            let mut ctx = ActiveBridgeContext::with_host(host.reborrow(), &mut state)
-                .with_runtime(runtime.clone());
-            ctx.run_scoped(plugin, f)
+        let mut restore = RestoreStateGuard {
+            runtime: &self.runtime,
+            state: Some(state),
         };
-        self.runtime.drain_deferred(&mut host, &mut state, runtime);
-        self.runtime.restore_state(state);
+        let result = {
+            let state = restore.state.as_mut().expect("restore guard owns state");
+            let mut ctx = ActiveBridgeContext::with_host(host.reborrow(), state)
+                .with_runtime(runtime.clone());
+            let result = ctx.run_scoped(plugin, f);
+            if let Err(error) = &result {
+                log_bridge(1, format_args!("{error}"));
+            }
+            result
+        };
+        if let Some(state) = restore.state.as_mut() {
+            self.runtime.drain_deferred(&mut host, state, runtime);
+        }
+        drop(restore);
         Some(result)
+    }
+}
+
+/// Restores checked-out `BridgeState` when dropped, including during an unwind.
+struct RestoreStateGuard<'a> {
+    runtime: &'a BridgeRuntime,
+    state: Option<BridgeState>,
+}
+
+impl Drop for RestoreStateGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            self.runtime.restore_state(state);
+        }
     }
 }
 
@@ -269,7 +335,7 @@ impl Drop for StateGuard<'_> {
 
 /// Scoped borrow of the server host for one callback, plus per-plugin panic isolation.
 pub struct ActiveBridgeContext<'a> {
-    host: BridgeHost<'a>,
+    pub(crate) host: BridgeHost<'a>,
     pub state: &'a mut BridgeState,
     pub(crate) runtime: Option<Weak<BridgeRuntime>>,
 }

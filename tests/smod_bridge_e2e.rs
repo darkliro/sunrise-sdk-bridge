@@ -1,7 +1,9 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mod_api::PermissionLevel;
 use mod_api::prelude::BlockStatesHost;
 
 #[path = "support/native_host.rs"]
@@ -13,13 +15,28 @@ use sunrise_coreprotect::{CoreProtectPlugin, CoreProtectService};
 use sunrise_moderation::{
     ModerationService, PLUGIN_NAME as MODERATION_NAME, SunriseModerationPlugin,
 };
-use sunrise_perms::{PLUGIN_NAME as PERMS_NAME, PermsService, SunrisePermsPlugin};
+use sunrise_perms::{
+    ADMIN_PERMISSION as PERMS_ADMIN_PERMISSION, PLUGIN_NAME as PERMS_NAME, PermsService,
+    SunrisePermsPlugin,
+};
 use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
+use sunrise_plugin_sdk::capabilities::{BatchOptions, BatchRegion};
+use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::feedback::{FeedbackSink, Title};
+use sunrise_plugin_sdk::folia::{FoliaTaskTarget, GlobalRegionScheduler};
+use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
+use sunrise_plugin_sdk::item::MaterialId;
+use sunrise_plugin_sdk::live_host::LiveServerHost;
 use sunrise_plugin_sdk::manager::PluginState;
 use sunrise_plugin_sdk::plugin::CommandResult;
 use sunrise_plugin_sdk::server::ServerContext;
-use sunrise_sdk_bridge::smod::{prepare_source_harness, validate_smod_directory};
+use sunrise_plugin_sdk::spatial::BlockPos;
+use sunrise_plugin_sdk::world::BlockState as SdkBlockState;
+use sunrise_sdk_bridge::host::feedback::MAX_QUEUED_FEEDBACK;
+use sunrise_sdk_bridge::smod::{
+    extract_smod_archive, prepare_source_harness, validate_smod_archive, validate_smod_directory,
+};
 use sunrise_sdk_bridge::{ActiveBridgeContext, BridgeMod};
 
 static NEXT_TEMP_DATA_DIR: AtomicU64 = AtomicU64::new(0);
@@ -356,6 +373,10 @@ fn coreprotect_plugin_boots_with_live_scheduler_and_logs_block_hooks() {
         let mut native_commands: Vec<mod_api::Answered<mod_api::CommandRegistration>> = Vec::new();
         mod_api::dispatch_register_commands(host, &mut native_commands);
 
+        let actor_uuid = 0x0a0a_0000_0000_0000_0000_0000_0000_0001u128;
+        let player = host.join_player(actor_uuid, 301, "Ada", 0);
+        host.set_acting_player(Some(actor_uuid));
+
         let stone = host
             .block_state_id("minecraft:stone")
             .expect("stone block state resolves");
@@ -377,7 +398,7 @@ fn coreprotect_plugin_boots_with_live_scheduler_and_logs_block_hooks() {
         let mut place_cancelled = false;
         mod_api::dispatch_entity_place(
             host,
-            None,
+            Some(player.entity()),
             mod_api::BlockPos::new(9, 64, 8),
             stone,
             air,
@@ -395,6 +416,18 @@ fn coreprotect_plugin_boots_with_live_scheduler_and_logs_block_hooks() {
         assert!(stats.written >= 2, "stats={stats:?}");
         assert_eq!(stats.dropped, 0, "stats={stats:?}");
         assert_eq!(stats.failed_batches, 0, "stats={stats:?}");
+
+        let (result, messages) =
+            dispatch_through_bridge(handle, host, &CommandActor::console(), "/co lookup u:Ada");
+        assert!(
+            matches!(result, Ok(CommandResult::Ok(_))),
+            "result={result:?} messages={messages:?}"
+        );
+        let lookup = messages.join("\n");
+        assert!(lookup.contains("Ada"), "lookup={lookup}");
+        assert!(lookup.contains("broke"), "lookup={lookup}");
+        assert!(lookup.contains("placed"), "lookup={lookup}");
+        assert!(lookup.contains("stone"), "lookup={lookup}");
 
         let (result, messages) =
             dispatch_through_bridge(handle, host, &CommandActor::console(), "/co status");
@@ -476,4 +509,355 @@ fn smod_loader_validates_perms_directory_and_prepares_source_harness() {
     assert!(main_rs.contains("BridgeMod::with_data_dir"));
     assert!(main_rs.contains("mod_api::dispatch_server_tick"));
     assert!(main_rs.contains("mod_api::dispatch_server_stopping"));
+}
+
+#[test]
+fn folia_handle_submissions_and_reentrant_callbacks_run() {
+    let bridge = BridgeMod::new();
+    run_with_bridge(bridge, |handle, host| {
+        let lifecycle = host_lifecycle();
+        let mut live = LiveServerHost::new();
+        let owner = live.plugin_context("folia-e2e").folia_owner();
+        let submitted_hits = Arc::new(AtomicU64::new(0));
+        let scheduled_hits = Arc::new(AtomicU64::new(0));
+        let handle_follow_hits = Arc::new(AtomicU64::new(0));
+
+        {
+            let mut state = handle.state();
+            let ctx = ActiveBridgeContext::new(host, &mut state);
+            let scheduler_handle = ctx.folia_handle();
+            let submitted = Arc::clone(&submitted_hits);
+            let scheduled = Arc::clone(&scheduled_hits);
+            let handle_follow = Arc::clone(&handle_follow_hits);
+            let owner_for_callback = owner.clone();
+            scheduler_handle
+                .submit(
+                    FoliaTaskTarget::Global,
+                    Box::new(move |server| {
+                        submitted.fetch_add(1, Ordering::SeqCst);
+                        let scheduled = Arc::clone(&scheduled);
+                        GlobalRegionScheduler::run(
+                            server.global_scheduler_mut(),
+                            &owner_for_callback,
+                            Box::new(move |_| {
+                                scheduled.fetch_add(1, Ordering::SeqCst);
+                            }),
+                        )
+                        .expect("schedule follow-up from inside callback");
+                        let handle_follow = Arc::clone(&handle_follow);
+                        server
+                            .folia_handle()
+                            .submit(
+                                FoliaTaskTarget::Global,
+                                Box::new(move |_| {
+                                    handle_follow.fetch_add(1, Ordering::SeqCst);
+                                }),
+                            )
+                            .expect("submit follow-up from inside callback");
+                    }),
+                )
+                .expect("submit task through folia handle");
+        }
+
+        drive_boot(host, &lifecycle);
+        assert_eq!(submitted_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(scheduled_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(handle_follow_hits.load(Ordering::SeqCst), 0);
+
+        drive_boot(host, &lifecycle);
+        assert_eq!(submitted_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(scheduled_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(handle_follow_hits.load(Ordering::SeqCst), 1);
+
+        drive_boot(host, &lifecycle);
+        assert_eq!(submitted_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(scheduled_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(handle_follow_hits.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn sdk_command_with_permission_is_exported_at_level_zero_and_uses_provider() {
+    let data_dir = TempDataDir::new("non-op-command");
+    let bridge = BridgeMod::with_data_dir(data_dir.path());
+    let plugin = SunrisePermsPlugin::new();
+    let service = plugin.service();
+    register_bridge_plugin(&bridge, Box::new(plugin));
+
+    run_with_bridge(bridge, |handle, host| {
+        let lifecycle = host_lifecycle();
+        drive_boot(host, &lifecycle);
+        assert_booted(handle, PERMS_NAME, 1);
+
+        let actor_uuid = 0x0b0b_0000_0000_0000_0000_0000_0000_0002u128;
+        let native_player = host.join_player(actor_uuid, 401, "Ada", 0);
+        let mut registrations: Vec<mod_api::Answered<mod_api::CommandRegistration>> = Vec::new();
+        mod_api::dispatch_register_commands(host, &mut registrations);
+        let mut exported = registrations.into_iter().find_map(|answered| {
+            if answered.mod_id != "sunrise-sdk-bridge" {
+                return None;
+            }
+            let (command, executor) =
+                mod_api::__private::split_command_registration(answered.answer);
+            let root = command
+                .usage
+                .split_whitespace()
+                .next()?
+                .trim_start_matches('/');
+            (root == "lp").then_some((command, executor))
+        });
+        let (command, executor) = exported.take().expect("perms command exported to native");
+        assert_eq!(
+            command.level, 0,
+            "a spec.permission command must export at native level 0 so the bridge permission provider decides: {}",
+            command.usage
+        );
+
+        let invocation = mod_api::CommandInvocation::new(
+            vec![
+                "lp".to_owned(),
+                "creategroup".to_owned(),
+                "vip".to_owned(),
+                "10".to_owned(),
+            ],
+            Vec::new(),
+            mod_api::DimensionKey::OVERWORLD,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0],
+        )
+        .with_player(native_player);
+        let source = mod_api::CommandSource::Player {
+            player: native_player,
+            permission: PermissionLevel::All,
+        };
+
+        let denied = executor(host, &source, &invocation);
+        assert!(
+            denied.is_err(),
+            "a non-op without the permission override must be denied: {denied:?}"
+        );
+        assert!(
+            service.group_info("vip").is_none(),
+            "denied command must not run its handler"
+        );
+
+        {
+            let mut state = handle.state();
+            state.permissions_mut().set_permission(
+                PlayerId::new(actor_uuid),
+                PERMS_ADMIN_PERMISSION,
+                true,
+            );
+        }
+
+        let allowed = executor(host, &source, &invocation);
+        assert!(
+            allowed.is_ok(),
+            "a non-op granted the permission override must succeed: {allowed:?}"
+        );
+        let group = service
+            .group_info("vip")
+            .expect("command handler created vip");
+        assert_eq!(group.weight, 10);
+
+        mod_api::dispatch_server_stopping(host, true);
+        assert_clean_shutdown(handle, PERMS_NAME);
+    });
+}
+
+#[test]
+fn feedback_sink_drops_unsupported_titles_and_bounds_queue() {
+    let bridge = BridgeMod::new();
+    run_with_bridge(bridge, |handle, host| {
+        let lifecycle = host_lifecycle();
+        let player = PlayerId::new(7);
+        let total = MAX_QUEUED_FEEDBACK + 8;
+        {
+            let mut state = handle.state();
+            let sink = state.feedback_sink_mut();
+            for _ in 0..total {
+                sink.send_title(
+                    player,
+                    &Title::new(
+                        Component::text("title"),
+                        Component::text("subtitle"),
+                        0,
+                        20,
+                        0,
+                    ),
+                );
+            }
+            assert_eq!(sink.len(), MAX_QUEUED_FEEDBACK);
+            assert_eq!(sink.dropped_overflow(), total - MAX_QUEUED_FEEDBACK);
+            assert_eq!(sink.dropped_unsupported(), 0);
+        }
+
+        drive_boot(host, &lifecycle);
+        let state = handle.state();
+        let sink = state.feedback_sink();
+        assert!(sink.events().is_empty(), "events={:?}", sink.events());
+        assert!(sink.is_empty());
+        assert_eq!(sink.dropped_unsupported(), MAX_QUEUED_FEEDBACK);
+        assert!(sink.dropped_unsupported() > 0);
+    });
+}
+
+#[test]
+fn batch_flush_continues_past_failed_unloaded_world_batch() {
+    let bridge = BridgeMod::new();
+    run_with_bridge(bridge, |handle, host| {
+        let lifecycle = host_lifecycle();
+        let mut owner_host = LiveServerHost::new();
+        let owner = owner_host.plugin_context("batch-e2e").batch_owner();
+        let stone = SdkBlockState::new(MaterialId::parse("minecraft:stone").expect("stone id"));
+        let valid_pos = BlockPos::new(4, 64, 4);
+
+        {
+            let mut state = handle.state();
+            let mut ctx = ActiveBridgeContext::new(host, &mut state);
+            let batch_host = ctx.batch_host().expect("batch host available");
+            let failing_region = BatchRegion::new(
+                WorldId::new("minecraft:the_nether").expect("nether world id"),
+                BlockPos::new(0, 64, 0),
+                BlockPos::new(0, 64, 0),
+            )
+            .expect("failing region");
+            let mut failing = batch_host
+                .open_batch(&owner, failing_region, BatchOptions::default())
+                .expect("open failing batch");
+            failing
+                .set_block(BlockPos::new(0, 64, 0), stone.clone())
+                .expect("stage failing block");
+            batch_host
+                .flush_batch(&owner, failing)
+                .expect("enqueue failing batch");
+
+            let valid_region = BatchRegion::new(
+                WorldId::new("minecraft:overworld").expect("overworld world id"),
+                valid_pos,
+                valid_pos,
+            )
+            .expect("valid region");
+            let mut valid = batch_host
+                .open_batch(&owner, valid_region, BatchOptions::default())
+                .expect("open valid batch");
+            valid
+                .set_block(valid_pos, stone.clone())
+                .expect("stage valid block");
+            batch_host
+                .flush_batch(&owner, valid)
+                .expect("enqueue valid batch");
+        }
+
+        let expected = host
+            .block_state_id("minecraft:stone")
+            .expect("stone state resolves");
+        assert_ne!(
+            host.block_state_at([4, 64, 4]),
+            expected,
+            "batch must apply only on flush"
+        );
+
+        drive_boot(host, &lifecycle);
+        assert_eq!(host.block_state_at([4, 64, 4]), expected);
+        let state = handle.state();
+        assert_eq!(state.batch_host().failed_batches(), 1);
+        assert_eq!(state.batch_host().pending_batch_count(), 0);
+    });
+}
+
+const VALID_SMOD_MANIFEST: &str = r#"id = "demo_plugin"
+name = "demo-plugin"
+version = "0.1.0"
+api = "0.2"
+side = "server"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+sunrise = "0123456789abcdef0123456789abcdef01234567"
+"#;
+
+fn write_smod_archive(path: &Path, files: &[(&str, &str)]) {
+    let file = std::fs::File::create(path).expect("create smod archive");
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, contents) in files {
+        zip.start_file(name.to_owned(), options)
+            .expect("start zip entry");
+        zip.write_all(contents.as_bytes()).expect("write zip entry");
+    }
+    zip.finish().expect("finish smod archive");
+}
+
+#[test]
+fn smod_archive_validates_extracts_and_refuses_symlinked_parent() {
+    let temp = TempDataDir::new("smod-archive");
+    let files = [
+        ("sunrise-mod.toml", VALID_SMOD_MANIFEST),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo-plugin\"\nversion = \"0.1.0\"\n\n[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n",
+        ),
+        (
+            "Cargo.lock",
+            "[[package]]\nname = \"demo-plugin\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"sunrise-plugin-sdk\"\nversion = \"8.1.2\"\n",
+        ),
+        (
+            "LICENSE",
+            "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files.",
+        ),
+        ("README.md", "# demo-plugin\n"),
+        ("src/lib.rs", "pub fn marker() {}\n"),
+    ];
+    let archive = temp.path().join("demo-plugin.smod");
+    write_smod_archive(&archive, &files);
+
+    let report = validate_smod_archive(&archive);
+    assert!(
+        report.is_valid(),
+        "archive validation failed: {:?}",
+        report.diagnostics()
+    );
+    let manifest = report.manifest.clone().expect("archive manifest");
+    assert_eq!(manifest.id, "demo_plugin");
+    assert_eq!(manifest.name, "demo-plugin");
+
+    let out_dir = temp.path().join("extracted");
+    let extracted = extract_smod_archive(&archive, &out_dir).expect("extract valid smod");
+    assert_eq!(extracted.len(), files.len());
+    for (name, contents) in files {
+        let destination = out_dir.join(name);
+        assert!(
+            extracted.iter().any(|path| path.ends_with(name)),
+            "missing extracted entry {name}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&destination).expect("read extracted file"),
+            contents
+        );
+    }
+    let extracted_report = validate_smod_directory(&out_dir);
+    assert!(
+        extracted_report.is_valid(),
+        "extracted directory validation failed: {:?}",
+        extracted_report.diagnostics()
+    );
+
+    let blocked_out = temp.path().join("blocked");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&blocked_out).expect("create blocked out dir");
+    std::fs::create_dir_all(&outside).expect("create outside dir");
+    std::os::unix::fs::symlink(&outside, blocked_out.join("src")).expect("symlink parent dir");
+    let err = extract_smod_archive(&archive, &blocked_out)
+        .expect_err("symlinked parent directory must be refused");
+    assert!(
+        err.iter()
+            .any(|diagnostic| diagnostic.code == "E_SMOD_SYMLINK"),
+        "diagnostics={err:?}"
+    );
+    assert!(
+        !outside.join("lib.rs").exists(),
+        "symlink escape wrote outside the destination"
+    );
 }

@@ -91,13 +91,18 @@ pub fn on_player_logged_out(
     ctx: &mut ActiveBridgeContext<'_>,
     event: &mut mod_api::PlayerLoggedOutEvent<'_>,
 ) {
+    let player = PlayerId::new(event.player);
     let mut sdk_event = PlayerQuitEvent {
-        player: PlayerId::new(event.player),
+        player,
         quit_message: None,
     };
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let _ = dispatch_event_observe(ctx, &mut sdk_event);
     }));
+    ctx.state.aux.display.cleanup_player(player);
+    ctx.state.aux.effect.cleanup_player(player);
+    ctx.state.aux.hologram.cleanup_player(player);
+    ctx.state.aux.feedback.cleanup_player(player);
 }
 
 pub fn on_player_kicked(
@@ -150,7 +155,13 @@ pub fn on_player_command(
 }
 
 pub fn on_player_move(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::PlayerMoveEvent) {
-    let world = world_id_for("minecraft:overworld");
+    let world = {
+        let host = ctx.host();
+        host.player(event.player)
+            .and_then(|player| player.entity().level(&*host))
+            .map(|level| world_id_for(level.dimension_id()))
+            .unwrap_or_else(|| world_id_for("minecraft:overworld"))
+    };
     let mut sdk_event = PlayerMoveEvent {
         player: PlayerId::new(event.player),
         from: Location::new(
@@ -198,10 +209,25 @@ pub fn on_player_respawned(
     ctx: &mut ActiveBridgeContext<'_>,
     event: &mut mod_api::PlayerRespawnedEvent<'_>,
 ) {
-    let world = world_id_for("minecraft:overworld");
+    let (world, pos, rotation) = {
+        let host = ctx.host();
+        match host.player(event.player) {
+            Some(player) => {
+                let entity = player.entity();
+                let world = entity
+                    .level(&*host)
+                    .map(|level| world_id_for(level.dimension_id()))
+                    .unwrap_or_else(|| world_id_for("minecraft:overworld"));
+                let pos = entity.position(&*host).unwrap_or([0.0; 3]);
+                let rotation = entity.rotation(&*host).unwrap_or([0.0; 2]);
+                (world, pos, rotation)
+            }
+            None => (world_id_for("minecraft:overworld"), [0.0; 3], [0.0; 2]),
+        }
+    };
     let mut sdk_event = PlayerRespawnEvent {
         player: PlayerId::new(event.player),
-        respawn_location: Location::at(world, 0.0, 0.0, 0.0),
+        respawn_location: Location::new(world, pos[0], pos[1], pos[2], rotation[0], rotation[1]),
         is_bed_spawn: false,
         is_anchor_spawn: false,
     };

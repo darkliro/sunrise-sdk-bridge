@@ -1,16 +1,16 @@
 //! Scheduler seams: base test scheduler ticking and the Folia bridge scheduler.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use sunrise_plugin_sdk::entity::EntityId;
 use sunrise_plugin_sdk::error::{ScheduleError, SdkError, SdkResult};
 use sunrise_plugin_sdk::folia::{
     AsyncOnceTask, AsyncRepeatingTask, AsyncScheduler, EntityScheduler, FoliaOwner,
-    FoliaSchedulerHandle, FoliaTaskHandle, FoliaTaskId, GlobalRegionScheduler, MAX_PENDING_TASKS,
-    OnceTask, RegionScheduler, RepeatingTask,
+    FoliaSchedulerHandle, FoliaTaskHandle, FoliaTaskId, FoliaTaskTarget, GlobalRegionScheduler,
+    MAX_PENDING_TASKS, OnceTask, PendingFoliaTask, RegionScheduler, RepeatingTask,
 };
 use sunrise_plugin_sdk::identity::WorldId;
 use sunrise_plugin_sdk::plugin::owner_generation_ceiling;
@@ -72,7 +72,14 @@ struct PendingRetiredTask {
 }
 
 const MAX_ASYNC_CALLBACKS_PER_TICK: usize = 32;
+const MAX_RETIRED_ENTITIES: usize = 10_000;
 const MILLIS_PER_TICK: u128 = 50;
+
+#[derive(Default)]
+struct InFlightTasks {
+    owners: BTreeMap<FoliaTaskId, String>,
+    cancelled: BTreeSet<FoliaTaskId>,
+}
 
 /// Bridge implementation of the four Folia scheduler traits over a logical tick clock.
 pub struct BridgeFoliaScheduler {
@@ -82,9 +89,12 @@ pub struct BridgeFoliaScheduler {
     handle: OnceLock<FoliaSchedulerHandle>,
     tasks: BTreeMap<FoliaTaskId, ScheduledTask>,
     async_tasks: BTreeMap<FoliaTaskId, AsyncTask>,
+    async_cursor: FoliaTaskId,
     pending_retired: Vec<PendingRetiredTask>,
     retired_entities: BTreeSet<EntityId>,
-    revoked_before: BTreeMap<String, u64>,
+    retired_order: VecDeque<EntityId>,
+    revoked_before: Arc<Mutex<BTreeMap<String, u64>>>,
+    in_flight: Arc<Mutex<InFlightTasks>>,
 }
 
 pub type BridgeScheduler = BridgeFoliaScheduler;
@@ -95,8 +105,150 @@ impl Default for BridgeFoliaScheduler {
     }
 }
 
+fn lock_revoked(revoked: &Mutex<BTreeMap<String, u64>>) -> MutexGuard<'_, BTreeMap<String, u64>> {
+    match revoked.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn lock_in_flight(in_flight: &Mutex<InFlightTasks>) -> MutexGuard<'_, InFlightTasks> {
+    match in_flight.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn generation_valid_with(revoked: &Mutex<BTreeMap<String, u64>>, owner: &FoliaOwner) -> bool {
+    lock_revoked(revoked)
+        .get(owner.plugin_name())
+        .is_none_or(|cutoff| owner.generation() > *cutoff)
+}
+
+fn in_flight_cancelled(in_flight: &Mutex<InFlightTasks>, id: FoliaTaskId) -> bool {
+    lock_in_flight(in_flight).cancelled.contains(&id)
+}
+
+pub struct DueOutcome {
+    tick_reschedule: Vec<(FoliaTaskId, ScheduledTask)>,
+    async_reschedule: Vec<(FoliaTaskId, AsyncTask)>,
+    ran: usize,
+}
+
+pub struct DueTasks {
+    handle: Option<FoliaSchedulerHandle>,
+    retired: Vec<PendingRetiredTask>,
+    tick_tasks: Vec<(FoliaTaskId, ScheduledTask)>,
+    async_tasks: Vec<(FoliaTaskId, AsyncTask)>,
+    submitted: Vec<PendingFoliaTask>,
+    revoked_before: Arc<Mutex<BTreeMap<String, u64>>>,
+    in_flight: Arc<Mutex<InFlightTasks>>,
+}
+
+impl DueTasks {
+    pub fn run(self, ctx: &mut dyn ServerContext) -> DueOutcome {
+        let DueTasks {
+            handle,
+            retired,
+            tick_tasks,
+            async_tasks,
+            submitted,
+            revoked_before,
+            in_flight,
+        } = self;
+        let mut outcome = DueOutcome {
+            tick_reschedule: Vec::new(),
+            async_reschedule: Vec::new(),
+            ran: 0,
+        };
+
+        for entry in retired {
+            if !generation_valid_with(&revoked_before, &entry.owner) {
+                continue;
+            }
+            let _ = catch_unwind(AssertUnwindSafe(|| (entry.task)(ctx)));
+            outcome.ran += 1;
+        }
+
+        for (id, task) in tick_tasks {
+            if in_flight_cancelled(&in_flight, id) {
+                continue;
+            }
+            let ScheduledTask {
+                owner,
+                target,
+                next_run_tick,
+                period,
+                callback,
+            } = task;
+            if !generation_valid_with(&revoked_before, &owner) {
+                continue;
+            }
+            match callback {
+                TaskCallback::Once(cb) => {
+                    let _ = catch_unwind(AssertUnwindSafe(|| cb(ctx)));
+                    outcome.ran += 1;
+                }
+                TaskCallback::Repeating(mut cb) => {
+                    let mut task_handle = FoliaTaskHandle::new(id);
+                    let panicked =
+                        catch_unwind(AssertUnwindSafe(|| cb(ctx, &mut task_handle))).is_err();
+                    outcome.ran += 1;
+                    if panicked
+                        || task_handle.is_cancelled()
+                        || in_flight_cancelled(&in_flight, id)
+                        || !generation_valid_with(&revoked_before, &owner)
+                    {
+                        continue;
+                    }
+                    if let Some(period) = period {
+                        outcome.tick_reschedule.push((
+                            id,
+                            ScheduledTask {
+                                owner,
+                                target,
+                                next_run_tick: next_run_tick.saturating_add(period),
+                                period: Some(period),
+                                callback: TaskCallback::Repeating(cb),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        let (async_ran, async_reschedule) = match handle.as_ref() {
+            Some(handle) if !async_tasks.is_empty() => {
+                run_async_tasks(async_tasks, handle, &revoked_before, &in_flight)
+            }
+            _ => (0, Vec::new()),
+        };
+        outcome.ran += async_ran;
+        outcome.async_reschedule = async_reschedule;
+
+        for task in submitted {
+            let id = task.id();
+            if in_flight_cancelled(&in_flight, id) {
+                continue;
+            }
+            if let (Some(plugin), Some(generation)) = (task.owner(), task.generation()) {
+                let revoked = lock_revoked(&revoked_before)
+                    .get(plugin)
+                    .is_some_and(|cutoff| generation <= *cutoff);
+                if revoked {
+                    continue;
+                }
+            }
+            let _ = catch_unwind(AssertUnwindSafe(|| task.run(ctx)));
+            outcome.ran += 1;
+        }
+
+        outcome
+    }
+}
+
 impl BridgeFoliaScheduler {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             next_id: 1,
             current_tick: 0,
@@ -104,9 +256,12 @@ impl BridgeFoliaScheduler {
             handle: OnceLock::new(),
             tasks: BTreeMap::new(),
             async_tasks: BTreeMap::new(),
+            async_cursor: FoliaTaskId(0),
             pending_retired: Vec::new(),
             retired_entities: BTreeSet::new(),
-            revoked_before: BTreeMap::new(),
+            retired_order: VecDeque::new(),
+            revoked_before: Arc::new(Mutex::new(BTreeMap::new())),
+            in_flight: Arc::new(Mutex::new(InFlightTasks::default())),
         }
     }
 
@@ -141,8 +296,8 @@ impl BridgeFoliaScheduler {
 
     /// Host-only teardown: revokes every owner generation for `plugin_id` and drops all its work.
     pub fn cancel_plugin(&mut self, plugin_id: &str) -> usize {
-        self.revoked_before
-            .insert(plugin_id.to_owned(), owner_generation_ceiling());
+        lock_revoked(&self.revoked_before).insert(plugin_id.to_owned(), owner_generation_ceiling());
+        let mut removed = 0;
         let task_ids: Vec<FoliaTaskId> = self
             .tasks
             .iter()
@@ -153,7 +308,6 @@ impl BridgeFoliaScheduler {
             .iter()
             .filter_map(|(&id, task)| (task.owner.plugin_name() == plugin_id).then_some(id))
             .collect();
-        let mut removed = 0;
         for id in task_ids {
             if self.tasks.remove(&id).is_some() {
                 removed += 1;
@@ -168,12 +322,39 @@ impl BridgeFoliaScheduler {
         self.pending_retired
             .retain(|entry| entry.owner.plugin_name() != plugin_id);
         removed += before - self.pending_retired.len();
+        {
+            let mut in_flight = lock_in_flight(&self.in_flight);
+            let matching: Vec<FoliaTaskId> = in_flight
+                .owners
+                .iter()
+                .filter_map(|(&id, owner)| (owner == plugin_id).then_some(id))
+                .collect();
+            for id in matching {
+                in_flight.cancelled.insert(id);
+                removed += 1;
+            }
+        }
+        if let Some(handle) = self.handle.get() {
+            removed += handle.cancel_plugin(plugin_id);
+        }
         removed
+    }
+
+    fn mark_retired(&mut self, entity: EntityId) {
+        if !self.retired_entities.insert(entity) {
+            return;
+        }
+        self.retired_order.push_back(entity);
+        while self.retired_order.len() > MAX_RETIRED_ENTITIES {
+            if let Some(evicted) = self.retired_order.pop_front() {
+                self.retired_entities.remove(&evicted);
+            }
+        }
     }
 
     /// Marks an entity retired and moves its scheduled tasks' retired callbacks to the queue.
     pub fn retire_entity(&mut self, entity: EntityId) -> usize {
-        self.retired_entities.insert(entity);
+        self.mark_retired(entity);
         let entity_ids: Vec<FoliaTaskId> = self
             .tasks
             .iter()
@@ -211,92 +392,185 @@ impl BridgeFoliaScheduler {
         count
     }
 
-    /// Advances to `current_tick` (never backwards) and runs due work deterministically.
-    pub fn tick(&mut self, current_tick: u64, ctx: &mut dyn ServerContext) -> usize {
+    /// Extracts due work so callbacks can run while this scheduler stays live in the context.
+    pub fn take_due_tasks(&mut self, current_tick: u64) -> DueTasks {
         self.current_tick = self.current_tick.max(current_tick);
         let now = self.current_tick;
         self.phase = TickPhase::TickStart;
-        let mut ran = 0;
 
         let retired = std::mem::take(&mut self.pending_retired);
-        for entry in retired {
-            if !self.generation_valid(&entry.owner) {
-                continue;
+
+        let mut tick_tasks = Vec::new();
+        if self.tasks.values().any(|task| task.next_run_tick <= now) {
+            let due_ids: Vec<FoliaTaskId> = self
+                .tasks
+                .iter()
+                .filter_map(|(&id, task)| (task.next_run_tick <= now).then_some(id))
+                .collect();
+            tick_tasks.reserve(due_ids.len());
+            for id in due_ids {
+                let Some(task) = self.tasks.remove(&id) else {
+                    continue;
+                };
+                if !self.generation_valid(&task.owner) {
+                    continue;
+                }
+                if self.target_is_retired(&task.target) {
+                    if let TaskTarget::Entity {
+                        retired: Some(cb), ..
+                    } = task.target
+                    {
+                        self.pending_retired.push(PendingRetiredTask {
+                            owner: task.owner,
+                            task: cb,
+                        });
+                    }
+                    continue;
+                }
+                tick_tasks.push((id, task));
             }
-            let _ = catch_unwind(AssertUnwindSafe(|| (entry.task)(ctx)));
-            ran += 1;
         }
 
-        let due_ids: Vec<FoliaTaskId> = self
-            .tasks
-            .iter()
-            .filter_map(|(&id, task)| (task.next_run_tick <= now).then_some(id))
+        let async_tasks = self.take_due_async(now);
+
+        let submitted = match self.handle.get() {
+            Some(handle) => handle.drain(),
+            None => Vec::new(),
+        };
+        let submitted: Vec<PendingFoliaTask> = submitted
+            .into_iter()
+            .filter(|task| {
+                if let (Some(plugin), Some(generation)) = (task.owner(), task.generation()) {
+                    let revoked = lock_revoked(&self.revoked_before)
+                        .get(plugin)
+                        .is_some_and(|cutoff| generation <= *cutoff);
+                    if revoked {
+                        return false;
+                    }
+                }
+                match task.target() {
+                    FoliaTaskTarget::Entity(entity) => !self.retired_entities.contains(entity),
+                    _ => true,
+                }
+            })
             .collect();
-        for id in due_ids {
-            let Some(task) = self.tasks.remove(&id) else {
-                continue;
-            };
-            if !self.generation_valid(&task.owner) {
+
+        if !tick_tasks.is_empty() || !async_tasks.is_empty() || !submitted.is_empty() {
+            let mut in_flight = lock_in_flight(&self.in_flight);
+            for (id, task) in &tick_tasks {
+                in_flight
+                    .owners
+                    .insert(*id, task.owner.plugin_name().to_owned());
+            }
+            for (id, task) in &async_tasks {
+                in_flight
+                    .owners
+                    .insert(*id, task.owner.plugin_name().to_owned());
+            }
+            for task in &submitted {
+                if let Some(owner) = task.owner() {
+                    in_flight.owners.insert(task.id(), owner.to_owned());
+                }
+            }
+        }
+
+        DueTasks {
+            handle: (!async_tasks.is_empty()).then(|| self.folia_handle()),
+            retired,
+            tick_tasks,
+            async_tasks,
+            submitted,
+            revoked_before: Arc::clone(&self.revoked_before),
+            in_flight: Arc::clone(&self.in_flight),
+        }
+    }
+
+    pub fn finish_due(&mut self, outcome: DueOutcome) -> usize {
+        let cancelled = {
+            let in_flight = lock_in_flight(&self.in_flight);
+            in_flight.cancelled.clone()
+        };
+        for (id, task) in outcome.tick_reschedule {
+            if cancelled.contains(&id) || !self.generation_valid(&task.owner) {
                 continue;
             }
-            let ScheduledTask {
-                owner,
-                target,
-                period,
-                callback,
-                ..
-            } = task;
-            if self.target_is_retired(&target) {
+            if self.target_is_retired(&task.target) {
                 if let TaskTarget::Entity {
                     retired: Some(cb), ..
-                } = target
+                } = task.target
                 {
-                    self.pending_retired
-                        .push(PendingRetiredTask { owner, task: cb });
+                    self.pending_retired.push(PendingRetiredTask {
+                        owner: task.owner,
+                        task: cb,
+                    });
                 }
                 continue;
             }
-            match callback {
-                TaskCallback::Once(cb) => {
-                    let _ = catch_unwind(AssertUnwindSafe(|| cb(ctx)));
-                    ran += 1;
+            self.tasks.insert(id, task);
+        }
+        for (id, task) in outcome.async_reschedule {
+            if cancelled.contains(&id) || !self.generation_valid(&task.owner) {
+                continue;
+            }
+            self.async_tasks.insert(id, task);
+        }
+        {
+            let mut in_flight = lock_in_flight(&self.in_flight);
+            in_flight.owners.clear();
+            in_flight.cancelled.clear();
+        }
+        self.phase = TickPhase::TickEnd;
+        outcome.ran
+    }
+
+    fn take_due_async(&mut self, now: u64) -> Vec<(FoliaTaskId, AsyncTask)> {
+        if self
+            .async_tasks
+            .values()
+            .all(|task| task.next_run_tick > now)
+        {
+            return Vec::new();
+        }
+        let cursor = self.async_cursor.0;
+        let mut ids = Vec::new();
+        for (&id, task) in self
+            .async_tasks
+            .range(FoliaTaskId(cursor.saturating_add(1))..)
+        {
+            if task.next_run_tick <= now {
+                ids.push(id);
+                if ids.len() == MAX_ASYNC_CALLBACKS_PER_TICK {
+                    break;
                 }
-                TaskCallback::Repeating(mut cb) => {
-                    let mut handle = FoliaTaskHandle::new(id);
-                    let panicked = catch_unwind(AssertUnwindSafe(|| cb(ctx, &mut handle))).is_err();
-                    ran += 1;
-                    if panicked || handle.is_cancelled() || !self.generation_valid(&owner) {
-                        continue;
-                    }
-                    if self.target_is_retired(&target) {
-                        if let TaskTarget::Entity {
-                            retired: Some(cb), ..
-                        } = target
-                        {
-                            self.pending_retired
-                                .push(PendingRetiredTask { owner, task: cb });
-                        }
-                        continue;
-                    }
-                    if let Some(period) = period {
-                        self.tasks.insert(
-                            id,
-                            ScheduledTask {
-                                owner,
-                                target,
-                                next_run_tick: now.saturating_add(period),
-                                period: Some(period),
-                                callback: TaskCallback::Repeating(cb),
-                            },
-                        );
+            }
+        }
+        if ids.len() < MAX_ASYNC_CALLBACKS_PER_TICK {
+            for (&id, task) in self.async_tasks.range(..=FoliaTaskId(cursor)) {
+                if task.next_run_tick <= now {
+                    ids.push(id);
+                    if ids.len() == MAX_ASYNC_CALLBACKS_PER_TICK {
+                        break;
                     }
                 }
             }
         }
+        if let Some(&last) = ids.last() {
+            self.async_cursor = last;
+        }
+        let mut tasks = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(task) = self.async_tasks.remove(&id) {
+                tasks.push((id, task));
+            }
+        }
+        tasks
+    }
 
-        ran += self.run_async_due(now);
-        self.phase = TickPhase::TickEnd;
-        ran
+    /// Advances to `current_tick` (never backwards) and runs due work deterministically.
+    pub fn tick(&mut self, current_tick: u64, ctx: &mut dyn ServerContext) -> usize {
+        let due = self.take_due_tasks(current_tick);
+        let outcome = due.run(ctx);
+        self.finish_due(outcome)
     }
 
     pub fn tick_with(&mut self, ctx: &mut dyn ServerContext) -> usize {
@@ -317,63 +591,39 @@ impl BridgeFoliaScheduler {
         self.current_tick = self.current_tick.max(current_tick);
         let now = self.current_tick;
         self.phase = TickPhase::TickStart;
-        let ran = self.run_async_due(now);
-        self.phase = TickPhase::TickEnd;
-        ran
-    }
-
-    fn run_async_due(&mut self, now: u64) -> usize {
-        let due_ids: Vec<FoliaTaskId> = self
-            .async_tasks
-            .iter()
-            .filter_map(|(&id, task)| (task.next_run_tick <= now).then_some(id))
-            .take(MAX_ASYNC_CALLBACKS_PER_TICK)
-            .collect();
-        if due_ids.is_empty() {
+        let tasks = self.take_due_async(now);
+        if tasks.is_empty() {
+            self.phase = TickPhase::TickEnd;
             return 0;
         }
-        let handle = self.folia_handle();
-        let mut ran = 0;
-        for id in due_ids {
-            let Some(task) = self.async_tasks.remove(&id) else {
-                continue;
-            };
-            if !self.generation_valid(&task.owner) {
-                continue;
-            }
-            let AsyncTask {
-                owner,
-                period_ticks,
-                callback,
-                ..
-            } = task;
-            match callback {
-                AsyncCallback::Once(cb) => {
-                    let _ = catch_unwind(AssertUnwindSafe(|| cb(&handle)));
-                    ran += 1;
-                }
-                AsyncCallback::Repeating(mut cb) => {
-                    let mut task_handle = FoliaTaskHandle::new(id);
-                    let panicked =
-                        catch_unwind(AssertUnwindSafe(|| cb(&mut task_handle, &handle))).is_err();
-                    ran += 1;
-                    if panicked || task_handle.is_cancelled() || !self.generation_valid(&owner) {
-                        continue;
-                    }
-                    if let Some(period) = period_ticks {
-                        self.async_tasks.insert(
-                            id,
-                            AsyncTask {
-                                owner,
-                                next_run_tick: now.saturating_add(period),
-                                period_ticks: Some(period),
-                                callback: AsyncCallback::Repeating(cb),
-                            },
-                        );
-                    }
-                }
+        {
+            let mut in_flight = lock_in_flight(&self.in_flight);
+            for (id, task) in &tasks {
+                in_flight
+                    .owners
+                    .insert(*id, task.owner.plugin_name().to_owned());
             }
         }
+        let handle = self.folia_handle();
+        let revoked_before = Arc::clone(&self.revoked_before);
+        let in_flight = Arc::clone(&self.in_flight);
+        let (ran, reschedule) = run_async_tasks(tasks, &handle, &revoked_before, &in_flight);
+        let cancelled = {
+            let in_flight = lock_in_flight(&self.in_flight);
+            in_flight.cancelled.clone()
+        };
+        for (id, task) in reschedule {
+            if cancelled.contains(&id) || !self.generation_valid(&task.owner) {
+                continue;
+            }
+            self.async_tasks.insert(id, task);
+        }
+        {
+            let mut in_flight = lock_in_flight(&self.in_flight);
+            in_flight.owners.clear();
+            in_flight.cancelled.clear();
+        }
+        self.phase = TickPhase::TickEnd;
         ran
     }
 
@@ -384,9 +634,7 @@ impl BridgeFoliaScheduler {
     }
 
     fn generation_valid(&self, owner: &FoliaOwner) -> bool {
-        self.revoked_before
-            .get(owner.plugin_name())
-            .is_none_or(|cutoff| owner.generation() > *cutoff)
+        generation_valid_with(&self.revoked_before, owner)
     }
 
     fn ensure_owner(&self, owner: &FoliaOwner) -> SdkResult<()> {
@@ -443,7 +691,6 @@ impl BridgeFoliaScheduler {
         callback: TaskCallback,
     ) -> SdkResult<FoliaTaskId> {
         self.ensure_capacity(owner.plugin_name())?;
-        let id = self.alloc_id();
         match target {
             TaskTarget::Entity { entity, retired } if self.retired_entities.contains(&entity) => {
                 if let Some(cb) = retired {
@@ -452,8 +699,10 @@ impl BridgeFoliaScheduler {
                         task: cb,
                     });
                 }
+                Ok(FoliaTaskId(0))
             }
             target => {
+                let id = self.alloc_id();
                 self.tasks.insert(
                     id,
                     ScheduledTask {
@@ -464,9 +713,9 @@ impl BridgeFoliaScheduler {
                         callback,
                     },
                 );
+                Ok(id)
             }
         }
-        Ok(id)
     }
 
     fn schedule_async_task(
@@ -509,8 +758,71 @@ impl BridgeFoliaScheduler {
             self.async_tasks.remove(&id);
             return Ok(());
         }
-        Err(SdkError::TaskNotFound(id.0))
+        let mut in_flight = lock_in_flight(&self.in_flight);
+        match in_flight.owners.get(&id) {
+            Some(task_plugin) if task_plugin == plugin => {
+                in_flight.cancelled.insert(id);
+                Ok(())
+            }
+            _ => Err(SdkError::TaskNotFound(id.0)),
+        }
     }
+}
+
+fn run_async_tasks(
+    tasks: Vec<(FoliaTaskId, AsyncTask)>,
+    handle: &FoliaSchedulerHandle,
+    revoked_before: &Mutex<BTreeMap<String, u64>>,
+    in_flight: &Mutex<InFlightTasks>,
+) -> (usize, Vec<(FoliaTaskId, AsyncTask)>) {
+    let mut reschedule = Vec::new();
+    let mut ran = 0;
+    for (id, task) in tasks {
+        if in_flight_cancelled(in_flight, id) {
+            continue;
+        }
+        let AsyncTask {
+            owner,
+            next_run_tick,
+            period_ticks,
+            callback,
+        } = task;
+        if !generation_valid_with(revoked_before, &owner) {
+            continue;
+        }
+        let owned_handle = handle.owned_by(owner.plugin_name(), owner.generation());
+        match callback {
+            AsyncCallback::Once(cb) => {
+                let _ = catch_unwind(AssertUnwindSafe(|| cb(&owned_handle)));
+                ran += 1;
+            }
+            AsyncCallback::Repeating(mut cb) => {
+                let mut task_handle = FoliaTaskHandle::new(id);
+                let panicked =
+                    catch_unwind(AssertUnwindSafe(|| cb(&mut task_handle, &owned_handle))).is_err();
+                ran += 1;
+                if panicked
+                    || task_handle.is_cancelled()
+                    || in_flight_cancelled(in_flight, id)
+                    || !generation_valid_with(revoked_before, &owner)
+                {
+                    continue;
+                }
+                if let Some(period) = period_ticks {
+                    reschedule.push((
+                        id,
+                        AsyncTask {
+                            owner,
+                            next_run_tick: next_run_tick.saturating_add(period),
+                            period_ticks: Some(period),
+                            callback: AsyncCallback::Repeating(cb),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    (ran, reschedule)
 }
 
 fn validate_tick_delay(delay: u64) -> SdkResult<()> {

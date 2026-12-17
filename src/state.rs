@@ -41,6 +41,28 @@ pub struct BridgeState {
     pub(crate) aux: AuxState,
 }
 
+impl BridgeState {
+    pub fn permissions_mut(&mut self) -> &mut BridgePermissionProvider {
+        &mut self.aux.permissions
+    }
+
+    pub fn feedback_sink(&self) -> &BridgeFeedbackSink {
+        &self.aux.feedback
+    }
+
+    pub fn feedback_sink_mut(&mut self) -> &mut BridgeFeedbackSink {
+        &mut self.aux.feedback
+    }
+
+    pub fn batch_host(&self) -> &BridgeBatchHost {
+        &self.aux.batch
+    }
+
+    pub fn batch_host_mut(&mut self) -> &mut BridgeBatchHost {
+        &mut self.aux.batch
+    }
+}
+
 impl Default for BridgeState {
     fn default() -> Self {
         Self {

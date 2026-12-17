@@ -110,14 +110,27 @@ fn dispatch_observe<E: 'static>(ctx: &mut ActiveBridgeContext<'_>, event: &mut E
 }
 
 pub fn on_break_block(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::BreakBlockEvent<'_>) {
-    let world = world_id_for("minecraft:overworld");
+    let (player, world) = {
+        let host = ctx.host();
+        match host.players().acting_player() {
+            Some(actor) => {
+                let world = actor
+                    .entity()
+                    .level(&*host)
+                    .map(|level| world_id_for(level.dimension_id()))
+                    .unwrap_or_else(|| world_id_for("minecraft:overworld"));
+                (PlayerId::new(actor.uuid()), world)
+            }
+            None => (PlayerId::new(0), world_id_for("minecraft:overworld")),
+        }
+    };
     let block = mod_block_state_to_sdk(ctx.host(), event.state);
     let initial_exp = *event.exp_to_drop;
     let mut sdk_event = BlockBreakEvent {
         pos: block_pos_from_array(event.pos),
         world,
         block,
-        player: PlayerId::new(0),
+        player,
         drop_items: true,
         exp_to_drop: initial_exp.unwrap_or(0),
         cancelled: event.cancelled,

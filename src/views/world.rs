@@ -16,7 +16,7 @@ use sunrise_plugin_sdk::environment::{
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
 use sunrise_plugin_sdk::inventory::{Inventory, InventoryKind};
-use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
+use sunrise_plugin_sdk::item::ItemStack;
 use sunrise_plugin_sdk::pdc::{NamespacedKey, PdcValue, PersistentDataContainer};
 use sunrise_plugin_sdk::spatial::{BlockPos, ChunkPos, Location, Vec3};
 use sunrise_plugin_sdk::world::{
@@ -24,6 +24,7 @@ use sunrise_plugin_sdk::world::{
 };
 use sunrise_plugin_sdk::world_services::BoundingBox;
 
+use super::entity::mod_stack_view_to_sdk;
 use super::{
     EntityView, mod_block_state_to_sdk, mod_rule_to_sdk, parse_block_state, sdk_block_state_to_mod,
     sdk_rule_to_mod,
@@ -478,7 +479,10 @@ impl World for WorldView<'_> {
     }
 
     fn with_entity(&mut self, id: EntityId, f: &mut dyn FnMut(&mut dyn Entity)) -> bool {
-        let Some(entity) = self.host.entity(id.as_u64().min(u32::MAX as u64) as u32) else {
+        let Ok(raw) = u32::try_from(id.as_u64()) else {
+            return false;
+        };
+        let Some(entity) = self.host.entity(raw) else {
             return false;
         };
         let mut view = EntityView::new(&mut *self.host, entity);
@@ -500,7 +504,10 @@ impl World for WorldView<'_> {
         id: EntityId,
         f: &mut dyn FnMut(&mut dyn LivingEntity),
     ) -> bool {
-        let Some(entity) = self.host.entity(id.as_u64().min(u32::MAX as u64) as u32) else {
+        let Ok(raw) = u32::try_from(id.as_u64()) else {
+            return false;
+        };
+        let Some(entity) = self.host.entity(raw) else {
             return false;
         };
         let mut view = EntityView::new(&mut *self.host, entity);
@@ -509,98 +516,106 @@ impl World for WorldView<'_> {
     }
 
     fn remove_entity(&mut self, id: EntityId) -> bool {
-        let Some(entity) = self.host.entity(id.as_u64().min(u32::MAX as u64) as u32) else {
+        let Ok(raw) = u32::try_from(id.as_u64()) else {
+            return false;
+        };
+        let Some(entity) = self.host.entity(raw) else {
             return false;
         };
         entity.remove(&mut *self.host, RemovalReason::Discarded)
     }
 }
 
+pub(crate) fn with_container_at(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: BlockPos,
+    f: &mut dyn FnMut(&mut Inventory),
+) -> bool {
+    let at = BlockSide {
+        level,
+        pos: [pos.x, pos.y, pos.z],
+        side: None,
+    };
+    let Some(size) = mod_api::backend_of(&*host).and_then(|backend| backend.container_size(at))
+    else {
+        return false;
+    };
+    let mut inventory = Inventory::new(inventory_kind_for_size(size));
+    let slot_count = size.min(inventory.size());
+    if let Some(backend) = mod_api::backend_of(&*host) {
+        for slot in 0..slot_count {
+            let mut loaded = None;
+            backend.lend_container_stack(at, slot, &mut |view| {
+                loaded = mod_stack_view_to_sdk(&*host, &view);
+            });
+            let _ = inventory.set(slot, loaded);
+        }
+    }
+
+    let before = inventory.get_contents();
+    f(&mut inventory);
+    let after = inventory.get_contents();
+    if before == after {
+        return true;
+    }
+
+    let mut writes: Vec<Option<Option<ModItemStack>>> = Vec::with_capacity(slot_count);
+    for slot in 0..slot_count {
+        if before[slot] == after[slot] {
+            writes.push(None);
+        } else if let Some(stack) = &after[slot] {
+            match sdk_stack_to_mod(&*host, stack) {
+                Ok(native) => writes.push(Some(Some(native))),
+                Err(_) => writes.push(None),
+            }
+        } else {
+            writes.push(Some(None));
+        }
+    }
+
+    host.transaction::<(), SdkError>(|host, tx| {
+        let Some(backend) = mod_api::backend_mut_of(host) else {
+            return Err(SdkError::Unsupported(
+                "container backend is unavailable".to_owned(),
+            ));
+        };
+        for slot in 0..slot_count {
+            let Some(write) = &writes[slot] else {
+                continue;
+            };
+            if let Some(old) = &before[slot] {
+                let extracted = backend
+                    .container_extract(at, slot, u32::from(old.amount), tx)
+                    .ok_or_else(|| {
+                        SdkError::PluginError(format!("container slot {slot} extraction failed"))
+                    })?;
+                if extracted.count() != u32::from(old.amount) {
+                    return Err(SdkError::PluginError(format!(
+                        "container slot {slot} extracted a different amount"
+                    )));
+                }
+            }
+            if let Some(stack) = write {
+                let resource = ItemResource::of(stack);
+                let rest = backend
+                    .container_insert(at, slot, &resource, stack.count(), tx)
+                    .map_err(|error| stack_write_error("container insert", error))?;
+                if rest.is_some() {
+                    return Err(SdkError::PluginError(format!(
+                        "container slot {slot} insert did not fit"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    })
+    .is_ok()
+}
+
 impl ContainerWorld for WorldView<'_> {
     fn with_container(&mut self, pos: BlockPos, f: &mut dyn FnMut(&mut Inventory)) -> bool {
-        let at = BlockSide {
-            level: self.level,
-            pos: [pos.x, pos.y, pos.z],
-            side: None,
-        };
-        let Some(size) =
-            mod_api::backend_of(&*self.host).and_then(|backend| backend.container_size(at))
-        else {
-            return false;
-        };
-        let mut inventory = Inventory::new(inventory_kind_for_size(size));
-        let slot_count = size.min(inventory.size());
-        if let Some(backend) = mod_api::backend_of(&*self.host) {
-            for slot in 0..slot_count {
-                let mut loaded = None;
-                backend.lend_container_stack(at, slot, &mut |view| {
-                    let Some(name) = backend.item_key_id(view.item()) else {
-                        return;
-                    };
-                    let Ok(material) = MaterialId::parse(name) else {
-                        return;
-                    };
-                    let amount = view.count().min(u32::from(u8::MAX)) as u8;
-                    let Ok(stack) = ItemStack::new(material, amount) else {
-                        return;
-                    };
-                    loaded = Some(if view.damage() > 0 {
-                        stack.with_damage(view.damage())
-                    } else {
-                        stack
-                    });
-                });
-                let _ = inventory.set(slot, loaded);
-            }
-        }
-
-        let before = inventory.get_contents();
-        f(&mut inventory);
-        let after = inventory.get_contents();
-        if before == after {
-            return true;
-        }
-
-        let mut changed = Vec::with_capacity(slot_count);
-        let mut native_new = Vec::with_capacity(slot_count);
-        for slot in 0..slot_count {
-            let is_changed = before[slot] != after[slot];
-            changed.push(is_changed);
-            let native = if is_changed {
-                after[slot].as_ref().and_then(|stack| {
-                    let identifier = Identifier::parse(&stack.material.to_string()).ok()?;
-                    let key = self.host.item_key(&identifier)?;
-                    let mut native = ModItemStack::new(key, u32::from(stack.amount))?;
-                    if let Some(damage) = stack.components.damage {
-                        native.set_damage(damage);
-                    }
-                    Some(native)
-                })
-            } else {
-                None
-            };
-            native_new.push(native);
-        }
-
-        let _ = self.host.transaction::<(), ()>(|host, tx| {
-            let Some(backend) = mod_api::backend_mut_of(host) else {
-                return Ok(());
-            };
-            for slot in 0..slot_count {
-                if !changed[slot] {
-                    continue;
-                }
-                if let Some(old) = &before[slot] {
-                    let _ = backend.container_extract(at, slot, u32::from(old.amount), tx);
-                }
-                if let Some(stack) = &native_new[slot] {
-                    let resource = ItemResource::of(stack);
-                    let _ = backend.container_insert(at, slot, &resource, stack.count(), tx);
-                }
-            }
-            Ok(())
-        });
-        true
+        with_container_at(&mut *self.host, self.level, pos, f)
     }
 }
 

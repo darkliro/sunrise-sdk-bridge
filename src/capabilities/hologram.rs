@@ -6,7 +6,7 @@ use mod_api::ServerHost;
 use sunrise_plugin_sdk::capabilities::HostTeardownToken;
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::display::PacketBudget;
-use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::hologram::{
     Billboard, HologramEngine, HologramHost, HologramOwner, HologramPacket, TextDisplayHandle,
     TextDisplaySnapshot,
@@ -17,6 +17,7 @@ use sunrise_plugin_sdk::spatial::{ChunkPos, Location};
 pub struct BridgeHologramHost {
     engine: HologramEngine,
     spawned: BTreeMap<TextDisplayHandle, mod_api::EntityRef>,
+    pending_native_removals: Vec<mod_api::EntityRef>,
 }
 
 impl Default for BridgeHologramHost {
@@ -30,6 +31,7 @@ impl BridgeHologramHost {
         Self {
             engine: HologramEngine::new(),
             spawned: BTreeMap::new(),
+            pending_native_removals: Vec::new(),
         }
     }
 
@@ -37,6 +39,7 @@ impl BridgeHologramHost {
         Self {
             engine: HologramEngine::with_budget(budget),
             spawned: BTreeMap::new(),
+            pending_native_removals: Vec::new(),
         }
     }
 
@@ -66,7 +69,31 @@ impl BridgeHologramHost {
 
     /// Removes every hologram owned by `plugin` and revokes its generation.
     pub fn cleanup_plugin(&mut self, plugin: &str) -> usize {
-        self.engine.cleanup_plugin_direct(plugin)
+        let handles: Vec<TextDisplayHandle> = self
+            .spawned
+            .keys()
+            .copied()
+            .filter(|handle| self.engine.text_display_owner(*handle) == Some(plugin))
+            .collect();
+        let removed = self.engine.cleanup_plugin_direct(plugin);
+        for handle in handles {
+            if let Some(entity) = self.spawned.remove(&handle) {
+                self.pending_native_removals.push(entity);
+            }
+        }
+        removed
+    }
+
+    pub fn set_player_visibility(
+        &mut self,
+        handle: TextDisplayHandle,
+        player: PlayerId,
+        visible: bool,
+    ) -> SdkResult<()> {
+        let _ = (handle, player, visible);
+        Err(SdkError::Unsupported(
+            "per-player hologram visibility is not supported by this host".to_owned(),
+        ))
     }
 
     pub fn cleanup_player(&mut self, player: PlayerId) -> usize {
@@ -79,6 +106,9 @@ impl BridgeHologramHost {
 
     /// Dispatches ready hologram packets to the native server.
     pub fn flush_to(&mut self, host: &mut dyn ServerHost) -> usize {
+        for entity in self.pending_native_removals.drain(..) {
+            let _ = entity.remove(&mut *host, mod_api::RemovalReason::Discarded);
+        }
         self.engine.flush();
         let packets = self.engine.take_packets();
         let mut applied = 0;
@@ -115,7 +145,13 @@ impl BridgeHologramHost {
                         applied += 1;
                     }
                 }
-                HologramPacket::SetPlayerVisibility { .. } => {}
+                HologramPacket::SetPlayerVisibility {
+                    handle,
+                    player,
+                    visible,
+                } => {
+                    let _ = self.set_player_visibility(handle, player, visible);
+                }
                 _ => {}
             }
         }

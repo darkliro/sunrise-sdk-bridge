@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use mod_api::ServerHost;
 use sunrise_plugin_sdk::capabilities::HostTeardownToken;
 use sunrise_plugin_sdk::error::{ScheduleError, SdkError, SdkResult};
 use sunrise_plugin_sdk::identity::PlayerId;
@@ -59,6 +60,25 @@ impl BridgeNetworkHost {
 
     pub fn take_sent_messages(&mut self) -> Vec<PluginMessage> {
         self.engine.take_sent_messages()
+    }
+
+    /// Forwards queued plugin messages to online players through the native payload API.
+    pub fn flush_to(&mut self, host: &mut dyn ServerHost) -> usize {
+        let messages = self.take_sent_messages();
+        let mut forwarded = 0;
+        for message in messages {
+            if crate::host::feedback::send_plugin_message(
+                host,
+                message.player,
+                &message.channel,
+                &message.data,
+            )
+            .is_ok()
+            {
+                forwarded += 1;
+            }
+        }
+        forwarded
     }
 
     /// Removes every channel owned by `plugin` and revokes its generation.

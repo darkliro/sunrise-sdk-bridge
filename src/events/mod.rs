@@ -19,11 +19,11 @@ pub use entity::{
     on_living_incoming_damage, on_projectile_impact,
 };
 pub use inventory::{
-    on_anvil_update, on_container_opened, on_enchant_item, on_entity_interact,
-    on_entity_interact_specific, on_furnace_smelt, on_inventory_move_item, on_item_crafted,
-    on_left_click_block, on_menu_clicked, on_player_container_close, on_player_container_open,
-    on_player_enchant_item, on_prepare_item_craft, on_prepare_item_enchant, on_right_click_block,
-    on_right_click_item,
+    on_anvil_update, on_container_opened, on_dropped_by_player, on_enchant_item,
+    on_entity_interact, on_entity_interact_specific, on_furnace_smelt, on_inventory_move_item,
+    on_item_crafted, on_left_click_block, on_menu_clicked, on_player_container_close,
+    on_player_container_open, on_player_enchant_item, on_prepare_item_craft,
+    on_prepare_item_enchant, on_right_click_block, on_right_click_item,
 };
 pub use player::{
     on_player_command, on_player_game_mode_changed, on_player_kicked, on_player_logged_in,

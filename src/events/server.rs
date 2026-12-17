@@ -33,32 +33,34 @@ pub fn on_server_tick_phase(ctx: &mut ActiveBridgeContext<'_>, tick_end: bool) {
     }
     crate::host::worlds::set_tick_phase(TickPhase::PostTick);
     ctx.state.scheduler.tick();
-    let mut folia = std::mem::take(&mut ctx.state.aux.folia);
-    folia.tick_with(ctx);
-    ctx.state.aux.folia = folia;
 
-    let mut batch = std::mem::take(&mut ctx.state.aux.batch);
-    let _ = batch.flush_to(ctx.host());
-    ctx.state.aux.batch = batch;
+    let tick = ctx.state.aux.folia.current_tick().saturating_add(1);
+    let due = ctx.state.aux.folia.take_due_tasks(tick);
+    let out = due.run(ctx);
+    ctx.state.aux.folia.finish_due(out);
 
     ctx.state.aux.effect.tick();
-    let mut effect = std::mem::take(&mut ctx.state.aux.effect);
-    let _ = effect.flush_to(ctx.host());
-    ctx.state.aux.effect = effect;
-
     ctx.state.aux.display.tick();
-    let mut display = std::mem::take(&mut ctx.state.aux.display);
-    let _ = display.flush_to(ctx.host());
-    ctx.state.aux.display = display;
-
     ctx.state.aux.hologram.tick();
-    let mut hologram = std::mem::take(&mut ctx.state.aux.hologram);
-    let _ = hologram.flush_to(ctx.host());
-    ctx.state.aux.hologram = hologram;
+    if ctx.state.aux.chunk_world.pending_job_count() > 0 {
+        let _ = ctx.state.aux.chunk_world.tick_pregen();
+    }
 
-    let mut feedback = std::mem::take(&mut ctx.state.aux.feedback);
-    let _ = feedback.flush_to(ctx.host());
-    ctx.state.aux.feedback = feedback;
+    let Some(host) = ctx.host.as_server_mut() else {
+        return;
+    };
+    let aux = &mut ctx.state.aux;
+    if aux.batch.pending_batch_count() > 0 {
+        let _ = aux.batch.flush_to(host);
+    }
+    let _ = aux.chunk_world.flush_to(host);
+    let _ = aux.effect.flush_to(host);
+    let _ = aux.display.flush_to(host);
+    let _ = aux.hologram.flush_to(host);
+    if !aux.network.sent_messages().is_empty() {
+        let _ = aux.network.flush_to(host);
+    }
+    let _ = aux.feedback.flush_to(host);
 }
 
 pub fn on_server_started(

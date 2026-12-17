@@ -1,15 +1,39 @@
 //! Permission provider seam for the bridge host.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use mod_api::PermissionLevel;
 use sunrise_plugin_sdk::identity::PlayerId;
 use sunrise_plugin_sdk::permission::{MapPermissionProvider, PermissionProvider, Tristate};
 
 #[derive(Clone, Debug)]
+pub(crate) struct NativeLevelsHandle {
+    levels: Arc<Mutex<BTreeMap<PlayerId, PermissionLevel>>>,
+}
+
+impl NativeLevelsHandle {
+    fn new() -> Self {
+        Self {
+            levels: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<PlayerId, PermissionLevel>> {
+        self.levels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn get(&self, player: PlayerId) -> Option<PermissionLevel> {
+        self.lock().get(&player).copied()
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct BridgePermissionProvider {
     overrides: MapPermissionProvider,
-    native_levels: BTreeMap<PlayerId, PermissionLevel>,
+    native_levels: NativeLevelsHandle,
     op_threshold: PermissionLevel,
 }
 
@@ -23,7 +47,7 @@ impl BridgePermissionProvider {
     pub fn new() -> Self {
         Self {
             overrides: MapPermissionProvider::new(),
-            native_levels: BTreeMap::new(),
+            native_levels: NativeLevelsHandle::new(),
             op_threshold: PermissionLevel::Gamemasters,
         }
     }
@@ -58,15 +82,19 @@ impl BridgePermissionProvider {
     }
 
     pub fn sync_native_op_level(&mut self, player: PlayerId, level: PermissionLevel) {
-        self.native_levels.insert(player, level);
+        self.native_levels.lock().insert(player, level);
     }
 
     pub fn clear_native_op_level(&mut self, player: PlayerId) {
-        self.native_levels.remove(&player);
+        self.native_levels.lock().remove(&player);
     }
 
     pub fn native_op_level(&self, player: PlayerId) -> Option<PermissionLevel> {
-        self.native_levels.get(&player).copied()
+        self.native_levels.get(player)
+    }
+
+    pub(crate) fn native_levels_handle(&self) -> NativeLevelsHandle {
+        self.native_levels.clone()
     }
 
     pub fn is_op(&self, player: PlayerId) -> bool {
@@ -80,8 +108,76 @@ impl PermissionProvider for BridgePermissionProvider {
         match self.overrides.check_permission(player, node) {
             Tristate::True => Tristate::True,
             Tristate::False => Tristate::False,
-            Tristate::Undefined => Tristate::from(self.is_op(player)),
-            _ => Tristate::False,
+            _ => {
+                if self.is_op(player) {
+                    Tristate::True
+                } else {
+                    Tristate::Undefined
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn player(raw: u128) -> PlayerId {
+        PlayerId::new(raw)
+    }
+
+    #[test]
+    fn non_op_unknown_node_is_undefined() {
+        let provider = BridgePermissionProvider::new();
+        assert_eq!(
+            provider.check_permission(player(1), "essentials.home"),
+            Tristate::Undefined
+        );
+    }
+
+    #[test]
+    fn explicit_grant_is_true() {
+        let mut provider = BridgePermissionProvider::new();
+        let target = player(1);
+        provider.set_permission(target, "essentials.home", true);
+        assert_eq!(
+            provider.check_permission(target, "essentials.home"),
+            Tristate::True
+        );
+    }
+
+    #[test]
+    fn explicit_deny_is_false() {
+        let mut provider = BridgePermissionProvider::new();
+        let target = player(1);
+        provider.set_permission(target, "essentials.home", false);
+        assert_eq!(
+            provider.check_permission(target, "essentials.home"),
+            Tristate::False
+        );
+    }
+
+    #[test]
+    fn op_fallback_unknown_node_is_true() {
+        let mut provider = BridgePermissionProvider::new();
+        let target = player(1);
+        provider.sync_native_op_level(target, PermissionLevel::Gamemasters);
+        assert_eq!(
+            provider.check_permission(target, "sunrise.perms.admin"),
+            Tristate::True
+        );
+    }
+
+    #[test]
+    fn explicit_deny_overrides_op_fallback() {
+        let mut provider = BridgePermissionProvider::new();
+        let target = player(1);
+        provider.sync_native_op_level(target, PermissionLevel::Owners);
+        provider.set_permission(target, "sunrise.perms.admin", false);
+        assert_eq!(
+            provider.check_permission(target, "sunrise.perms.admin"),
+            Tristate::False
+        );
     }
 }

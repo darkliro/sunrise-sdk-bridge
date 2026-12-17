@@ -297,6 +297,9 @@ impl<'a> EntityView<'a> {
 
 impl Drop for EntityView<'_> {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
         flush_living_attributes(
             &mut *self.host,
             self.entity,

@@ -117,6 +117,7 @@ pub struct BridgeBatchHost {
     leases: Vec<Weak<BridgeLease>>,
     revoked_before: BTreeMap<String, u64>,
     pending: VecDeque<PendingBatch>,
+    failed_batches: usize,
 }
 
 impl Default for BridgeBatchHost {
@@ -131,6 +132,7 @@ impl BridgeBatchHost {
             leases: Vec::new(),
             revoked_before: BTreeMap::new(),
             pending: VecDeque::new(),
+            failed_batches: 0,
         }
     }
 
@@ -144,6 +146,10 @@ impl BridgeBatchHost {
 
     pub fn pending_batch_count(&self) -> usize {
         self.pending.len()
+    }
+
+    pub fn failed_batches(&self) -> usize {
+        self.failed_batches
     }
 
     /// Releases every batch owned by `plugin` and revokes its generation.
@@ -193,16 +199,22 @@ impl BridgeBatchHost {
     /// Applies every committed batch to the native server in order.
     pub fn flush_to(&mut self, host: &mut dyn ServerHost) -> SdkResult<usize> {
         let mut applied = 0;
+        let mut first_error = None;
         while let Some(batch) = self.pending.pop_front() {
             match apply_batch(host, &batch) {
                 Ok(changed) => applied += changed,
                 Err(error) => {
-                    self.pending.push_front(batch);
-                    return Err(error);
+                    self.failed_batches = self.failed_batches.saturating_add(1);
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
                 }
             }
         }
-        Ok(applied)
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(applied),
+        }
     }
 
     pub fn apply_to(&mut self, host: &mut dyn ServerHost) -> SdkResult<usize> {

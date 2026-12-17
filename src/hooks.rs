@@ -38,6 +38,14 @@ macro_rules! dispatch_level_event {
     }};
 }
 
+fn flow_for(cancelled: bool) -> Flow {
+    if cancelled {
+        Flow::Cancel
+    } else {
+        Flow::Continue
+    }
+}
+
 #[mod_api::sunrise_mod]
 impl Hooks for BridgeMod {
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut mod_api::ServerTickEvent<'_>) {
@@ -69,7 +77,7 @@ impl Hooks for BridgeMod {
         event: &mut mod_api::PermissionsChangedEvent<'_>,
     ) -> Flow {
         dispatch_server_event!(self, host, ctx, events::on_permissions_changed(ctx, event));
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn register_commands(
@@ -86,7 +94,7 @@ impl Hooks for BridgeMod {
         event: &mut mod_api::PlayerLoginEvent<'_>,
     ) -> Flow {
         dispatch_server_event!(self, host, ctx, events::on_player_login(ctx, event));
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn player_logged_in(
@@ -115,7 +123,7 @@ impl Hooks for BridgeMod {
         event: &mut mod_api::ServerChatEvent<'_>,
     ) -> Flow {
         dispatch_server_event!(self, host, ctx, events::on_server_chat(ctx, event));
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn player_command(
@@ -124,12 +132,12 @@ impl Hooks for BridgeMod {
         event: &mut mod_api::PlayerCommandEvent<'_, '_>,
     ) -> Flow {
         dispatch_server_event!(self, host, ctx, events::on_player_command(ctx, event));
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn player_move(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerMoveEvent) -> Flow {
         dispatch_server_event!(self, host, ctx, events::on_player_move(ctx, event));
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn player_teleported(
@@ -159,7 +167,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::on_player_game_mode_changed(ctx, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn break_block(
@@ -168,7 +176,7 @@ impl Hooks for BridgeMod {
         event: &mut mod_api::BreakBlockEvent<'_>,
     ) -> Flow {
         dispatch_server_event!(self, host, ctx, events::block::on_break_block(ctx, event));
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn entity_place(
@@ -177,7 +185,7 @@ impl Hooks for BridgeMod {
         event: &mut mod_api::EntityPlaceEvent,
     ) -> Flow {
         dispatch_server_event!(self, host, ctx, events::block::on_entity_place(ctx, event));
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn explosion_start(
@@ -195,7 +203,7 @@ impl Hooks for BridgeMod {
                 events::block::on_explosion_start(ctx, event);
             }
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn explosion_detonate(
@@ -217,7 +225,7 @@ impl Hooks for BridgeMod {
         event: &mut mod_api::SignChangedEvent<'_>,
     ) -> Flow {
         dispatch_server_event!(self, host, ctx, events::block::on_sign_changed(ctx, event));
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn block_dispense_armor(
@@ -257,7 +265,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::block::on_block_burn(ctx, level, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn block_ignite(
@@ -271,7 +279,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::block::on_block_ignite(ctx, level, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn block_grow_feature(
@@ -286,7 +294,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::block::on_block_grow_feature(ctx, level, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn block_spread(
@@ -300,7 +308,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::block::on_block_spread(ctx, level, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn block_fade(
@@ -314,7 +322,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::block::on_block_fade(ctx, level, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn block_form(
@@ -328,7 +336,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::block::on_block_form(ctx, level, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn piston_pre(
@@ -342,7 +350,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::block::on_piston_pre(ctx, level, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn piston_post(
@@ -369,7 +377,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::block::on_leaves_decay(ctx, level, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn fluid_place_block(
@@ -383,7 +391,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::block::on_fluid_place_block(ctx, level, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn entity_join_level(
@@ -397,7 +405,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::entity::on_entity_join_level(ctx, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn finalize_spawn(
@@ -411,7 +419,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::entity::on_finalize_spawn(ctx, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled || event.spawn_cancelled)
     }
 
     fn living_death(
@@ -420,7 +428,7 @@ impl Hooks for BridgeMod {
         event: &mut mod_api::LivingDeathEvent<'_>,
     ) -> Flow {
         dispatch_server_event!(self, host, ctx, events::entity::on_living_death(ctx, event));
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn living_incoming_damage(
@@ -435,7 +443,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::entity::on_living_incoming_damage(ctx, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn living_damage_pre(
@@ -463,7 +471,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::entity::on_living_change_target(ctx, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn entity_teleport(
@@ -503,7 +511,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::entity::on_projectile_impact(ctx, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn food_level_changed(
@@ -517,7 +525,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::entity::on_food_level_changed(ctx, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn container_opened(
@@ -531,7 +539,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::inventory::on_container_opened(ctx, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn player_container_open(
@@ -571,7 +579,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::inventory::on_inventory_move_item(ctx, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn prepare_item_craft(
@@ -607,7 +615,7 @@ impl Hooks for BridgeMod {
                 events::inventory::on_anvil_update(ctx, event)
             );
         }
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn furnace_smelt(&self, host: &mut dyn ServerHost, event: &mut mod_api::FurnaceSmeltEvent<'_>) {
@@ -667,7 +675,7 @@ impl Hooks for BridgeMod {
                 events::inventory::on_right_click_block(ctx, event)
             );
         }
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn right_click_item(
@@ -683,7 +691,7 @@ impl Hooks for BridgeMod {
                 events::inventory::on_right_click_item(ctx, event)
             );
         }
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn left_click_block(
@@ -697,7 +705,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::inventory::on_left_click_block(ctx, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn entity_interact_specific(
@@ -711,7 +719,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::inventory::on_entity_interact_specific(ctx, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn entity_interact(
@@ -764,7 +772,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::world::on_weather_change(ctx, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn lightning_strike(
@@ -778,7 +786,7 @@ impl Hooks for BridgeMod {
             ctx,
             events::world::on_lightning_strike(ctx, event)
         );
-        Flow::Continue
+        flow_for(event.cancelled)
     }
 
     fn portal_create(&self, host: &mut dyn ServerHost, event: &mut mod_api::PortalCreateEvent<'_>) {

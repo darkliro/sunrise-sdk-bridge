@@ -32,7 +32,15 @@ pub struct BridgeChunkWorldHost {
     queue: VecDeque<PregenJobId>,
     next_job_id: u64,
     revoked_before: BTreeMap<String, u64>,
-    pending_loads: VecDeque<(WorldId, ChunkPos)>,
+    pending_loads: VecDeque<PendingLoad>,
+}
+
+const MAX_FINISHED_PREGEN_JOBS: usize = 256;
+
+struct PendingLoad {
+    owner: String,
+    world: WorldId,
+    chunk: ChunkPos,
 }
 
 impl Default for BridgeChunkWorldHost {
@@ -93,6 +101,7 @@ impl BridgeChunkWorldHost {
     /// Removes every chunk ticket and pregen job owned by `plugin` and revokes its generation.
     pub fn cleanup_plugin(&mut self, plugin: &str) -> usize {
         let tickets = self.engine.revoke_tickets(plugin);
+        self.pending_loads.retain(|load| load.owner != plugin);
         let job_ids: Vec<PregenJobId> = self
             .jobs
             .iter()
@@ -107,6 +116,25 @@ impl BridgeChunkWorldHost {
         self.revoked_before
             .insert(plugin.to_owned(), owner_generation_ceiling());
         tickets + jobs
+    }
+
+    fn prune_finished_jobs(&mut self) {
+        let mut finished_ids = Vec::new();
+        for (id, job) in &self.jobs {
+            if matches!(
+                job.status,
+                PregenStatus::Completed | PregenStatus::Cancelled | PregenStatus::Failed(_)
+            ) {
+                finished_ids.push(*id);
+            }
+        }
+        if finished_ids.len() <= MAX_FINISHED_PREGEN_JOBS {
+            return;
+        }
+        let excess = finished_ids.len() - MAX_FINISHED_PREGEN_JOBS;
+        for id in finished_ids.into_iter().take(excess) {
+            self.jobs.remove(&id);
+        }
     }
 
     /// Advances bounded pre-generation by one configured tick budget.
@@ -134,6 +162,7 @@ impl BridgeChunkWorldHost {
                 continue;
             };
             let world = job.world.clone();
+            let owner = job.plugin.clone();
             let min = job.min;
             let width = job.width;
             let index = job.processed;
@@ -149,7 +178,11 @@ impl BridgeChunkWorldHost {
             let chunk = ChunkPos::new(min.x.saturating_add(col), min.z.saturating_add(row));
             match self.engine.load_chunk_for_player(&world, chunk) {
                 Ok(()) => {
-                    self.pending_loads.push_back((world, chunk));
+                    self.pending_loads.push_back(PendingLoad {
+                        owner: owner.clone(),
+                        world,
+                        chunk,
+                    });
                     processed = processed.saturating_add(1);
                     let mut completed = false;
                     if let Some(job) = self.jobs.get_mut(&job_id) {
@@ -177,6 +210,7 @@ impl BridgeChunkWorldHost {
                 }
             }
         }
+        self.prune_finished_jobs();
         processed as usize
     }
 
@@ -212,9 +246,11 @@ impl BridgeChunkWorldHost {
     /// Loads every pending chunk through the native server.
     pub fn flush_to(&mut self, host: &mut dyn ServerHost) -> usize {
         let mut loaded = 0;
-        while let Some((world, chunk)) = self.pending_loads.pop_front() {
-            if let Some(level) = crate::host::worlds::level_for_world(&*host, &world)
-                && level.load_chunk(&mut *host, [chunk.x, chunk.z]).is_ok()
+        while let Some(load) = self.pending_loads.pop_front() {
+            if let Some(level) = crate::host::worlds::level_for_world(&*host, &load.world)
+                && level
+                    .load_chunk(&mut *host, [load.chunk.x, load.chunk.z])
+                    .is_ok()
             {
                 loaded += 1;
             }
@@ -253,7 +289,7 @@ impl ChunkWorldHost for BridgeChunkWorldHost {
         let unloaded =
             <ChunkWorldEngine as ChunkWorldHost>::unload_world(&mut self.engine, owner, world_id)?;
         if unloaded {
-            self.pending_loads.retain(|(world, _)| world != world_id);
+            self.pending_loads.retain(|load| load.world != *world_id);
         }
         Ok(unloaded)
     }
@@ -263,7 +299,7 @@ impl ChunkWorldHost for BridgeChunkWorldHost {
         let deleted =
             <ChunkWorldEngine as ChunkWorldHost>::delete_world(&mut self.engine, owner, world_id)?;
         if deleted {
-            self.pending_loads.retain(|(world, _)| world != world_id);
+            self.pending_loads.retain(|load| load.world != *world_id);
         }
         Ok(deleted)
     }
@@ -293,7 +329,11 @@ impl ChunkWorldHost for BridgeChunkWorldHost {
             world_id,
             chunk,
         )?;
-        self.pending_loads.push_back((world_id.clone(), chunk));
+        self.pending_loads.push_back(PendingLoad {
+            owner: owner.plugin_name().to_owned(),
+            world: world_id.clone(),
+            chunk,
+        });
         Ok(ticket)
     }
 
@@ -370,6 +410,7 @@ impl ChunkWorldHost for BridgeChunkWorldHost {
             },
         );
         self.queue.push_back(id);
+        self.prune_finished_jobs();
         Ok(id)
     }
 
@@ -406,6 +447,7 @@ impl ChunkWorldHost for BridgeChunkWorldHost {
         if remove_from_queue {
             self.queue.retain(|id| *id != job);
         }
+        self.prune_finished_jobs();
         Ok(())
     }
 

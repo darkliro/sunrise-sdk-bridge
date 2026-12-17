@@ -11,7 +11,8 @@ use sunrise_plugin_sdk::events::entity::{
     EntityExplodeEvent, EntityPickupItemEvent, EntitySpawnEvent, EntityTargetEvent,
     EntityTeleportEvent, FoodLevelChangeEvent, ProjectileHitEvent, TargetReason,
 };
-use sunrise_plugin_sdk::identity::WorldId;
+use sunrise_plugin_sdk::events::player::PlayerDeathEvent;
+use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
 use sunrise_plugin_sdk::item::{ItemStack, MAX_STACK_SIZE, MaterialId};
 use sunrise_plugin_sdk::pdc::NamespacedKey;
 use sunrise_plugin_sdk::spatial::{BlockPos, Location};
@@ -317,6 +318,27 @@ pub fn on_living_death(
     };
     dispatch_cancellable(ctx, &mut sdk_event);
     event.cancelled = sdk_event.cancelled;
+    if event.kind == "minecraft:player" {
+        let player = {
+            let host = ctx.host();
+            host.players()
+                .server_players()
+                .into_iter()
+                .find(|player| player.entity().id() == event.entity)
+                .map(|player| PlayerId::new(player.uuid()))
+                .unwrap_or(PlayerId::new(0))
+        };
+        let mut death_event = PlayerDeathEvent {
+            player,
+            drops: sdk_event.drops,
+            keep_inventory: false,
+            dropped_exp: sdk_event.dropped_exp,
+            death_message: None,
+            cancelled: event.cancelled,
+        };
+        dispatch_cancellable(ctx, &mut death_event);
+        event.cancelled = death_event.cancelled;
+    }
 }
 
 pub fn on_living_incoming_damage(

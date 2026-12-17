@@ -80,7 +80,6 @@ impl<T> Drop for CommandRestoreGuard<'_, T> {
 
 const BRIDGE_MOD_ID: &str = "sunrise-sdk-bridge";
 const NATIVE_ADAPTED_DESCRIPTION: &str = "\0sunrise-sdk-bridge:native";
-const SDK_PERMISSION_NATIVE_LEVEL: u8 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NativeArgKind {
@@ -352,14 +351,9 @@ fn format_node_usage(base: &str, spec: &CommandSpec) -> String {
     usage
 }
 
-struct ExportedUsage {
-    usage: String,
-    level: u8,
-}
-
-fn push_exported_usage(out: &mut Vec<ExportedUsage>, usage: String, level: u8) {
-    if !out.iter().any(|existing| existing.usage == usage) {
-        out.push(ExportedUsage { usage, level });
+fn push_exported_usage(out: &mut Vec<String>, usage: String) {
+    if !out.contains(&usage) {
+        out.push(usage);
     }
 }
 
@@ -367,14 +361,8 @@ fn collect_usages(
     spec: &CommandSpec,
     parent_literals: &[String],
     is_root: bool,
-    inherited_level: u8,
-    out: &mut Vec<ExportedUsage>,
+    out: &mut Vec<String>,
 ) {
-    let level = if spec.permission.is_some() {
-        inherited_level.max(SDK_PERMISSION_NATIVE_LEVEL)
-    } else {
-        inherited_level
-    };
     let mut names = vec![spec.name.clone()];
     names.extend(spec.aliases.iter().cloned());
     let literal_paths: Vec<String> = if parent_literals.is_empty() {
@@ -397,17 +385,17 @@ fn collect_usages(
             } else {
                 format_node_usage(literal, spec)
             };
-            push_exported_usage(out, usage, level);
+            push_exported_usage(out, usage);
         }
     }
     for sub in &spec.subcommands {
-        collect_usages(sub, &literal_paths, false, level, out);
+        collect_usages(sub, &literal_paths, false, out);
     }
 }
 
-fn exported_usages(spec: &CommandSpec) -> Vec<ExportedUsage> {
+fn exported_usages(spec: &CommandSpec) -> Vec<String> {
     let mut out = Vec::new();
-    collect_usages(spec, &[], true, 0, &mut out);
+    collect_usages(spec, &[], true, &mut out);
     out
 }
 
@@ -490,22 +478,29 @@ fn command_actor(
     }
 }
 
-fn export_sdk_command(
-    weak: Weak<BridgeRuntime>,
-    usage: String,
-    level: u8,
-) -> mod_api::CommandRegistration {
-    let command = if level > 0 {
-        mod_api::Command::op(&usage, level)
-    } else {
-        mod_api::Command::new(&usage)
+fn native_permission_level(
+    host: &dyn ModServerHost,
+    source: &mod_api::CommandSource,
+) -> Option<PermissionLevel> {
+    let mod_api::CommandSource::Player { player, .. } = source else {
+        return None;
     };
-    command.executes(move |host, source, invocation| {
-        let permission = source.permission();
+    let handle = NativePlayerHandle::resolve(host, PlayerId::new(player.uuid()))
+        .unwrap_or_else(|| NativePlayerHandle::new(*player));
+    let host_ref: &dyn mod_api::Host = host;
+    handle
+        .player()
+        .permission_level(host_ref)
+        .map(|level| PermissionLevel::from_level(i32::from(level)))
+}
+
+fn export_sdk_command(weak: Weak<BridgeRuntime>, usage: String) -> mod_api::CommandRegistration {
+    mod_api::Command::new(&usage).executes(move |host, source, invocation| {
         let (actor, permission_player) = match command_actor(&*host, source, invocation) {
             Ok(actor) => actor,
             Err(message) => return Err(Box::new(mod_api::Text::literal(message))),
         };
+        let native_level = permission_player.and_then(|_| native_permission_level(&*host, source));
         let mut line = invocation.literals.join(" ");
         for argument in &invocation.arguments {
             let text = native_argument_text(&*host, argument);
@@ -525,14 +520,14 @@ fn export_sdk_command(
         let CommandHostGuard { host: live, state } = &mut guard;
         let dispatcher = live.commands();
         let mut ctx = ActiveBridgeContext::new(host, state);
-        let previous_permission = permission_player.map(|id| {
-            let previous = ctx.state.aux.permissions.native_op_level(id);
-            ctx.state
-                .aux
-                .permissions
-                .sync_native_op_level(id, permission);
-            (id, previous)
-        });
+        let previous_permission = match (permission_player, native_level) {
+            (Some(id), Some(level)) => {
+                let previous = ctx.state.aux.permissions.native_op_level(id);
+                ctx.state.aux.permissions.sync_native_op_level(id, level);
+                Some((id, previous))
+            }
+            _ => None,
+        };
         let mut sink = VecMessageSink::new();
         let result = catch_unwind(AssertUnwindSafe(|| {
             dispatcher.dispatch(&actor, &mut ctx, &line, &mut sink)
@@ -778,6 +773,7 @@ pub(crate) fn adapt_command(
     let spec = parsed.spec;
     let arg_defs = parsed.args;
     let leaf_path = parsed.leaf_path;
+    let native_levels = ctx.state.aux.permissions.native_levels_handle();
     let executor_for_sdk = Arc::clone(&executor);
     let handler: CommandHandler = Box::new(
         move |cmd_ctx: &CommandContext<'_>,
@@ -794,13 +790,14 @@ pub(crate) fn adapt_command(
                     None,
                 ),
                 CommandActor::Player { player, location } => {
-                    let mut permission = PermissionLevel::All;
+                    let native_level = native_levels.get(player.id);
+                    let mut permission = native_level.unwrap_or(PermissionLevel::All);
                     let mut resolved_location = (*location).clone();
                     let _ = server.with_player(player.id, &mut |view| {
                         resolved_location = Some(view.location());
-                        if view.is_op() {
+                        if native_level.is_none() && view.is_op() {
                             permission = PermissionLevel::Gamemasters;
-                        } else if view.has_permission("") {
+                        } else if native_level.is_none() && view.has_permission("") {
                             permission = PermissionLevel::Moderators;
                         }
                     });
@@ -949,12 +946,8 @@ pub fn register_commands(
     }
     if let Some(weak) = runtime_weak {
         for spec in &sdk_specs {
-            for exported in exported_usages(spec) {
-                guard.slot.push(export_sdk_command(
-                    weak.clone(),
-                    exported.usage,
-                    exported.level,
-                ));
+            for usage in exported_usages(spec) {
+                guard.slot.push(export_sdk_command(weak.clone(), usage));
             }
         }
     }

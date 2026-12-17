@@ -149,74 +149,118 @@ impl<'a> PlayerView<'a> {
         let _ = self.player().set_abilities(&mut *self.host, abilities);
     }
 
-    fn flush_open_view_items(&mut self) {
+    fn flush_open_view_items(&mut self) -> SdkResult<()> {
         let Some(view) = self.open_view.as_ref() else {
-            return;
+            return Ok(());
         };
         let Some(menu) = self.open_menu else {
-            return;
+            return Ok(());
         };
         let current = view.top.get_contents();
         if current == self.open_original_items {
-            return;
+            return Ok(());
         }
         let rows = view.top.size().div_ceil(9).clamp(1, 6);
-        let mut items = vec![None; rows * 9];
-        for (index, stack) in current.iter().enumerate() {
-            if index < items.len() {
-                items[index] = stack
-                    .as_ref()
-                    .and_then(|stack| sdk_stack_to_mod(self.host_ref(), stack));
+        let total = rows * 9;
+        let mut items = vec![None; total];
+        let mut next_original = self.open_original_items.clone();
+        for (index, item) in items.iter_mut().enumerate() {
+            match current.get(index).and_then(Option::as_ref) {
+                None => {
+                    *item = None;
+                    if let Some(slot) = next_original.get_mut(index) {
+                        *slot = None;
+                    }
+                }
+                Some(stack) => {
+                    if let Some(native) = sdk_stack_to_mod(self.host_ref(), stack) {
+                        *item = Some(native);
+                        if let Some(slot) = next_original.get_mut(index) {
+                            *slot = Some(stack.clone());
+                        }
+                    } else if let Some(original) =
+                        self.open_original_items.get(index).and_then(Option::as_ref)
+                    {
+                        *item =
+                            Some(sdk_stack_to_mod(self.host_ref(), original).ok_or_else(|| {
+                                SdkError::InvalidArgument(
+                                    "menu item stack cannot be represented".to_owned(),
+                                )
+                            })?);
+                    }
+                }
             }
         }
-        let _ = menu.set_items(&mut *self.host, items);
-        self.open_original_items = current;
+        menu.set_items(&mut *self.host, items).map_err(|error| {
+            SdkError::Unsupported(format!("menu item write was refused: {error:?}"))
+        })?;
+        self.open_original_items = next_original;
+        Ok(())
     }
 
-    fn flush_inventory(&mut self) {
+    fn flush_inventory(&mut self) -> SdkResult<()> {
         let current = self.inventory.get_contents();
-        let changed: Vec<(usize, Option<ItemStack>)> = current
-            .iter()
-            .cloned()
-            .enumerate()
-            .filter(|(slot, stack)| self.original_inventory.get(*slot) != Some(stack))
-            .collect();
-        for (slot, stack) in changed {
-            let native = stack
-                .as_ref()
-                .and_then(|stack| sdk_stack_to_mod(self.host_ref(), stack));
-            let _ = self
-                .player()
-                .set_inventory_slot(&mut *self.host, slot as u32, native);
+        for slot in 0..current.len() {
+            if self.original_inventory.get(slot) == current.get(slot) {
+                continue;
+            }
+            let native = match &current[slot] {
+                None => None,
+                Some(stack) => match sdk_stack_to_mod(self.host_ref(), stack) {
+                    Some(native) => Some(native),
+                    None => continue,
+                },
+            };
+            self.player()
+                .set_inventory_slot(&mut *self.host, slot as u32, native)
+                .map_err(|error| {
+                    SdkError::Unsupported(format!(
+                        "inventory slot {slot} write was refused: {error:?}"
+                    ))
+                })?;
+            if let Some(original) = self.original_inventory.get_mut(slot) {
+                *original = current[slot].clone();
+            }
         }
-        self.original_inventory = current;
+        Ok(())
     }
 
-    fn flush_ender_chest(&mut self) {
+    fn flush_ender_chest(&mut self) -> SdkResult<()> {
         let current = self.ender_chest.get_contents();
-        let changed: Vec<(usize, Option<ItemStack>)> = current
-            .iter()
-            .cloned()
-            .enumerate()
-            .filter(|(slot, stack)| self.original_ender_chest.get(*slot) != Some(stack))
-            .collect();
-        for (slot, stack) in changed {
-            let native = stack
-                .as_ref()
-                .and_then(|stack| sdk_stack_to_mod(self.host_ref(), stack));
-            let _ = self
-                .player()
-                .set_ender_chest_slot(&mut *self.host, slot as u32, native);
+        for slot in 0..current.len() {
+            if self.original_ender_chest.get(slot) == current.get(slot) {
+                continue;
+            }
+            let native = match &current[slot] {
+                None => None,
+                Some(stack) => match sdk_stack_to_mod(self.host_ref(), stack) {
+                    Some(native) => Some(native),
+                    None => continue,
+                },
+            };
+            self.player()
+                .set_ender_chest_slot(&mut *self.host, slot as u32, native)
+                .map_err(|error| {
+                    SdkError::Unsupported(format!(
+                        "ender chest slot {slot} write was refused: {error:?}"
+                    ))
+                })?;
+            if let Some(original) = self.original_ender_chest.get_mut(slot) {
+                *original = current[slot].clone();
+            }
         }
-        self.original_ender_chest = current;
+        Ok(())
     }
 }
 
 impl Drop for PlayerView<'_> {
     fn drop(&mut self) {
-        self.flush_open_view_items();
-        self.flush_inventory();
-        self.flush_ender_chest();
+        if std::thread::panicking() {
+            return;
+        }
+        let _ = self.flush_open_view_items();
+        let _ = self.flush_inventory();
+        let _ = self.flush_ender_chest();
         let entity = self.entity();
         flush_living_attributes(
             &mut *self.host,
@@ -513,16 +557,23 @@ impl Player for PlayerView<'_> {
 
     fn open_inventory(&mut self, inventory: Inventory, title: Component) -> SdkResult<InventoryId> {
         if self.open_view.is_some() {
-            self.flush_open_view_items();
+            self.flush_open_view_items()?;
         }
         let title_component = inventory.title().cloned().unwrap_or(title);
         let rows = inventory.size().div_ceil(9).clamp(1, 6) as u8;
         let mut items = vec![None; usize::from(rows) * 9];
         for (index, stack) in inventory.get_contents().iter().enumerate() {
             if index < items.len() {
-                items[index] = stack
-                    .as_ref()
-                    .and_then(|stack| sdk_stack_to_mod(self.host_ref(), stack));
+                items[index] = match stack {
+                    Some(stack) => {
+                        Some(sdk_stack_to_mod(self.host_ref(), stack).ok_or_else(|| {
+                            SdkError::InvalidArgument(
+                                "inventory stack cannot be represented".to_owned(),
+                            )
+                        })?)
+                    }
+                    None => None,
+                };
             }
         }
         let native_title = Text::literal(title_component.to_plain_text());
@@ -559,7 +610,7 @@ impl Player for PlayerView<'_> {
     }
 
     fn close_inventory(&mut self) {
-        self.flush_open_view_items();
+        let _ = self.flush_open_view_items();
         if let Some(menu) = self.open_menu.take() {
             let _ = menu.close_container(&mut *self.host);
         }

@@ -6,8 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 pub const SMOD_MANIFEST_FILE: &str = "sunrise-mod.toml";
@@ -284,6 +284,19 @@ pub fn validate_smod_archive(archive_path: &Path) -> SmodValidationReport {
     }
 }
 
+fn symlink_component(path: &Path) -> Option<PathBuf> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        if let Ok(metadata) = fs::symlink_metadata(&current)
+            && metadata.file_type().is_symlink()
+        {
+            return Some(current);
+        }
+    }
+    None
+}
+
 /// Safely extract a `.smod` ZIP archive into a fresh directory.
 ///
 /// The central directory is validated before any file is written; path traversal, symlinks,
@@ -326,11 +339,25 @@ pub fn extract_smod_archive(
             )]);
         }
     }
+    if let Some(link) = symlink_component(out_dir) {
+        return Err(vec![SmodDiagnostic::new(
+            "E_SMOD_SYMLINK",
+            link.display().to_string(),
+            "extraction destination path must not contain a symbolic link",
+        )]);
+    }
     if let Err(error) = fs::create_dir_all(out_dir) {
         return Err(vec![SmodDiagnostic::new(
             "E_SMOD_EXTRACT_CREATE_DIR",
             out_dir.display().to_string(),
             format!("failed to create extraction directory: {error}"),
+        )]);
+    }
+    if let Some(link) = symlink_component(out_dir) {
+        return Err(vec![SmodDiagnostic::new(
+            "E_SMOD_SYMLINK",
+            link.display().to_string(),
+            "extraction destination path must not contain a symbolic link",
         )]);
     }
 
@@ -349,6 +376,17 @@ pub fn extract_smod_archive(
             continue;
         }
         let destination = out_dir.join(entry_path);
+        if let Some(link) = symlink_component(&destination) {
+            diagnostics.push(SmodDiagnostic::new(
+                "E_SMOD_SYMLINK",
+                &entry.name,
+                format!(
+                    "refusing to extract through symbolic link component {}",
+                    link.display()
+                ),
+            ));
+            continue;
+        }
         if entry.is_dir {
             if let Err(error) = fs::create_dir_all(&destination) {
                 diagnostics.push(SmodDiagnostic::new(
@@ -357,6 +395,17 @@ pub fn extract_smod_archive(
                     format!(
                         "failed to create directory {}: {error}",
                         destination.display()
+                    ),
+                ));
+                continue;
+            }
+            if let Some(link) = symlink_component(&destination) {
+                diagnostics.push(SmodDiagnostic::new(
+                    "E_SMOD_SYMLINK",
+                    &entry.name,
+                    format!(
+                        "refusing to extract through symbolic link component {}",
+                        link.display()
                     ),
                 ));
             }
@@ -369,6 +418,17 @@ pub fn extract_smod_archive(
                 "E_SMOD_EXTRACT_CREATE_DIR",
                 &entry.name,
                 format!("failed to create directory {}: {error}", parent.display()),
+            ));
+            continue;
+        }
+        if let Some(link) = symlink_component(&destination) {
+            diagnostics.push(SmodDiagnostic::new(
+                "E_SMOD_SYMLINK",
+                &entry.name,
+                format!(
+                    "refusing to extract through symbolic link component {}",
+                    link.display()
+                ),
             ));
             continue;
         }
@@ -392,12 +452,33 @@ pub fn extract_smod_archive(
             continue;
         }
         match extract_entry_data(&bytes, entry) {
-            Ok(data) => match fs::write(&destination, data) {
-                Ok(()) => extracted.push(destination),
+            Ok(data) => match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&destination)
+            {
+                Ok(mut file) => match file.write_all(&data) {
+                    Ok(()) => extracted.push(destination),
+                    Err(error) => diagnostics.push(SmodDiagnostic::new(
+                        "E_SMOD_EXTRACT_WRITE",
+                        &entry.name,
+                        format!("failed to write {}: {error}", destination.display()),
+                    )),
+                },
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    diagnostics.push(SmodDiagnostic::new(
+                        "E_SMOD_EXTRACT_OVERWRITE",
+                        &entry.name,
+                        format!(
+                            "refusing to overwrite existing path {}",
+                            destination.display()
+                        ),
+                    ));
+                }
                 Err(error) => diagnostics.push(SmodDiagnostic::new(
                     "E_SMOD_EXTRACT_WRITE",
                     &entry.name,
-                    format!("failed to write {}: {error}", destination.display()),
+                    format!("failed to create {}: {error}", destination.display()),
                 )),
             },
             Err(diagnostic) => diagnostics.push(diagnostic),
