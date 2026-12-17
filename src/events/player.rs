@@ -1,13 +1,12 @@
-//! Server tick bridge hooks.
+//! Player lifecycle event bridge hooks.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use sunrise_plugin_sdk::event::dispatch_event_observe;
 use sunrise_plugin_sdk::events::player::PlayerJoinEvent;
-use sunrise_plugin_sdk::events::server::PluginDisableEvent;
 use sunrise_plugin_sdk::identity::PlayerId;
 
-use crate::ActiveBridgeContext;
+use crate::runtime::ActiveBridgeContext;
 
 pub fn on_player_login(ctx: &mut ActiveBridgeContext<'_>, player: PlayerId) {
     let mut event = PlayerJoinEvent {
@@ -24,52 +23,6 @@ pub fn on_player_logged_in(
     event: &mut mod_api::PlayerLoggedInEvent<'_>,
 ) {
     on_player_login(ctx, PlayerId(event.player));
-}
-
-pub fn on_server_tick(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::ServerTickEvent<'_>) {
-    if !ctx.state.booted {
-        ctx.state.booted = true;
-        let mut guard = crate::PluginManagerGuard::take(ctx);
-        let crate::PluginManagerGuard {
-            ctx: inner_ctx,
-            plugins,
-        } = &mut guard;
-        if let Some(plugins) = plugins.as_mut() {
-            let _ = plugins.enable_all(&mut **inner_ctx);
-        }
-    }
-    if matches!(&event.phase, mod_api::ServerTickPhase::ServerTickEnd { .. }) {
-        ctx.state.scheduler.tick();
-    }
-}
-
-pub fn on_server_stopping(
-    ctx: &mut ActiveBridgeContext<'_>,
-    _event: &mut mod_api::ServerStoppingEvent,
-) {
-    let names: Vec<String> = ctx
-        .state
-        .plugins
-        .enabled_plugins()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let mut guard = crate::PluginManagerGuard::take(ctx);
-    let crate::PluginManagerGuard {
-        ctx: inner_ctx,
-        plugins,
-    } = &mut guard;
-    for name in names {
-        let mut event = PluginDisableEvent::new(name.clone());
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _ = dispatch_event_observe(&mut **inner_ctx, &mut event);
-        }));
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(plugins) = plugins.as_mut() {
-                let _ = plugins.disable_plugin(&name, &mut **inner_ctx);
-            }
-        }));
-    }
 }
 
 #[cfg(test)]

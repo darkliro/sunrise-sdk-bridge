@@ -1,7 +1,7 @@
 //! Command registration bridge hooks.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 use mod_api::__private::{CommandExecutor, game::player_ref, split_command_registration};
 use mod_api::DimensionKey;
@@ -12,7 +12,8 @@ use sunrise_plugin_sdk::live_host::LiveServerHost;
 use sunrise_plugin_sdk::plugin::CommandResult;
 use sunrise_plugin_sdk::server::{CommandHost, ServerContext};
 
-use crate::{ActiveBridgeContext, BridgeState, PluginManagerGuard};
+use crate::runtime::{BridgeRuntime, PluginManagerGuard};
+use crate::{ActiveBridgeContext, BridgeState};
 
 struct BridgeHost;
 
@@ -149,10 +150,7 @@ fn argument_text(argument: &mod_api::CommandArgument) -> String {
     }
 }
 
-fn export_sdk_command(
-    weak: Weak<Mutex<BridgeState>>,
-    usage: String,
-) -> mod_api::CommandRegistration {
+fn export_sdk_command(weak: Weak<BridgeRuntime>, usage: String) -> mod_api::CommandRegistration {
     let registration = mod_api::Command::new(&usage).executes(move |host, source, invocation| {
         let actor = match source {
             mod_api::CommandSource::Console { .. } => CommandActor::console(),
@@ -176,11 +174,11 @@ fn export_sdk_command(
                 line.push_str(&text);
             }
         }
-        let state_arc = match weak.upgrade() {
-            Some(state) => state,
+        let runtime = match weak.upgrade() {
+            Some(runtime) => runtime,
             None => return Err(Box::new(mod_api::Text::literal("bridge unavailable"))),
         };
-        let mut state = state_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = runtime.state();
         let mut guard = CommandHostGuard::new(LiveServerHost::new(), &mut *state);
         let CommandHostGuard { host: live, state } = &mut guard;
         let dispatcher = live.commands();
@@ -326,7 +324,7 @@ pub fn register_commands(
         ctx.state.sdk_commands = specs.clone();
         specs
     };
-    let state_weak = ctx.bridge_state.as_ref().map(Arc::downgrade);
+    let runtime_weak = ctx.runtime.as_ref().map(Weak::clone);
     let entries = std::mem::replace(&mut *event.commands, Vec::new());
     let mut guard = CommandRestoreGuard {
         slot: &mut *event.commands,
@@ -352,7 +350,7 @@ pub fn register_commands(
             guard.slot.push(rebuilt);
         }
     }
-    if let Some(weak) = state_weak {
+    if let Some(weak) = runtime_weak {
         for spec in &sdk_specs {
             for usage in usages_from_spec(spec, "") {
                 guard.slot.push(export_sdk_command(weak.clone(), usage));

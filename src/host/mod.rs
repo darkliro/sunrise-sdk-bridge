@@ -1,236 +1,46 @@
-//! Host and player lifecycle bridge hooks.
+//! Host and player lifecycle bridge seams.
 
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+pub mod config;
+pub mod feedback;
+pub mod permissions;
+pub mod players;
+pub mod worlds;
 
-use sunrise_plugin_sdk::admin::{BanList, BanType, OperatorList, Whitelist};
+use std::path::Path;
+
+use sunrise_plugin_sdk::admin::{BanList, OperatorList, Whitelist};
 use sunrise_plugin_sdk::command::{
     CommandDispatcher, CommandHandler, CommandOwner, CommandSpec, TabCompleter,
 };
 use sunrise_plugin_sdk::component::Component;
-use sunrise_plugin_sdk::config::{ConfigStore, MemoryConfigStore};
+use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::entity::EntityId;
-use sunrise_plugin_sdk::error::{ScheduleError, SdkError, SdkResult};
+use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::event::EventBus;
-use sunrise_plugin_sdk::feedback::{FeedbackSink, RecordingFeedbackSink};
+use sunrise_plugin_sdk::feedback::FeedbackSink;
 use sunrise_plugin_sdk::folia::{
-    AsyncOnceTask, AsyncRepeatingTask, AsyncScheduler, EntityScheduler, FoliaHost, FoliaOwner,
-    FoliaSchedulerHandle, FoliaTaskId, GlobalRegionScheduler, OnceTask, RegionScheduler,
-    RepeatingTask,
+    AsyncScheduler, EntityScheduler, FoliaHost, FoliaSchedulerHandle, GlobalRegionScheduler,
+    RegionScheduler,
 };
 use sunrise_plugin_sdk::identity::{PlayerId, PlayerRef, WorldId};
-use sunrise_plugin_sdk::lifecycle::{PluginLogger, RecordingLogger};
-use sunrise_plugin_sdk::manager::PluginManager;
-use sunrise_plugin_sdk::permission::{DenyAll, PermissionProvider};
+use sunrise_plugin_sdk::lifecycle::PluginLogger;
+use sunrise_plugin_sdk::permission::PermissionProvider;
 use sunrise_plugin_sdk::player::{OfflinePlayer, Player};
 use sunrise_plugin_sdk::plugin::ServiceRegistry;
 use sunrise_plugin_sdk::recipe::RecipeRegistry;
-use sunrise_plugin_sdk::scheduler::{Scheduler, TestScheduler};
 use sunrise_plugin_sdk::scoreboard::Scoreboard;
 use sunrise_plugin_sdk::server::{CommandHost, DynScheduler, PluginHost, ServerContext, TickPhase};
-use sunrise_plugin_sdk::spatial::ChunkPos;
 use sunrise_plugin_sdk::world::{ContainerWorld, World};
 
-use crate::ActiveBridgeContext;
-
-pub(crate) struct AuxState {
-    config: MemoryConfigStore,
-    logger: RecordingLogger,
-    data_dir: PathBuf,
-    recipes: RecipeRegistry,
-    bans: BanList,
-    whitelist: Whitelist,
-    operators: OperatorList,
-    permissions: DenyAll,
-    feedback: RecordingFeedbackSink,
-    folia: UnavailableFoliaScheduler,
-    dispatch_depth: usize,
-}
-
-impl AuxState {
-    pub(crate) fn new() -> Self {
-        Self {
-            config: MemoryConfigStore::new(),
-            logger: RecordingLogger::new(),
-            data_dir: PathBuf::from("plugins"),
-            recipes: RecipeRegistry::new(),
-            bans: BanList::new(BanType::Name),
-            whitelist: Whitelist::new(false),
-            operators: OperatorList::new(),
-            permissions: DenyAll,
-            feedback: RecordingFeedbackSink::new(),
-            folia: UnavailableFoliaScheduler,
-            dispatch_depth: 0,
-        }
-    }
-
-    pub(crate) fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
-        self.data_dir = data_dir.into();
-        self
-    }
-}
-
-fn unsupported_schedule<T>() -> SdkResult<T> {
-    Err(SdkError::Schedule(ScheduleError::Unsupported))
-}
-
-struct UnavailableFoliaScheduler;
-
-impl GlobalRegionScheduler for UnavailableFoliaScheduler {
-    fn run(&mut self, _owner: &FoliaOwner, _task: OnceTask) -> SdkResult<FoliaTaskId> {
-        unsupported_schedule()
-    }
-
-    fn run_delayed(
-        &mut self,
-        _owner: &FoliaOwner,
-        _delay: u64,
-        _task: OnceTask,
-    ) -> SdkResult<FoliaTaskId> {
-        unsupported_schedule()
-    }
-
-    fn run_at_fixed_rate(
-        &mut self,
-        _owner: &FoliaOwner,
-        _delay: u64,
-        _period: u64,
-        _task: RepeatingTask,
-    ) -> SdkResult<FoliaTaskId> {
-        unsupported_schedule()
-    }
-
-    fn cancel(&mut self, _owner: &FoliaOwner, _id: FoliaTaskId) -> SdkResult<()> {
-        unsupported_schedule()
-    }
-}
-
-impl RegionScheduler for UnavailableFoliaScheduler {
-    fn run(
-        &mut self,
-        _owner: &FoliaOwner,
-        _world: WorldId,
-        _chunk: ChunkPos,
-        _task: OnceTask,
-    ) -> SdkResult<FoliaTaskId> {
-        unsupported_schedule()
-    }
-
-    fn run_delayed(
-        &mut self,
-        _owner: &FoliaOwner,
-        _world: WorldId,
-        _chunk: ChunkPos,
-        _delay: u64,
-        _task: OnceTask,
-    ) -> SdkResult<FoliaTaskId> {
-        unsupported_schedule()
-    }
-
-    fn run_at_fixed_rate(
-        &mut self,
-        _owner: &FoliaOwner,
-        _world: WorldId,
-        _chunk: ChunkPos,
-        _delay: u64,
-        _period: u64,
-        _task: RepeatingTask,
-    ) -> SdkResult<FoliaTaskId> {
-        unsupported_schedule()
-    }
-
-    fn cancel(&mut self, _owner: &FoliaOwner, _id: FoliaTaskId) -> SdkResult<()> {
-        unsupported_schedule()
-    }
-}
-
-impl EntityScheduler for UnavailableFoliaScheduler {
-    fn run(
-        &mut self,
-        _owner: &FoliaOwner,
-        _entity: EntityId,
-        _task: OnceTask,
-        _retired: Option<OnceTask>,
-    ) -> SdkResult<FoliaTaskId> {
-        unsupported_schedule()
-    }
-
-    fn run_delayed(
-        &mut self,
-        _owner: &FoliaOwner,
-        _entity: EntityId,
-        _delay: u64,
-        _task: OnceTask,
-        _retired: Option<OnceTask>,
-    ) -> SdkResult<FoliaTaskId> {
-        unsupported_schedule()
-    }
-
-    fn run_at_fixed_rate(
-        &mut self,
-        _owner: &FoliaOwner,
-        _entity: EntityId,
-        _delay: u64,
-        _period: u64,
-        _task: RepeatingTask,
-        _retired: Option<OnceTask>,
-    ) -> SdkResult<FoliaTaskId> {
-        unsupported_schedule()
-    }
-
-    fn cancel(&mut self, _owner: &FoliaOwner, _id: FoliaTaskId) -> SdkResult<()> {
-        unsupported_schedule()
-    }
-}
-
-impl AsyncScheduler for UnavailableFoliaScheduler {
-    fn run_now(&mut self, _owner: &FoliaOwner, _task: AsyncOnceTask) -> SdkResult<FoliaTaskId> {
-        unsupported_schedule()
-    }
-
-    fn run_delayed(
-        &mut self,
-        _owner: &FoliaOwner,
-        _delay: Duration,
-        _task: AsyncOnceTask,
-    ) -> SdkResult<FoliaTaskId> {
-        unsupported_schedule()
-    }
-
-    fn run_at_fixed_rate(
-        &mut self,
-        _owner: &FoliaOwner,
-        _delay: Duration,
-        _period: Duration,
-        _task: AsyncRepeatingTask,
-    ) -> SdkResult<FoliaTaskId> {
-        unsupported_schedule()
-    }
-
-    fn cancel(&mut self, _owner: &FoliaOwner, _id: FoliaTaskId) -> SdkResult<()> {
-        unsupported_schedule()
-    }
-}
+use crate::runtime::ActiveBridgeContext;
 
 pub fn tick_base_scheduler(ctx: &mut ActiveBridgeContext<'_>) -> usize {
-    tick_scheduler(&mut ctx.state.scheduler)
-}
-
-fn tick_scheduler(scheduler: &mut TestScheduler) -> usize {
-    scheduler.tick();
-    Scheduler::current_tick(scheduler) as usize
-}
-
-pub fn on_server_tick(
-    ctx: &mut ActiveBridgeContext<'_>,
-    _event: &mut mod_api::ServerTickEvent<'_>,
-) {
-    let _ = tick_base_scheduler(ctx);
+    crate::scheduler::tick_base_scheduler(ctx)
 }
 
 pub fn disable_all_plugins(ctx: &mut ActiveBridgeContext<'_>) -> SdkResult<()> {
-    let mut guard = crate::PluginManagerGuard::take(ctx);
-    let crate::PluginManagerGuard {
+    let mut guard = crate::runtime::PluginManagerGuard::take(ctx);
+    let crate::runtime::PluginManagerGuard {
         ctx: inner_ctx,
         plugins,
     } = &mut guard;
@@ -241,14 +51,7 @@ pub fn disable_all_plugins(ctx: &mut ActiveBridgeContext<'_>) -> SdkResult<()> {
 }
 
 pub fn cleanup_plugin(ctx: &mut ActiveBridgeContext<'_>, name: &str) {
-    PluginManager::cleanup_plugin(ctx, name);
-}
-
-pub fn on_player_logged_in(
-    ctx: &mut ActiveBridgeContext<'_>,
-    event: &mut mod_api::PlayerLoggedInEvent<'_>,
-) {
-    crate::events::on_player_logged_in(ctx, event);
+    sunrise_plugin_sdk::manager::PluginManager::cleanup_plugin(ctx, name);
 }
 
 impl ServerContext for ActiveBridgeContext<'_> {
@@ -315,11 +118,11 @@ impl ServerContext for ActiveBridgeContext<'_> {
     }
 
     fn world_ids(&self) -> Vec<WorldId> {
-        Vec::new()
+        worlds::world_ids()
     }
 
     fn online_players(&self) -> Vec<PlayerRef> {
-        Vec::new()
+        players::online_players()
     }
 
     fn with_player(&mut self, _id: PlayerId, _f: &mut dyn FnMut(&mut dyn Player)) -> bool {
@@ -331,7 +134,7 @@ impl ServerContext for ActiveBridgeContext<'_> {
     }
 
     fn online_player_ids(&self) -> Vec<PlayerId> {
-        Vec::new()
+        players::online_player_ids()
     }
 
     fn offline_player(&self, _id: PlayerId) -> Option<&dyn OfflinePlayer> {
@@ -498,23 +301,10 @@ impl PluginHost for ActiveBridgeContext<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
-
-    #[test]
-    fn scheduler_drive_advances_base_scheduler() {
-        let mut scheduler = TestScheduler::new();
-        assert_eq!(tick_scheduler(&mut scheduler), 1);
-        assert_eq!(Scheduler::current_tick(&scheduler), 1);
-    }
-
-    #[test]
-    fn unavailable_folia_scheduler_returns_typed_unsupported() {
-        let error = unsupported_schedule::<()>().expect_err("unavailable scheduler must refuse");
-        assert!(matches!(
-            error,
-            SdkError::Schedule(ScheduleError::Unsupported)
-        ));
-    }
+    use crate::state::AuxState;
 
     #[test]
     fn host_support_exposes_default_config_logger_and_data_dir() {

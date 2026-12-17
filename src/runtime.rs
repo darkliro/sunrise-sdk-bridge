@@ -1,0 +1,358 @@
+//! Reentrancy-safe bridge runtime: staged state cell, deferred hook queue, and panic isolation.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+
+use mod_api::ServerHost;
+use sunrise_plugin_sdk::manager::PluginManager;
+use sunrise_plugin_sdk::server::MAX_DISPATCH_DEPTH;
+
+use crate::state::BridgeState;
+
+type DeferredAction = Box<dyn for<'a> FnOnce(&mut ActiveBridgeContext<'a>) + Send>;
+
+thread_local! {
+    // Counts checked-out BridgeState values owned by this thread (runtime hook or StateGuard).
+    static OWNED_STATE_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+fn owned_state_depth() -> usize {
+    OWNED_STATE_DEPTH.with(Cell::get)
+}
+
+fn enter_owned_state() {
+    OWNED_STATE_DEPTH.with(|depth| depth.set(depth.get() + 1));
+}
+
+fn exit_owned_state() {
+    OWNED_STATE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+}
+
+struct RuntimeCell {
+    state: Option<BridgeState>,
+    deferred: VecDeque<DeferredAction>,
+}
+
+pub(crate) struct BridgeRuntime {
+    cell: Mutex<RuntimeCell>,
+    ready: Condvar,
+}
+
+impl BridgeRuntime {
+    fn new(state: BridgeState) -> Self {
+        Self {
+            cell: Mutex::new(RuntimeCell {
+                state: Some(state),
+                deferred: VecDeque::new(),
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RuntimeCell> {
+        self.cell.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn state(&self) -> StateGuard<'_> {
+        StateGuard::new(self)
+    }
+
+    fn take_state(&self) -> Option<BridgeState> {
+        let mut cell = self.lock();
+        loop {
+            if let Some(state) = cell.state.take() {
+                enter_owned_state();
+                return Some(state);
+            }
+            if owned_state_depth() > 0 {
+                // Same-thread reentry while a hook or state guard owns the state.
+                return None;
+            }
+            cell = self
+                .ready
+                .wait(cell)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn restore_state(&self, state: BridgeState) {
+        {
+            let mut cell = self.lock();
+            cell.state = Some(state);
+        }
+        exit_owned_state();
+        self.ready.notify_all();
+    }
+
+    fn push_deferred(&self, action: DeferredAction) {
+        let mut cell = self.lock();
+        if cell.deferred.len() < MAX_DISPATCH_DEPTH {
+            cell.deferred.push_back(action);
+        }
+    }
+
+    fn take_deferred(&self) -> Option<DeferredAction> {
+        self.lock().deferred.pop_front()
+    }
+
+    fn drain_deferred(
+        &self,
+        host: &mut dyn ServerHost,
+        state: &mut BridgeState,
+        runtime: Weak<BridgeRuntime>,
+    ) {
+        for _ in 0..MAX_DISPATCH_DEPTH {
+            let Some(action) = self.take_deferred() else {
+                return;
+            };
+            let mut ctx = ActiveBridgeContext::new(host, state).with_runtime(runtime.clone());
+            let _ = ctx.run_scoped("bridge", |ctx| action(ctx));
+        }
+    }
+}
+
+/// The bridge mod root: owns the persistent SDK state behind a reentrancy-safe runtime.
+#[derive(Clone)]
+pub struct BridgeMod {
+    runtime: Arc<BridgeRuntime>,
+}
+
+impl Default for BridgeMod {
+    fn default() -> Self {
+        Self {
+            runtime: Arc::new(BridgeRuntime::new(BridgeState::default())),
+        }
+    }
+}
+
+impl BridgeMod {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
+        let mut state = BridgeState::default();
+        state.aux = state.aux.with_data_dir(data_dir);
+        Self {
+            runtime: Arc::new(BridgeRuntime::new(state)),
+        }
+    }
+
+    /// Exclusive staged access to the bridge state; nested same-thread access gets a temporary
+    /// state instead of deadlocking, while other threads wait for the current owner.
+    pub fn state(&self) -> StateGuard<'_> {
+        self.runtime.state()
+    }
+
+    pub(crate) fn dispatch_hook<R>(
+        &self,
+        host: &mut dyn ServerHost,
+        plugin: &str,
+        f: impl FnOnce(&mut ActiveBridgeContext<'_>) -> R,
+        defer: impl FnOnce() -> DeferredAction,
+    ) -> Option<Result<R, String>> {
+        let Some(mut state) = self.runtime.take_state() else {
+            let action = defer();
+            self.runtime.push_deferred(action);
+            return None;
+        };
+        let runtime = Arc::downgrade(&self.runtime);
+        let result = {
+            let mut ctx = ActiveBridgeContext::new(host, &mut state).with_runtime(runtime.clone());
+            ctx.run_scoped(plugin, f)
+        };
+        self.runtime.drain_deferred(host, &mut state, runtime);
+        self.runtime.restore_state(state);
+        Some(result)
+    }
+}
+
+/// Owning guard over `BridgeState`; restores the staged state when dropped, including on unwind.
+pub struct StateGuard<'a> {
+    runtime: &'a BridgeRuntime,
+    state: Option<BridgeState>,
+    owned: bool,
+}
+
+impl<'a> StateGuard<'a> {
+    fn new(runtime: &'a BridgeRuntime) -> Self {
+        match runtime.take_state() {
+            Some(state) => Self {
+                runtime,
+                state: Some(state),
+                owned: true,
+            },
+            None => Self {
+                runtime,
+                state: Some(BridgeState::default()),
+                owned: false,
+            },
+        }
+    }
+}
+
+impl Deref for StateGuard<'_> {
+    type Target = BridgeState;
+
+    fn deref(&self) -> &BridgeState {
+        self.state.as_ref().expect("state guard is live")
+    }
+}
+
+impl DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut BridgeState {
+        self.state.as_mut().expect("state guard is live")
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take()
+            && self.owned
+        {
+            self.runtime.restore_state(state);
+        }
+    }
+}
+
+/// Scoped borrow of the server host for one callback, plus per-plugin panic isolation.
+pub struct ActiveBridgeContext<'a> {
+    host: &'a mut dyn ServerHost,
+    pub state: &'a mut BridgeState,
+    pub(crate) runtime: Option<Weak<BridgeRuntime>>,
+}
+
+impl<'a> ActiveBridgeContext<'a> {
+    pub fn new(host: &'a mut dyn ServerHost, state: &'a mut BridgeState) -> Self {
+        Self {
+            host,
+            state,
+            runtime: None,
+        }
+    }
+
+    pub(crate) fn with_runtime(mut self, runtime: Weak<BridgeRuntime>) -> Self {
+        self.runtime = Some(runtime);
+        self
+    }
+
+    pub fn host(&mut self) -> &mut dyn ServerHost {
+        self.host
+    }
+
+    pub fn run_scoped<R>(
+        &mut self,
+        plugin: &str,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, String> {
+        catch_unwind(AssertUnwindSafe(|| f(self))).map_err(|payload| {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            format!("plugin {plugin} panicked: {message}")
+        })
+    }
+}
+
+/// Restores the SDK plugin manager into bridge state even if a hook panics.
+pub(crate) struct PluginManagerGuard<'a, 'b> {
+    pub(crate) ctx: &'a mut ActiveBridgeContext<'b>,
+    pub(crate) plugins: Option<PluginManager>,
+}
+
+impl<'a, 'b> PluginManagerGuard<'a, 'b> {
+    pub(crate) fn take(ctx: &'a mut ActiveBridgeContext<'b>) -> Self {
+        let plugins = std::mem::replace(&mut ctx.state.plugins, PluginManager::new());
+        Self {
+            ctx,
+            plugins: Some(plugins),
+        }
+    }
+}
+
+impl Drop for PluginManagerGuard<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(plugins) = self.plugins.take() {
+            self.ctx.state.plugins = plugins;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct TestHost;
+
+    impl mod_api::Host for TestHost {}
+
+    impl mod_api::ServerHost for TestHost {}
+
+    mod_api::impl_host_areas!(TestHost);
+    mod_api::impl_server_host_areas!(TestHost);
+
+    #[test]
+    fn nested_hook_callback_is_deferred_without_deadlock() {
+        let bridge = BridgeMod::new();
+        let handle = bridge.clone();
+        let nested_runs = Arc::new(AtomicUsize::new(0));
+        let nested_runs_inner = Arc::clone(&nested_runs);
+        let mut host = TestHost;
+        let mut nested_host = TestHost;
+
+        let outer = bridge.dispatch_hook(
+            &mut host,
+            "outer",
+            move |ctx| {
+                ctx.state.booted = true;
+                let inner = handle.dispatch_hook(
+                    &mut nested_host,
+                    "inner",
+                    |_ctx| unreachable!("reentrant callback must be deferred"),
+                    move || {
+                        Box::new(move |ctx| {
+                            assert!(ctx.state.booted);
+                            ctx.state.booted = false;
+                            nested_runs_inner.fetch_add(1, Ordering::SeqCst);
+                        })
+                    },
+                );
+                assert!(inner.is_none());
+            },
+            || Box::new(|_ctx| {}),
+        );
+
+        assert!(outer.is_some());
+        assert_eq!(nested_runs.load(Ordering::SeqCst), 1);
+        assert!(!bridge.state().booted);
+    }
+
+    #[test]
+    fn panicking_hook_is_contained_and_state_is_restored() {
+        let bridge = BridgeMod::new();
+        bridge.state().booted = true;
+        let mut host = TestHost;
+
+        let outcome = bridge.dispatch_hook(
+            &mut host,
+            "exploding",
+            |_ctx| -> () { panic!("boom") },
+            || Box::new(|_ctx| {}),
+        );
+
+        let error = outcome
+            .expect("hook should run")
+            .expect_err("panic must be contained");
+        assert!(error.contains("plugin exploding panicked: boom"));
+        assert!(bridge.state().booted);
+    }
+}
