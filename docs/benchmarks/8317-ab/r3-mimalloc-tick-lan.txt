@@ -1,0 +1,100 @@
+Round 3 Experiment A CPU Profile: MIMALLOC_PURGE_DELAY=-1 at 250 walk bots
+Capture: profile-20261218-000136Z.hzperf (30 s sunrise-report at steady window of run 3)
+
+== sunrise-perf summary ==
+profile-20261218-000136Z.hzperf: dedicated server, 30.0 s, Sunrise 0.1.0 release, Linux x86_64, 12 threads
+health  TPS 18.1/20 (1m 18.4) · MSPT avg 55.0 · worst-second p95 62.8 · max 62.8 ms · 543 of 543 ticks over 50 ms
+        CPU 2.1 cores (system 2.5 of 12) · RSS 909 MB (-39 MB over the window) · 250 players · 897 chunks · 768 entities
+tick phases                        ms/tick   %MSPT        cpu ms        waited
+  level_overworld                     43.7    79.4          32.2          11.4   [s:level_overworld]
+    level_tick                        43.1    78.4          31.7          11.4   [s:level_tick]
+      tick_lan                        25.5    46.3          14.3          11.2   [s:tick_lan]
+        lan_post_sync                 19.1    34.8           8.2          10.9   [s:lan_post_sync]
+        lan_tick_level                 5.1     9.2           4.8           0.3   [s:lan_tick_level]
+          lan_track_entities           3.2     5.8           3.0           0.2   [s:lan_track_entities]
+            lan_track_visibility       5.1     9.2           4.6           0.4   [s:lan_track_visibility]
+          lan_chunks                   1.8     3.4           1.8           0.0   [s:lan_chunks]
+      tick_entities                    6.6    11.9           6.6           0.0   [s:tick_entities]
+        tick_entities_walk             6.2    11.3           6.2           0.0   [s:tick_entities_walk]
+      tick_chunk_map                   5.0     9.1           4.8           0.2   [s:tick_chunk_map]
+        lan_track_diff_encode_fanout     1.7     3.1           1.7           0.0   [s:lan_track_diff_encode_fanout]
+      spawn_natural                    2.9     5.3           2.9           0.0   [s:spawn_natural]
+        sn_attempts                    2.4     4.4           2.4           0.0   [s:sn_attempts]
+  lan_guest_connections                5.8    10.6           5.8           0.0   [s:lan_guest_connections]
+    lan_guest_sim                      5.6    10.1  not measured  not measured   [s:lan_guest_sim]
+  tick_lan_ingress                     4.3     7.7           4.2           0.0   [s:tick_lan_ingress]
+    lan_events                         2.0     3.6           2.0           0.0   [s:lan_events]
+      lan_events_move                  1.5     2.8  not measured  not measured   [s:lan_events_move]
+    lan_drain                          1.5     2.7           1.5           0.0   [s:lan_drain]
+hot functions, tick thread, CPU, all ticks    self ms/tick total ms/tick
+  any                                                 2.00          4.07   [f:342j08yd]
+  eq                                                  1.95          2.41   [f:0ytkjjy3]
+  {closure}                                           1.66         41.76   [f:jedxydj2]
+  mi_page_malloc_zero                                 1.34          1.34   [f:xnxwy087]
+  as_ref                                              1.28          1.29   [f:a3hw0mvq]
+  madvise                                             1.01          1.01   [f:rhk2pnfw]
+  [unknown]                                           1.01          1.01   [f:7dnvdqkz]
+  clone                                               1.00          1.72   [f:jm9q58f2]
+by entity type (sampled ms/tick): minecraft:creeper 0.4 [e:minecraft:creeper] · minecraft:skeleton 0.4 [e:minecraft:skeleton] · minecraft:zombie 0.4 [e:minecraft:zombie] · trial_spawner 0.3 [e:trial_spawner]
+by block type (sampled ms/tick): minecraft:grass_block 0.2 [b:minecraft:grass_block] · minecraft:lava 0.1 [b:minecraft:lava] · minecraft:water 0.1 [b:minecraft:water]
+by chunk (sampled ms/tick): overworld/0,10 0.1 [c:overworld/0,10] · overworld/0,9 0.1 [c:overworld/0,9] · overworld/5,-1 0.1 [c:overworld/5,-1]
+worst   73.8 ms at 0.1 s (level_overworld 47.1, lan_guest_connections 5.8) [k:533]
+        62.8 ms at 22.5 s (level_overworld 49.2, lan_guest_connections 6.0) [k:939]
+        62.2 ms at 1.3 s (level_overworld 48.7, lan_guest_connections 5.7) [k:555]
+        60.7 ms at 0.9 s (level_overworld 48.8, lan_guest_connections 5.6) [k:547]
+        60.6 ms at 1.3 s (level_overworld 48.8, lan_guest_connections 5.8) [k:554]
+net     out 49.6 MiB/s, in 153 KiB/s · per player out p50 204 KiB/s p95 223 KiB/s max 240 KiB/s [n:p120 max]
+memory  unattributed_mb 782 MB (-25) [m:unattributed_mb] · total_mb 69 MB (+4) [m:chunk_send.total_mb] · total_mb 38 MB (+0) [m:columns.total_mb]
+heap    live 23.2 MiB, allocated 24011.7 MiB (sampled, all threads) · held by registers 23.2
+world   minecraft:overworld 898 chunks 787 entities [d:minecraft:overworld] · minecraft:the_end 0 chunks 0 entities [d:minecraft:the_end] · minecraft:the_nether 0 chunks 0 entities [d:minecraft:the_nether]
+        by entity type (sampled ms/tick): minecraft:creeper 0.4 [e:minecraft:creeper] · minecraft:zombie 0.4 [e:minecraft:zombie] · minecraft:skeleton 0.3 [e:minecraft:skeleton] · minecraft:bat 0.2 [e:minecraft:bat]
+workers generate 0.00 cores · light 0.00 · decorate 0.00 · finish 0.00 · other 0.00 (server)
+cost    spans 1.32 ms/tick (2.40% of the tick thread) · sampler 0.05% of the tick thread · writer 0.17% of a core · heap sampler 46,684 samples, 299.6 ms · 0 samples dropped
+note    chunk coordinates and entity/block type names are included; no names, UUIDs, addresses, seed or world name
+next    sunrise-perf query ticks --worst 5 --side server · sunrise-perf query series h:mspt_p95 s:level_overworld --from -900 --side server · sunrise-perf query callers f:342j08yd --side server · sunrise-perf query memory --diff --side server
+
+Folded CPU samples: 5941 (tick_lan under stack: 1895)
+
+== tick_lan leaf frames (self samples) ==
+
+| rank | % of tick_lan | % of all | samples | function |
+|---:|---:|---:|---:|---|
+| 1 | 8.44% | 2.69% | 160 | `eq` |
+| 2 | 6.97% | 2.22% | 132 | `madvise` |
+| 3 | 6.44% | 2.05% | 122 | `mi_page_malloc_zero` |
+| 4 | 5.49% | 1.75% | 104 | `any` |
+| 5 | 4.96% | 1.58% | 94 | `on_free` |
+| 6 | 2.59% | 0.82% | 49 | `as_ref` |
+| 7 | 2.06% | 0.66% | 39 | `[libc.so.6 0x197d73]` |
+| 8 | 1.79% | 0.57% | 34 | `sunrise_sim::lan::conn::PlayerSender::queue_body` |
+| 9 | 1.74% | 0.56% | 33 | `sunrise_protocol::packets::play::Clientbound::encode` |
+| 10 | 1.64% | 0.52% | 31 | `clone` |
+| 11 | 1.42% | 0.45% | 27 | `[ld-linux-x86-64.so.2 0x2ab47]` |
+| 12 | 1.37% | 0.44% | 26 | `unlock` |
+| 13 | 1.37% | 0.44% | 26 | `push_mut` |
+| 14 | 1.37% | 0.44% | 26 | `[libc.so.6 0x197d69]` |
+| 15 | 1.37% | 0.44% | 26 | `[libc.so.6 0x197d8a]` |
+| 16 | 1.37% | 0.44% | 26 | `occupied` |
+| 17 | 1.37% | 0.44% | 26 | `sunrise_sim::lan::entity::scan_viewer` |
+| 18 | 1.32% | 0.42% | 25 | `pthread_create` |
+| 19 | 1.27% | 0.40% | 24 | `{closure}` |
+| 20 | 1.27% | 0.40% | 24 | `write` |
+| 21 | 1.21% | 0.39% | 23 | `[libc.so.6 0x197d85]` |
+| 22 | 1.16% | 0.37% | 22 | `mi_page_thread_collect_to_local` |
+| 23 | 1.16% | 0.37% | 22 | `[libc.so.6 0x197d31]` |
+| 24 | 1.16% | 0.37% | 22 | `[libc.so.6 0x197d80]` |
+| 25 | 1.16% | 0.37% | 22 | `drop` |
+| 26 | 1.16% | 0.37% | 22 | `find_non_null` |
+| 27 | 1.11% | 0.35% | 21 | `likely` |
+| 28 | 1.06% | 0.34% | 20 | `alloc::raw_vec::RawVecInner::finish_grow` |
+| 29 | 0.95% | 0.30% | 18 | `sunrise_sim::lan::guest::Guest::send` |
+| 30 | 0.84% | 0.27% | 16 | `[libc.so.6 0x197d7b]` |
+
+== Named tick_lan leaves ==
+
+| frame match | samples | % tick_lan | % all |
+|---|---:|---:|---:|
+| madvise | 134 | 7.07% | 2.26% |
+| mi_page_malloc_zero | 123 | 6.49% | 2.07% |
+| on_free | 94 | 4.96% | 1.58% |
+| queue_body | 34 | 1.79% | 0.57% |

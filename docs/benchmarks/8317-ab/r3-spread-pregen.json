@@ -1,0 +1,855 @@
+{
+  "revision": "post8317",
+  "commit": "608da278572b173ce8ad16035da8e1691347cd08",
+  "config": {
+    "stage_bots": 250,
+    "seed": 12345,
+    "view_distance": 10,
+    "simulation_distance": 10,
+    "behaviour": "explore",
+    "explore_distance": 500,
+    "join_every": 0.05,
+    "pregen_warmup_seconds": 25.0,
+    "pregen_steady_seconds": 40.0,
+    "measurement_warmup_seconds": 25.0,
+    "measurement_steady_seconds": 30.0,
+    "max_players": 2000,
+    "world_reused": "/srv/build/bench-worlds/r3-exp/r3-spread-pregen",
+    "tick_query_interval": 2.0,
+    "rss_sample_interval": 1.0
+  },
+  "pregen_pass": {
+    "run": "spread-pregen-pass",
+    "target_bots": 250,
+    "status": "ok",
+    "behaviour": "explore",
+    "explore_distance": 500,
+    "env_extra": {},
+    "port": 32943,
+    "boot_seconds": 2.8,
+    "supervisor_pid": 1442094,
+    "engine_pid": 1442102,
+    "boot": {
+      "rss_bytes": 506986496,
+      "hwm_bytes": 512843776
+    },
+    "observed_env": {
+      "MIMALLOC_PURGE_DELAY": null
+    },
+    "join_seconds": 13.03,
+    "connected_start": 250,
+    "steady_seconds": 40.02,
+    "tick_queries": 20,
+    "tick_samples": [
+      {
+        "average": 128.1,
+        "p50": 125.7,
+        "p95": 150.9,
+        "p99": 176.2,
+        "online": 250
+      },
+      {
+        "average": 121.9,
+        "p50": 119.4,
+        "p95": 146.9,
+        "p99": 174.6,
+        "online": 250
+      },
+      {
+        "average": 114.4,
+        "p50": 115.2,
+        "p95": 132.2,
+        "p99": 165.3,
+        "online": 250
+      },
+      {
+        "average": 110.6,
+        "p50": 110.3,
+        "p95": 126.6,
+        "p99": 153.5,
+        "online": 250
+      },
+      {
+        "average": 109.8,
+        "p50": 110.3,
+        "p95": 123.2,
+        "p99": 128.8,
+        "online": 250
+      },
+      {
+        "average": 110.4,
+        "p50": 110.4,
+        "p95": 124.9,
+        "p99": 139.3,
+        "online": 250
+      },
+      {
+        "average": 112.9,
+        "p50": 113.5,
+        "p95": 132.0,
+        "p99": 149.5,
+        "online": 250
+      },
+      {
+        "average": 115.2,
+        "p50": 116.2,
+        "p95": 132.0,
+        "p99": 149.5,
+        "online": 250
+      },
+      {
+        "average": 116.9,
+        "p50": 116.2,
+        "p95": 132.0,
+        "p99": 149.5,
+        "online": 250
+      },
+      {
+        "average": 116.4,
+        "p50": 115.8,
+        "p95": 132.0,
+        "p99": 149.5,
+        "online": 250
+      },
+      {
+        "average": 114.3,
+        "p50": 112.2,
+        "p95": 132.0,
+        "p99": 149.5,
+        "online": 250
+      },
+      {
+        "average": 110.8,
+        "p50": 108.0,
+        "p95": 130.1,
+        "p99": 149.5,
+        "online": 250
+      },
+      {
+        "average": 107.2,
+        "p50": 106.3,
+        "p95": 114.3,
+        "p99": 117.6,
+        "online": 250
+      },
+      {
+        "average": 106.1,
+        "p50": 105.6,
+        "p95": 111.5,
+        "p99": 115.6,
+        "online": 250
+      },
+      {
+        "average": 105.9,
+        "p50": 105.5,
+        "p95": 109.3,
+        "p99": 115.6,
+        "online": 250
+      },
+      {
+        "average": 106.0,
+        "p50": 105.5,
+        "p95": 111.1,
+        "p99": 115.6,
+        "online": 250
+      },
+      {
+        "average": 106.1,
+        "p50": 105.5,
+        "p95": 111.1,
+        "p99": 115.6,
+        "online": 250
+      },
+      {
+        "average": 106.5,
+        "p50": 106.1,
+        "p95": 111.1,
+        "p99": 115.6,
+        "online": 250
+      },
+      {
+        "average": 106.7,
+        "p50": 106.2,
+        "p95": 111.1,
+        "p99": 115.6,
+        "online": 250
+      },
+      {
+        "average": 106.7,
+        "p50": 106.3,
+        "p95": 110.8,
+        "p99": 114.9,
+        "online": 250
+      }
+    ],
+    "mspt": {
+      "average": 111.645,
+      "p50": 111.01,
+      "p95": 124.255,
+      "p99": 138.04
+    },
+    "tps": 8.96,
+    "connected_bots": 250,
+    "online_min_steady": 250,
+    "online_max_steady": 250,
+    "active": {
+      "rss_mean_bytes": 1387821875,
+      "rss_max_bytes": 1426620416,
+      "hwm_max_bytes": 1427656704,
+      "rss_mean_mib": 1323.53,
+      "per_connected_player_mib": 5.294,
+      "hwm_peak_mib": 1361.52,
+      "samples": 40,
+      "sample_series": [
+        {
+          "t": 0.0,
+          "rss_bytes": 1360535552,
+          "hwm_bytes": 1360535552,
+          "online": 250
+        },
+        {
+          "t": 1.0,
+          "rss_bytes": 1370595328,
+          "hwm_bytes": 1373605888,
+          "online": 250
+        },
+        {
+          "t": 2.01,
+          "rss_bytes": 1358364672,
+          "hwm_bytes": 1374486528,
+          "online": 250
+        },
+        {
+          "t": 3.01,
+          "rss_bytes": 1360715776,
+          "hwm_bytes": 1374486528,
+          "online": 250
+        },
+        {
+          "t": 4.01,
+          "rss_bytes": 1363091456,
+          "hwm_bytes": 1374486528,
+          "online": 250
+        },
+        {
+          "t": 5.01,
+          "rss_bytes": 1364811776,
+          "hwm_bytes": 1374486528,
+          "online": 250
+        },
+        {
+          "t": 6.01,
+          "rss_bytes": 1368014848,
+          "hwm_bytes": 1380528128,
+          "online": 250
+        },
+        {
+          "t": 7.02,
+          "rss_bytes": 1371414528,
+          "hwm_bytes": 1380528128,
+          "online": 250
+        },
+        {
+          "t": 8.02,
+          "rss_bytes": 1376854016,
+          "hwm_bytes": 1382993920,
+          "online": 250
+        },
+        {
+          "t": 9.02,
+          "rss_bytes": 1380044800,
+          "hwm_bytes": 1387479040,
+          "online": 250
+        },
+        {
+          "t": 10.02,
+          "rss_bytes": 1386594304,
+          "hwm_bytes": 1388847104,
+          "online": 250
+        },
+        {
+          "t": 11.03,
+          "rss_bytes": 1400045568,
+          "hwm_bytes": 1400045568,
+          "online": 250
+        },
+        {
+          "t": 12.03,
+          "rss_bytes": 1410838528,
+          "hwm_bytes": 1417895936,
+          "online": 250
+        },
+        {
+          "t": 13.03,
+          "rss_bytes": 1413324800,
+          "hwm_bytes": 1417895936,
+          "online": 250
+        },
+        {
+          "t": 14.03,
+          "rss_bytes": 1418604544,
+          "hwm_bytes": 1418604544,
+          "online": 250
+        },
+        {
+          "t": 15.03,
+          "rss_bytes": 1421869056,
+          "hwm_bytes": 1421869056,
+          "online": 250
+        },
+        {
+          "t": 16.03,
+          "rss_bytes": 1423749120,
+          "hwm_bytes": 1424109568,
+          "online": 250
+        },
+        {
+          "t": 17.03,
+          "rss_bytes": 1425240064,
+          "hwm_bytes": 1426141184,
+          "online": 250
+        },
+        {
+          "t": 18.04,
+          "rss_bytes": 1425629184,
+          "hwm_bytes": 1426251776,
+          "online": 250
+        },
+        {
+          "t": 19.04,
+          "rss_bytes": 1425809408,
+          "hwm_bytes": 1426743296,
+          "online": 250
+        },
+        {
+          "t": 20.04,
+          "rss_bytes": 1426145280,
+          "hwm_bytes": 1426903040,
+          "online": 250
+        },
+        {
+          "t": 21.04,
+          "rss_bytes": 1426620416,
+          "hwm_bytes": 1427439616,
+          "online": 250
+        },
+        {
+          "t": 22.04,
+          "rss_bytes": 1377996800,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 23.04,
+          "rss_bytes": 1378181120,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 24.05,
+          "rss_bytes": 1378430976,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 25.05,
+          "rss_bytes": 1378590720,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 26.05,
+          "rss_bytes": 1378877440,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 27.0,
+          "rss_bytes": 1378983936,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 28.0,
+          "rss_bytes": 1379143680,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 29.0,
+          "rss_bytes": 1379495936,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 30.0,
+          "rss_bytes": 1379688448,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 31.01,
+          "rss_bytes": 1379807232,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 32.01,
+          "rss_bytes": 1380077568,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 33.01,
+          "rss_bytes": 1380179968,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 34.01,
+          "rss_bytes": 1380356096,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 35.01,
+          "rss_bytes": 1380429824,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 36.01,
+          "rss_bytes": 1380741120,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 37.01,
+          "rss_bytes": 1380810752,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 38.02,
+          "rss_bytes": 1381072896,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        },
+        {
+          "t": 39.02,
+          "rss_bytes": 1381097472,
+          "hwm_bytes": 1427656704,
+          "online": 250
+        }
+      ]
+    },
+    "bot_summary_lines": 92,
+    "log_counts": {
+      "joined": 250,
+      "disconnected": 250,
+      "timed_out": 0,
+      "moved_too_quickly": 0
+    }
+  },
+  "world_on_disk_bytes": 88900802,
+  "removed_player_state_dirs": [
+    "world/players"
+  ],
+  "measurement_pass": {
+    "run": "spread-pregen-measure",
+    "target_bots": 250,
+    "status": "ok",
+    "behaviour": "explore",
+    "explore_distance": 500,
+    "env_extra": {},
+    "port": 32943,
+    "boot_seconds": 2.9,
+    "supervisor_pid": 1450140,
+    "engine_pid": 1450148,
+    "boot": {
+      "rss_bytes": 453443584,
+      "hwm_bytes": 467832832
+    },
+    "observed_env": {
+      "MIMALLOC_PURGE_DELAY": null
+    },
+    "join_seconds": 14.02,
+    "connected_start": 250,
+    "steady_seconds": 30.01,
+    "tick_queries": 15,
+    "tick_samples": [
+      {
+        "average": 184.2,
+        "p50": 134.0,
+        "p95": 413.7,
+        "p99": 461.7,
+        "online": 250
+      },
+      {
+        "average": 138.0,
+        "p50": 125.2,
+        "p95": 271.7,
+        "p99": 283.4,
+        "online": 250
+      },
+      {
+        "average": 119.5,
+        "p50": 118.8,
+        "p95": 160.6,
+        "p99": 175.4,
+        "online": 250
+      },
+      {
+        "average": 111.4,
+        "p50": 110.0,
+        "p95": 133.7,
+        "p99": 163.9,
+        "online": 250
+      },
+      {
+        "average": 104.9,
+        "p50": 102.6,
+        "p95": 124.5,
+        "p99": 136.8,
+        "online": 250
+      },
+      {
+        "average": 100.6,
+        "p50": 98.0,
+        "p95": 112.5,
+        "p99": 116.5,
+        "online": 250
+      },
+      {
+        "average": 98.7,
+        "p50": 97.3,
+        "p95": 108.8,
+        "p99": 116.5,
+        "online": 250
+      },
+      {
+        "average": 98.0,
+        "p50": 97.4,
+        "p95": 104.4,
+        "p99": 109.7,
+        "online": 250
+      },
+      {
+        "average": 98.3,
+        "p50": 97.6,
+        "p95": 105.2,
+        "p99": 109.7,
+        "online": 250
+      },
+      {
+        "average": 98.8,
+        "p50": 98.2,
+        "p95": 105.7,
+        "p99": 110.2,
+        "online": 250
+      },
+      {
+        "average": 99.7,
+        "p50": 98.9,
+        "p95": 106.1,
+        "p99": 114.2,
+        "online": 250
+      },
+      {
+        "average": 100.1,
+        "p50": 99.6,
+        "p95": 106.1,
+        "p99": 114.2,
+        "online": 250
+      },
+      {
+        "average": 100.6,
+        "p50": 100.0,
+        "p95": 106.3,
+        "p99": 114.2,
+        "online": 250
+      },
+      {
+        "average": 101.1,
+        "p50": 100.5,
+        "p95": 107.9,
+        "p99": 114.2,
+        "online": 250
+      },
+      {
+        "average": 101.5,
+        "p50": 101.0,
+        "p95": 107.9,
+        "p99": 114.2,
+        "online": 250
+      }
+    ],
+    "mspt": {
+      "average": 110.36,
+      "p50": 105.273,
+      "p95": 145.007,
+      "p99": 156.987
+    },
+    "tps": 9.06,
+    "connected_bots": 250,
+    "online_min_steady": 250,
+    "online_max_steady": 250,
+    "active": {
+      "rss_mean_bytes": 1345664205,
+      "rss_max_bytes": 1361272832,
+      "hwm_max_bytes": 1389498368,
+      "rss_mean_mib": 1283.33,
+      "per_connected_player_mib": 5.133,
+      "hwm_peak_mib": 1325.13,
+      "samples": 30,
+      "sample_series": [
+        {
+          "t": 0.0,
+          "rss_bytes": 1277067264,
+          "hwm_bytes": 1290948608,
+          "online": 250
+        },
+        {
+          "t": 1.0,
+          "rss_bytes": 1295138816,
+          "hwm_bytes": 1305985024,
+          "online": 250
+        },
+        {
+          "t": 2.01,
+          "rss_bytes": 1323106304,
+          "hwm_bytes": 1323106304,
+          "online": 250
+        },
+        {
+          "t": 3.02,
+          "rss_bytes": 1355603968,
+          "hwm_bytes": 1355603968,
+          "online": 250
+        },
+        {
+          "t": 4.02,
+          "rss_bytes": 1359839232,
+          "hwm_bytes": 1387208704,
+          "online": 250
+        },
+        {
+          "t": 5.02,
+          "rss_bytes": 1360277504,
+          "hwm_bytes": 1387208704,
+          "online": 250
+        },
+        {
+          "t": 6.02,
+          "rss_bytes": 1360883712,
+          "hwm_bytes": 1387208704,
+          "online": 250
+        },
+        {
+          "t": 7.02,
+          "rss_bytes": 1361272832,
+          "hwm_bytes": 1387208704,
+          "online": 250
+        },
+        {
+          "t": 8.02,
+          "rss_bytes": 1359179776,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 9.02,
+          "rss_bytes": 1345757184,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 10.03,
+          "rss_bytes": 1346547712,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 11.03,
+          "rss_bytes": 1346547712,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 12.03,
+          "rss_bytes": 1346629632,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 13.03,
+          "rss_bytes": 1346736128,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 14.03,
+          "rss_bytes": 1347014656,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 15.03,
+          "rss_bytes": 1347239936,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 16.03,
+          "rss_bytes": 1348227072,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 17.04,
+          "rss_bytes": 1348067328,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 18.04,
+          "rss_bytes": 1348460544,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 19.04,
+          "rss_bytes": 1348857856,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 20.04,
+          "rss_bytes": 1349226496,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 21.04,
+          "rss_bytes": 1348923392,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 22.04,
+          "rss_bytes": 1349464064,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 23.04,
+          "rss_bytes": 1349361664,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 24.05,
+          "rss_bytes": 1349939200,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 25.05,
+          "rss_bytes": 1349890048,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 26.05,
+          "rss_bytes": 1350090752,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 27.0,
+          "rss_bytes": 1350311936,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 28.0,
+          "rss_bytes": 1350053888,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        },
+        {
+          "t": 29.0,
+          "rss_bytes": 1350209536,
+          "hwm_bytes": 1389498368,
+          "online": 250
+        }
+      ]
+    },
+    "bot_summary_lines": 70,
+    "log_counts": {
+      "joined": 250,
+      "disconnected": 250,
+      "timed_out": 0,
+      "moved_too_quickly": 258
+    }
+  },
+  "summary": {
+    "runs_ok": 1,
+    "mspt_average": {
+      "mean": 110.36,
+      "stddev": 0.0,
+      "values": [
+        110.36
+      ]
+    },
+    "mspt_p50": {
+      "mean": 105.273,
+      "stddev": 0.0,
+      "values": [
+        105.273
+      ]
+    },
+    "mspt_p95": {
+      "mean": 145.007,
+      "stddev": 0.0,
+      "values": [
+        145.007
+      ]
+    },
+    "mspt_p99": {
+      "mean": 156.987,
+      "stddev": 0.0,
+      "values": [
+        156.987
+      ]
+    },
+    "tps": {
+      "mean": 9.06,
+      "stddev": 0.0,
+      "values": [
+        9.06
+      ]
+    },
+    "rss_active_mean_mib": {
+      "mean": 1283.33,
+      "stddev": 0.0,
+      "values": [
+        1283.33
+      ]
+    },
+    "mib_per_connected_player": {
+      "mean": 5.133,
+      "stddev": 0.0,
+      "values": [
+        5.133
+      ]
+    },
+    "hwm_peak_mib": {
+      "mean": 1325.13,
+      "stddev": 0.0,
+      "values": [
+        1325.13
+      ]
+    }
+  }
+}
