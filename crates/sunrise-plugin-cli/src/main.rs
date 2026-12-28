@@ -16,6 +16,7 @@ mod launcher;
 mod mcp;
 mod mcp_budget;
 mod mcp_schema;
+mod migrate;
 mod oracle_gen;
 mod pack;
 mod port_slice;
@@ -71,6 +72,7 @@ fn run() -> Result<ExitCode, String> {
         "bench" => cmd_bench(&args[1..]),
         "port-slice" => cmd_port_slice(&args[1..]),
         "server-build" => server_build::run_cli(&args[1..]),
+        "migrate" => migrate::run_cli(&args[1..]),
         "mcp" => {
             if args.len() > 1 {
                 return Err("mcp takes no arguments".to_owned());
@@ -850,6 +852,7 @@ USAGE:\n\
     sunrise-plugin audit-java <dir> [--markdown]\n\
     sunrise-plugin bench <plugin_dir> [--ticks N] [--events-per-tick N] [--slo-p99-ms F] [--slo-max-ms F] [--release]\n\
     sunrise-plugin port-slice <java_dir> [--out-dir <dir>] [--markdown]\n\
+    sunrise-plugin migrate <scan|plan|apply|rollback|ledger> ...
     sunrise-plugin server-build <manifest> [--validate-only|--plan] [--emit-project <dir>] [--no-compile] [--release] [--relock] [--lock <path>] [--artifacts <dir>]\n\
     sunrise-plugin mcp\n\
 \n\
