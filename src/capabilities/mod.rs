@@ -20,6 +20,6 @@ pub use display::BridgeDisplayHost;
 pub use effect::BridgeEffectHost;
 pub use enchantment::BridgeEnchantmentHost;
 pub use hologram::BridgeHologramHost;
-pub use inventory_tx::BridgeInventoryTxHost;
+pub use inventory_tx::{BridgeEscrowHost, BridgeInventoryTxHost};
 pub use loot::BridgeLootHost;
 pub use network::BridgeNetworkHost;

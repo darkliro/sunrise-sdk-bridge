@@ -1,6 +1,7 @@
 //! Native event hook adapters split by event family.
 
 pub mod block;
+pub mod combat;
 pub mod entity;
 pub mod inventory;
 pub mod player;
@@ -12,6 +13,10 @@ pub use block::{
     on_block_grow_feature, on_block_ignite, on_block_spread, on_break_block, on_entity_place,
     on_explosion_detonate, on_fluid_place_block, on_leaves_decay, on_piston_post, on_piston_pre,
     on_sign_changed,
+};
+pub use combat::{
+    dispatch_projectile_launch, on_critical_hit, on_explosion_knockback, on_living_knockback,
+    on_player_velocity, on_projectile_launch, on_sweep_attack,
 };
 pub use entity::{
     on_entity_join_level, on_entity_teleport, on_finalize_spawn, on_food_level_changed,
@@ -31,10 +36,10 @@ pub use player::{
     on_player_teleported, on_server_chat,
 };
 pub use server::{
-    on_permissions_changed, on_server_started, on_server_stopping, on_server_tick,
-    on_server_tick_phase,
+    on_permissions_changed, on_server_started, on_server_stopped, on_server_stopping,
+    on_server_tick, on_server_tick_phase,
 };
 pub use world::{
     on_chunk_load, on_chunk_unload, on_level_load, on_level_save, on_level_unload,
-    on_lightning_strike, on_portal_create, on_spawn_change, on_weather_change,
+    on_lightning_strike, on_portal_create, on_spawn_change, on_weather_change, on_world_saved,
 };

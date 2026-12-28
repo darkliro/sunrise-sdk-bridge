@@ -14,7 +14,7 @@ use sunrise_plugin_sdk::events::block::{
 use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
 use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::spatial::{BlockPos, Vec3};
-use sunrise_plugin_sdk::world::BlockState;
+use sunrise_plugin_sdk::world::{BlockState, WorldUuid};
 
 use crate::host::worlds::{level_for_world, world_id_for};
 use crate::runtime::ActiveBridgeContext;
@@ -128,6 +128,10 @@ pub fn on_break_block(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::Br
             None => (PlayerId::new(0), world_id_for("minecraft:overworld")),
         }
     };
+    let _ = ctx.state.aux.inventory_tx.on_block_change(
+        WorldUuid::for_world_id(&world),
+        block_pos_from_array(event.pos),
+    );
     let block = mod_block_state_to_sdk(ctx.host(), event.state);
     let initial_exp = *event.exp_to_drop;
     let mut sdk_event = BlockBreakEvent {

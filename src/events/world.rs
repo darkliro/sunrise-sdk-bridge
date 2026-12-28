@@ -11,6 +11,7 @@ use sunrise_plugin_sdk::events::world::{
     WorldUnloadEvent,
 };
 use sunrise_plugin_sdk::spatial::{BlockPos, ChunkPos, Location};
+use sunrise_plugin_sdk::world::WorldUuid;
 
 use crate::host::worlds::world_id_for;
 use crate::runtime::ActiveBridgeContext;
@@ -40,11 +41,43 @@ pub fn on_level_save(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::Lev
     dispatch_observe(ctx, &mut sdk_event);
 }
 
+pub fn on_level_tick_pre(
+    ctx: &mut ActiveBridgeContext<'_>,
+    event: &mut mod_api::LevelTickPreEvent,
+) {
+    ctx.state.aux.metrics.on_level_tick_pre(event.level);
+}
+
+pub fn on_level_tick_post(
+    ctx: &mut ActiveBridgeContext<'_>,
+    event: &mut mod_api::LevelTickPostEvent,
+) {
+    let level = event.level;
+    let crate::runtime::ActiveBridgeContext { host, state, .. } = ctx;
+    if let crate::runtime::BridgeHost::Server(server) = host {
+        state.aux.metrics.on_level_tick_post(&**server, level);
+    }
+}
+
+pub fn on_world_saved(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::WorldSavedEvent) {
+    let wait = event.wait;
+    if let Some(host) = ctx.host.as_server_mut() {
+        let host_ref: &dyn mod_api::ServerHost = &*host;
+        ctx.state.aux.snapshot.on_world_saved(host_ref, wait);
+    }
+}
+
 pub fn on_level_unload(
     ctx: &mut ActiveBridgeContext<'_>,
     event: &mut mod_api::LevelUnloadEvent<'_>,
 ) {
-    let mut sdk_event = WorldUnloadEvent::new(world_id_for(event.dimension));
+    let world = world_id_for(event.dimension);
+    let _ = ctx
+        .state
+        .aux
+        .inventory_tx
+        .on_world_unload(WorldUuid::for_world_id(&world));
+    let mut sdk_event = WorldUnloadEvent::new(world);
     dispatch_cancellable(ctx, &mut sdk_event);
 }
 

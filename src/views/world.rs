@@ -17,6 +17,7 @@ use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::identity::{PlayerId, WorldId};
 use sunrise_plugin_sdk::inventory::{Inventory, InventoryKind};
 use sunrise_plugin_sdk::item::ItemStack;
+use sunrise_plugin_sdk::nbt::NbtCompound;
 use sunrise_plugin_sdk::pdc::{NamespacedKey, PdcValue, PersistentDataContainer};
 use sunrise_plugin_sdk::spatial::{BlockPos, ChunkPos, Location, Vec3};
 use sunrise_plugin_sdk::world::{
@@ -24,7 +25,7 @@ use sunrise_plugin_sdk::world::{
 };
 use sunrise_plugin_sdk::world_services::BoundingBox;
 
-use super::entity::mod_stack_view_to_sdk;
+use super::entity::{mod_stack_view_to_sdk, nbt_compound_to_mod};
 use super::{
     EntityView, mod_block_state_to_sdk, mod_rule_to_sdk, parse_block_state, sdk_block_state_to_mod,
     sdk_rule_to_mod,
@@ -253,6 +254,35 @@ impl World for WorldView<'_> {
             &kind,
             [location.x, location.y, location.z],
             Compound::new(),
+        ) {
+            Ok(Some(entity)) => Ok(EntityId::new(u64::from(entity.id().get()))),
+            Ok(None) => Err(SdkError::PluginError(format!(
+                "the host did not spawn {kind}"
+            ))),
+            Err(error) => Err(level_write_error("spawn entity", error)),
+        }
+    }
+
+    fn spawn_entity_with_data(
+        &mut self,
+        kind: &str,
+        location: Location,
+        data: Option<Vec<u8>>,
+    ) -> SdkResult<EntityId> {
+        let nbt = match data {
+            None => Compound::new(),
+            Some(bytes) => {
+                let nbt = NbtCompound::from_bytes(&bytes).map_err(|error| {
+                    SdkError::InvalidArgument(format!("invalid entity data: {error}"))
+                })?;
+                nbt_compound_to_mod(&nbt)
+            }
+        };
+        match self.level.summon(
+            &mut *self.host,
+            kind,
+            [location.x, location.y, location.z],
+            nbt,
         ) {
             Ok(Some(entity)) => Ok(EntityId::new(u64::from(entity.id().get()))),
             Ok(None) => Err(SdkError::PluginError(format!(
@@ -642,6 +672,12 @@ fn sdk_stack_to_mod(host: &dyn Host, item: &ItemStack) -> SdkResult<ModItemStack
     if let Some(damage) = item.components.damage {
         stack.set_damage(damage);
     }
+    if !item.raw_components.is_empty() {
+        let patch = nbt_compound_to_mod(&item.raw_components);
+        stack.set_components(patch).map_err(|error| {
+            SdkError::InvalidArgument(format!("invalid item components: {error:?}"))
+        })?;
+    }
     Ok(stack)
 }
 
@@ -867,7 +903,9 @@ fn inventory_kind_for_size(size: usize) -> InventoryKind {
         5 => InventoryKind::Hopper,
         9 => InventoryKind::Dispenser,
         27 => InventoryKind::ShulkerBox,
-        _ => InventoryKind::Chest(size.div_ceil(9).clamp(1, 6) as u8),
+        _ => InventoryKind::Custom {
+            size: u16::try_from(size).unwrap_or(u16::MAX),
+        },
     }
 }
 

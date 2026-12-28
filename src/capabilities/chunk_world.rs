@@ -2,17 +2,19 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use mod_api::ServerHost;
+use mod_api::{RuntimeGenerator, RuntimeLevel, RuntimeLevelError, ServerHost};
 use sunrise_plugin_sdk::capabilities::HostTeardownToken;
 use sunrise_plugin_sdk::chunk_world::{
     ChunkTicketId, ChunkTicketOwner, ChunkWorldConfig, ChunkWorldEngine, ChunkWorldHost,
     PregenJobId, PregenRequest, PregenStatus, WorldCreateOptions,
 };
+use sunrise_plugin_sdk::environment::Environment;
 use sunrise_plugin_sdk::error::{ScheduleError, SdkError, SdkResult};
 use sunrise_plugin_sdk::identity::WorldId;
 use sunrise_plugin_sdk::plugin::owner_generation_ceiling;
-use sunrise_plugin_sdk::spatial::ChunkPos;
+use sunrise_plugin_sdk::spatial::{ChunkPos, Location};
 use sunrise_plugin_sdk::world::{World, WorldUuid};
+use sunrise_plugin_sdk::world_snapshot::{ResetPlan, WorldLifecycleHost, WorldSpec};
 
 struct BridgePregenJob {
     plugin: String,
@@ -33,14 +35,41 @@ pub struct BridgeChunkWorldHost {
     next_job_id: u64,
     revoked_before: BTreeMap<String, u64>,
     pending_loads: VecDeque<PendingLoad>,
+    pending_world_ops: VecDeque<PendingWorldOp>,
+    lifecycle_worlds: BTreeMap<WorldId, LifecycleWorld>,
+    lifecycle_errors: Vec<String>,
+    last_owner: Option<ChunkTicketOwner>,
 }
 
 const MAX_FINISHED_PREGEN_JOBS: usize = 256;
+const MAX_LIFECYCLE_ERRORS: usize = 64;
 
 struct PendingLoad {
     owner: String,
     world: WorldId,
     chunk: ChunkPos,
+}
+
+enum PendingWorldOp {
+    Open {
+        id: String,
+        level: RuntimeLevel,
+        attempts: u8,
+    },
+    Unload {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
+}
+
+struct LifecycleWorld {
+    generator: Option<String>,
+    seed: Option<i64>,
+    environment: Environment,
+    loaded: bool,
+    uuid: WorldUuid,
 }
 
 impl Default for BridgeChunkWorldHost {
@@ -63,6 +92,10 @@ impl BridgeChunkWorldHost {
             next_job_id: 1,
             revoked_before: BTreeMap::new(),
             pending_loads: VecDeque::new(),
+            pending_world_ops: VecDeque::new(),
+            lifecycle_worlds: BTreeMap::new(),
+            lifecycle_errors: Vec::new(),
+            last_owner: None,
         }
     }
 
@@ -84,6 +117,193 @@ impl BridgeChunkWorldHost {
 
     pub fn is_world_loaded(&self, world_id: &WorldId) -> bool {
         self.engine.is_world_loaded(world_id)
+            || self
+                .lifecycle_worlds
+                .get(world_id)
+                .is_some_and(|world| world.loaded)
+    }
+
+    pub fn pending_world_op_count(&self) -> usize {
+        self.pending_world_ops.len()
+    }
+
+    pub fn take_lifecycle_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.lifecycle_errors)
+    }
+
+    fn record_lifecycle_error(&mut self, message: String) {
+        if self.lifecycle_errors.len() >= MAX_LIFECYCLE_ERRORS {
+            self.lifecycle_errors.remove(0);
+        }
+        self.lifecycle_errors.push(message);
+    }
+
+    fn world_is_known(&self, world_id: &WorldId) -> bool {
+        self.lifecycle_worlds.contains_key(world_id)
+            || self.engine.world_ids().contains(world_id)
+            || self.engine.stored_world_ids().contains(world_id)
+    }
+
+    fn remove_pending_unload(&mut self, id: &str) -> bool {
+        let before = self.pending_world_ops.len();
+        self.pending_world_ops.retain(|op| match op {
+            PendingWorldOp::Unload { id: other } => other != id,
+            _ => true,
+        });
+        before != self.pending_world_ops.len()
+    }
+
+    fn queue_world_unload(&mut self, id: &str) {
+        let had_pending_open = self
+            .pending_world_ops
+            .iter()
+            .any(|op| matches!(op, PendingWorldOp::Open { id: other, .. } if other == id));
+        self.pending_world_ops.retain(|op| match op {
+            PendingWorldOp::Open { id: other, .. } if other == id => false,
+            PendingWorldOp::Unload { id: other } if other == id => false,
+            _ => true,
+        });
+        if !had_pending_open {
+            self.pending_world_ops
+                .push_back(PendingWorldOp::Unload { id: id.to_owned() });
+        }
+    }
+
+    fn queue_world_delete(&mut self, id: &str) {
+        self.pending_world_ops.retain(|op| match op {
+            PendingWorldOp::Open { id: other, .. } if other == id => false,
+            PendingWorldOp::Unload { id: other } if other == id => false,
+            PendingWorldOp::Delete { id: other } if other == id => false,
+            _ => true,
+        });
+        self.pending_world_ops
+            .push_back(PendingWorldOp::Delete { id: id.to_owned() });
+    }
+
+    fn queue_world_open(&mut self, id: &str, level: RuntimeLevel) {
+        if self.remove_pending_unload(id) {
+            return;
+        }
+        self.pending_world_ops.push_back(PendingWorldOp::Open {
+            id: id.to_owned(),
+            level,
+            attempts: 0,
+        });
+    }
+
+    fn loaded_world_ids(&self) -> Vec<WorldId> {
+        let mut ids = self.engine.world_ids();
+        for (world, state) in &self.lifecycle_worlds {
+            if state.loaded && !ids.contains(world) {
+                ids.push(world.clone());
+            }
+        }
+        ids
+    }
+
+    fn is_default_world(world_id: &WorldId) -> bool {
+        matches!(
+            world_id.key(),
+            "overworld"
+                | "minecraft:overworld"
+                | "the_nether"
+                | "minecraft:the_nether"
+                | "the_end"
+                | "minecraft:the_end"
+        )
+    }
+
+    fn evacuation_target(&self, excluding: &WorldId) -> Option<WorldId> {
+        let ids = self.loaded_world_ids();
+        ids.iter()
+            .find(|id| *id != excluding && id.key() == "minecraft:overworld")
+            .or_else(|| {
+                ids.iter()
+                    .find(|id| *id != excluding && id.key() == "overworld")
+            })
+            .or_else(|| ids.iter().find(|id| *id != excluding))
+            .cloned()
+    }
+
+    fn evacuate_players(&mut self, world_id: &WorldId) -> SdkResult<()> {
+        let stranded = self.engine.players_in_world(world_id);
+        if stranded.is_empty() {
+            return Ok(());
+        }
+        let Some(target) = self.evacuation_target(world_id) else {
+            return Err(SdkError::InvalidArgument(format!(
+                "cannot evacuate {} player(s) from {world_id}: no other world is loaded",
+                stranded.len()
+            )));
+        };
+        for player in stranded {
+            let location = Location::new(target.clone(), 0.0, 64.0, 0.0, 0.0, 0.0);
+            self.engine.add_player(player, location);
+        }
+        Ok(())
+    }
+
+    fn has_levels_below(&self, world_id: &WorldId) -> bool {
+        let prefix = format!("{}/", world_id.key());
+        self.lifecycle_worlds
+            .keys()
+            .any(|other| other.key().starts_with(&prefix))
+            || self
+                .engine
+                .world_ids()
+                .iter()
+                .chain(self.engine.stored_world_ids().iter())
+                .any(|other| other.key().starts_with(&prefix))
+    }
+
+    fn apply_world_ops(&mut self, host: &mut dyn ServerHost) -> usize {
+        let mut applied = 0usize;
+        while let Some(op) = self.pending_world_ops.pop_front() {
+            match op {
+                PendingWorldOp::Open {
+                    id,
+                    level,
+                    attempts,
+                } => {
+                    let result = host.runtime_levels().open(&id, level.clone());
+                    match result {
+                        Ok(_) => applied += 1,
+                        Err(RuntimeLevelError::AlreadyOpen) if attempts < 4 => {
+                            self.pending_world_ops.push_back(PendingWorldOp::Open {
+                                id,
+                                level,
+                                attempts: attempts.saturating_add(1),
+                            });
+                        }
+                        Err(RuntimeLevelError::AlreadyOpen) => {
+                            applied += 1;
+                        }
+                        Err(error) => {
+                            self.record_lifecycle_error(format!(
+                                "runtime_levels open {id} failed: {error:?}"
+                            ));
+                        }
+                    }
+                }
+                PendingWorldOp::Unload { id } => match host.runtime_levels().unload(&id) {
+                    Ok(()) | Err(RuntimeLevelError::NotOpen) => applied += 1,
+                    Err(error) => {
+                        self.record_lifecycle_error(format!(
+                            "runtime_levels unload {id} failed: {error:?}"
+                        ));
+                    }
+                },
+                PendingWorldOp::Delete { id } => match host.runtime_levels().delete(&id) {
+                    Ok(()) => applied += 1,
+                    Err(error) => {
+                        self.record_lifecycle_error(format!(
+                            "runtime_levels delete {id} failed: {error:?}"
+                        ));
+                    }
+                },
+            }
+        }
+        applied
     }
 
     pub fn pending_job_count(&self) -> usize {
@@ -245,6 +465,7 @@ impl BridgeChunkWorldHost {
 
     /// Loads every pending chunk through the native server.
     pub fn flush_to(&mut self, host: &mut dyn ServerHost) -> usize {
+        let _ = self.apply_world_ops(host);
         let mut loaded = 0;
         while let Some(load) = self.pending_loads.pop_front() {
             if let Some(level) = crate::host::worlds::level_for_world(&*host, &load.world)
@@ -263,6 +484,59 @@ impl BridgeChunkWorldHost {
     }
 }
 
+fn runtime_generator_for(name: Option<&str>) -> RuntimeGenerator {
+    match name.map(str::trim) {
+        None | Some("") => RuntimeGenerator::Flat,
+        Some(value)
+            if value.eq_ignore_ascii_case("flat")
+                || value.eq_ignore_ascii_case("minecraft:flat") =>
+        {
+            RuntimeGenerator::Flat
+        }
+        Some(value)
+            if value.eq_ignore_ascii_case("void")
+                || value.eq_ignore_ascii_case("minecraft:void")
+                || value.eq_ignore_ascii_case("the_void")
+                || value.eq_ignore_ascii_case("minecraft:the_void") =>
+        {
+            RuntimeGenerator::Void
+        }
+        Some(value) => RuntimeGenerator::Mod(value.to_owned()),
+    }
+}
+
+fn dimension_type_for_world(world_id: &WorldId) -> String {
+    match world_id.key() {
+        "overworld" | "minecraft:overworld" => "minecraft:overworld".to_owned(),
+        "nether" | "the_nether" | "minecraft:the_nether" => "minecraft:the_nether".to_owned(),
+        "end" | "the_end" | "minecraft:the_end" => "minecraft:the_end".to_owned(),
+        _ if world_id.as_str().contains(':') => world_id.as_str().to_owned(),
+        _ => "minecraft:overworld".to_owned(),
+    }
+}
+
+fn dimension_type_for_environment(id: &WorldId, environment: Environment) -> String {
+    match environment {
+        Environment::Normal => "minecraft:overworld".to_owned(),
+        Environment::Nether => "minecraft:the_nether".to_owned(),
+        Environment::TheEnd => "minecraft:the_end".to_owned(),
+        _ if id.as_str().contains(':') => id.as_str().to_owned(),
+        _ => "minecraft:overworld".to_owned(),
+    }
+}
+
+fn runtime_level_for(
+    world_id: &WorldId,
+    generator: Option<&str>,
+    seed: Option<i64>,
+) -> RuntimeLevel {
+    RuntimeLevel::new(
+        dimension_type_for_world(world_id),
+        runtime_generator_for(generator),
+        seed.unwrap_or(0),
+    )
+}
+
 impl ChunkWorldHost for BridgeChunkWorldHost {
     fn create_world(
         &mut self,
@@ -271,17 +545,39 @@ impl ChunkWorldHost for BridgeChunkWorldHost {
         options: WorldCreateOptions,
     ) -> SdkResult<WorldUuid> {
         self.check_owner(owner)?;
-        <ChunkWorldEngine as ChunkWorldHost>::create_world(
+        if self.lifecycle_worlds.contains_key(world_id) {
+            return Err(SdkError::InvalidArgument(format!(
+                "world already exists: {world_id}"
+            )));
+        }
+        let generator = options.generator.clone();
+        let seed = options.seed;
+        let uuid = <ChunkWorldEngine as ChunkWorldHost>::create_world(
             &mut self.engine,
             owner,
             world_id,
             options,
-        )
+        )?;
+        self.last_owner = Some(owner.clone());
+        self.queue_world_open(
+            world_id.as_str(),
+            runtime_level_for(world_id, generator.as_deref(), seed),
+        );
+        Ok(uuid)
     }
 
     fn load_world(&mut self, owner: &ChunkTicketOwner, world_id: &WorldId) -> SdkResult<WorldUuid> {
         self.check_owner(owner)?;
-        <ChunkWorldEngine as ChunkWorldHost>::load_world(&mut self.engine, owner, world_id)
+        let uuid =
+            <ChunkWorldEngine as ChunkWorldHost>::load_world(&mut self.engine, owner, world_id)?;
+        self.last_owner = Some(owner.clone());
+        let generator = self.engine.world_generator(world_id).map(str::to_owned);
+        let seed = self.engine.world_seed(world_id);
+        self.queue_world_open(
+            world_id.as_str(),
+            runtime_level_for(world_id, generator.as_deref(), seed),
+        );
+        Ok(uuid)
     }
 
     fn unload_world(&mut self, owner: &ChunkTicketOwner, world_id: &WorldId) -> SdkResult<bool> {
@@ -289,7 +585,9 @@ impl ChunkWorldHost for BridgeChunkWorldHost {
         let unloaded =
             <ChunkWorldEngine as ChunkWorldHost>::unload_world(&mut self.engine, owner, world_id)?;
         if unloaded {
+            self.last_owner = Some(owner.clone());
             self.pending_loads.retain(|load| load.world != *world_id);
+            self.queue_world_unload(world_id.as_str());
         }
         Ok(unloaded)
     }
@@ -299,17 +597,26 @@ impl ChunkWorldHost for BridgeChunkWorldHost {
         let deleted =
             <ChunkWorldEngine as ChunkWorldHost>::delete_world(&mut self.engine, owner, world_id)?;
         if deleted {
+            self.last_owner = Some(owner.clone());
             self.pending_loads.retain(|load| load.world != *world_id);
+            self.lifecycle_worlds.remove(world_id);
+            self.queue_world_delete(world_id.as_str());
         }
         Ok(deleted)
     }
 
     fn world_uuid(&self, world_id: &WorldId) -> Option<WorldUuid> {
         <ChunkWorldEngine as ChunkWorldHost>::world_uuid(&self.engine, world_id)
+            .or_else(|| self.lifecycle_worlds.get(world_id).map(|world| world.uuid))
     }
 
     fn world_id_by_uuid(&self, uuid: &WorldUuid) -> Option<WorldId> {
-        <ChunkWorldEngine as ChunkWorldHost>::world_id_by_uuid(&self.engine, uuid)
+        <ChunkWorldEngine as ChunkWorldHost>::world_id_by_uuid(&self.engine, uuid).or_else(|| {
+            self.lifecycle_worlds
+                .iter()
+                .find(|(_, world)| world.uuid == *uuid)
+                .map(|(id, _)| id.clone())
+        })
     }
 
     fn with_world_by_uuid(&mut self, uuid: &WorldUuid, f: &mut dyn FnMut(&mut dyn World)) -> bool {
@@ -364,7 +671,7 @@ impl ChunkWorldHost for BridgeChunkWorldHost {
         request: PregenRequest,
     ) -> SdkResult<PregenJobId> {
         self.check_owner(owner)?;
-        if !self.engine.is_world_loaded(&request.world) {
+        if !self.is_world_loaded(&request.world) {
             return Err(SdkError::InvalidArgument(format!(
                 "chunk world {} is not loaded",
                 request.world
@@ -457,5 +764,155 @@ impl ChunkWorldHost for BridgeChunkWorldHost {
 
     fn cleanup_plugin(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
         BridgeChunkWorldHost::cleanup_plugin(self, plugin)
+    }
+}
+
+impl WorldLifecycleHost for BridgeChunkWorldHost {
+    fn provision(&mut self, spec: WorldSpec) -> SdkResult<WorldId> {
+        if Self::is_default_world(&spec.id) {
+            return Err(SdkError::InvalidArgument(format!(
+                "world id {} is reserved by the server",
+                spec.id
+            )));
+        }
+        if self.world_is_known(&spec.id) {
+            return Err(SdkError::InvalidArgument(format!(
+                "world already exists: {}",
+                spec.id
+            )));
+        }
+        let uuid = WorldUuid::for_world_id(&spec.id);
+        let dimension_type = dimension_type_for_environment(&spec.id, spec.environment);
+        let level = RuntimeLevel::new(
+            dimension_type,
+            runtime_generator_for(spec.generator.as_deref()),
+            spec.seed.unwrap_or(0),
+        );
+        self.lifecycle_worlds.insert(
+            spec.id.clone(),
+            LifecycleWorld {
+                generator: spec.generator,
+                seed: spec.seed,
+                environment: spec.environment,
+                loaded: true,
+                uuid,
+            },
+        );
+        self.pending_world_ops.push_back(PendingWorldOp::Open {
+            id: spec.id.as_str().to_owned(),
+            level,
+            attempts: 0,
+        });
+        Ok(spec.id)
+    }
+
+    fn reset(&mut self, plan: ResetPlan) -> SdkResult<()> {
+        if Self::is_default_world(&plan.world) {
+            return Err(SdkError::InvalidArgument(format!(
+                "cannot reset the reserved world {}",
+                plan.world
+            )));
+        }
+        if !self.world_is_known(&plan.world) {
+            return Err(SdkError::InvalidArgument(format!(
+                "world does not exist: {}",
+                plan.world
+            )));
+        }
+        if self.has_levels_below(&plan.world) {
+            return Err(SdkError::InvalidArgument(format!(
+                "cannot reset {}: levels below it exist",
+                plan.world
+            )));
+        }
+        self.evacuate_players(&plan.world)?;
+        let (generator, existing_seed, environment) =
+            if let Some(world) = self.lifecycle_worlds.get(&plan.world) {
+                (world.generator.clone(), world.seed, world.environment)
+            } else {
+                (
+                    self.engine.world_generator(&plan.world).map(str::to_owned),
+                    self.engine.world_seed(&plan.world),
+                    Environment::Normal,
+                )
+            };
+        let seed = plan.seed.or(existing_seed);
+        let generator = if plan.preserve_settings {
+            generator
+        } else if plan.regenerate {
+            None
+        } else {
+            generator
+        };
+        if plan.regenerate {
+            if let Some(owner) = self.last_owner.clone()
+                && (self.engine.world_ids().contains(&plan.world)
+                    || self.engine.stored_world_ids().contains(&plan.world))
+            {
+                let _ = <ChunkWorldEngine as ChunkWorldHost>::delete_world(
+                    &mut self.engine,
+                    &owner,
+                    &plan.world,
+                );
+                let world = sunrise_plugin_sdk::world::MockWorld::new(plan.world.clone());
+                let _ = self.engine.insert_world(world);
+            }
+            self.queue_world_delete(plan.world.as_str());
+            let level = RuntimeLevel::new(
+                dimension_type_for_environment(&plan.world, environment),
+                runtime_generator_for(generator.as_deref()),
+                seed.unwrap_or(0),
+            );
+            self.pending_world_ops.push_back(PendingWorldOp::Open {
+                id: plan.world.as_str().to_owned(),
+                level,
+                attempts: 0,
+            });
+        } else {
+            let level = RuntimeLevel::new(
+                dimension_type_for_environment(&plan.world, environment),
+                runtime_generator_for(generator.as_deref()),
+                seed.unwrap_or(0),
+            );
+            self.queue_world_open(plan.world.as_str(), level);
+        }
+        self.lifecycle_worlds.insert(
+            plan.world.clone(),
+            LifecycleWorld {
+                generator,
+                seed,
+                environment,
+                loaded: true,
+                uuid: WorldUuid::for_world_id(&plan.world),
+            },
+        );
+        Ok(())
+    }
+
+    fn delete(&mut self, world: &WorldId) -> SdkResult<bool> {
+        if Self::is_default_world(world) {
+            return Err(SdkError::InvalidArgument(format!(
+                "cannot delete the reserved world {world}"
+            )));
+        }
+        if self.has_levels_below(world) {
+            return Err(SdkError::InvalidArgument(format!(
+                "cannot delete {world}: levels below it exist"
+            )));
+        }
+        self.evacuate_players(world)?;
+        let in_lifecycle = self.lifecycle_worlds.remove(world).is_some();
+        let in_engine = self.engine.world_ids().contains(world)
+            || self.engine.stored_world_ids().contains(world);
+        if in_engine && let Some(owner) = self.last_owner.clone() {
+            let _ =
+                <ChunkWorldEngine as ChunkWorldHost>::delete_world(&mut self.engine, &owner, world);
+        }
+        if !in_lifecycle && !in_engine {
+            return Ok(false);
+        }
+        self.pending_loads.retain(|load| load.world != *world);
+        self.queue_world_delete(world.as_str());
+        Ok(true)
     }
 }

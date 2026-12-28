@@ -1,5 +1,7 @@
 //! Bridge host adapter for sidebar, team and boss bar displays.
 
+use std::collections::BTreeSet;
+
 use mod_api::{PlayerRef as ModPlayerRef, ServerHost};
 use sunrise_plugin_sdk::capabilities::HostTeardownToken;
 use sunrise_plugin_sdk::component::{Component, NamedColor};
@@ -10,10 +12,12 @@ use sunrise_plugin_sdk::display::{
 use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::feedback::{BossBar, BossBarColor, BossBarFlag, BossBarStyle};
 use sunrise_plugin_sdk::identity::PlayerId;
+use sunrise_plugin_sdk::scoreboard::TeamOptionStatus;
 
 #[derive(Default)]
 pub struct BridgeDisplayHost {
     engine: DisplayEngine,
+    viewer_sync: BTreeSet<BossBarHandle>,
 }
 
 impl BridgeDisplayHost {
@@ -24,6 +28,7 @@ impl BridgeDisplayHost {
     pub fn with_budget(budget: PacketBudget) -> Self {
         Self {
             engine: DisplayEngine::with_budget(budget),
+            viewer_sync: BTreeSet::new(),
         }
     }
 
@@ -53,17 +58,24 @@ impl BridgeDisplayHost {
 
     /// Removes every display object owned by `plugin` and revokes its generation.
     pub fn cleanup_plugin(&mut self, plugin: &str) -> usize {
-        self.engine.cleanup_plugin_direct(plugin)
+        let removed = self.engine.cleanup_plugin_direct(plugin);
+        self.viewer_sync
+            .retain(|handle| self.engine.boss_bar_viewers(*handle).is_some());
+        removed
     }
 
     pub fn cleanup_player(&mut self, player: PlayerId) -> usize {
-        self.engine.cleanup_player_direct(player)
+        let removed = self.engine.cleanup_player_direct(player);
+        self.viewer_sync
+            .retain(|handle| self.engine.boss_bar_viewers(*handle).is_some());
+        removed
     }
 
     /// Dispatches ready display packets to the native server.
     pub fn flush_to(&mut self, host: &mut dyn ServerHost) -> usize {
         self.engine.flush();
         let packets = self.engine.take_packets();
+        let mut viewers: BTreeSet<BossBarHandle> = std::mem::take(&mut self.viewer_sync);
         let mut applied = 0;
         for packet in packets {
             match packet {
@@ -114,8 +126,10 @@ impl BridgeDisplayHost {
                     if apply_boss_bar(host, &boss_bar_id(handle), &bar) {
                         applied += 1;
                     }
+                    viewers.insert(handle);
                 }
                 DisplayPacket::RemoveBossBar { handle } => {
+                    viewers.remove(&handle);
                     if let Some(bar) = host.boss_bar(&boss_bar_id(handle))
                         && bar.remove(&mut *host)
                     {
@@ -142,6 +156,9 @@ impl BridgeDisplayHost {
                 }
                 _ => {}
             }
+        }
+        for handle in viewers {
+            applied += sync_boss_bar_viewers(host, &self.engine, handle);
         }
         applied
     }
@@ -218,6 +235,64 @@ fn native_boss_bar_overlay(style: BossBarStyle) -> mod_api::BossBarOverlay {
     }
 }
 
+fn native_team_visibility(status: TeamOptionStatus) -> mod_api::TeamVisibility {
+    match status {
+        TeamOptionStatus::Always => mod_api::TeamVisibility::Always,
+        TeamOptionStatus::Never => mod_api::TeamVisibility::Never,
+        TeamOptionStatus::ForOtherTeams => mod_api::TeamVisibility::HideForOtherTeams,
+        TeamOptionStatus::ForOwnTeam => mod_api::TeamVisibility::HideForOwnTeam,
+        _ => mod_api::TeamVisibility::Always,
+    }
+}
+
+fn native_collision_rule(status: TeamOptionStatus) -> mod_api::CollisionRule {
+    match status {
+        TeamOptionStatus::Always => mod_api::CollisionRule::Always,
+        TeamOptionStatus::Never => mod_api::CollisionRule::Never,
+        TeamOptionStatus::ForOtherTeams => mod_api::CollisionRule::PushOtherTeams,
+        TeamOptionStatus::ForOwnTeam => mod_api::CollisionRule::PushOwnTeam,
+        _ => mod_api::CollisionRule::Always,
+    }
+}
+
+fn sync_boss_bar_viewers(
+    host: &mut dyn ServerHost,
+    engine: &DisplayEngine,
+    handle: BossBarHandle,
+) -> usize {
+    let Some(viewers) = engine.boss_bar_viewers(handle) else {
+        return 0;
+    };
+    let Some(native_bar) = host.boss_bar(&boss_bar_id(handle)) else {
+        return 0;
+    };
+    let current = native_bar.players(&*host).unwrap_or_default();
+    let current_ids: BTreeSet<PlayerId> = current
+        .iter()
+        .map(|player| PlayerId::new(player.uuid()))
+        .collect();
+    let mut applied = 0;
+    for player in current {
+        if !viewers.contains(&PlayerId::new(player.uuid()))
+            && native_bar.remove_player(&mut *host, player)
+        {
+            applied += 1;
+        }
+    }
+    for viewer in viewers {
+        if current_ids.contains(viewer) {
+            continue;
+        }
+        let Some(native_player) = resolve_player(&*host, *viewer) else {
+            continue;
+        };
+        if native_bar.add_player(&mut *host, native_player) {
+            applied += 1;
+        }
+    }
+    applied
+}
+
 fn apply_team(host: &mut dyn ServerHost, spec: &TeamSpec) -> bool {
     let team = match host.team(&spec.name) {
         Some(team) => team,
@@ -230,6 +305,15 @@ fn apply_team(host: &mut dyn ServerHost, spec: &TeamSpec) -> bool {
     let _ = team.set_prefix(&mut *host, native_text(&spec.prefix));
     let _ = team.set_suffix(&mut *host, native_text(&spec.suffix));
     let _ = team.set_color(&mut *host, spec.color.map(native_team_color));
+    let _ = team.set_friendly_fire(&mut *host, spec.friendly_fire);
+    let _ = team.set_see_friendly_invisibles(&mut *host, spec.see_friendly_invisibles);
+    let _ =
+        team.set_name_tag_visibility(&mut *host, native_team_visibility(spec.name_tag_visibility));
+    let _ = team.set_collision_rule(&mut *host, native_collision_rule(spec.collision_rule));
+    let _ = team.set_death_message_visibility(
+        &mut *host,
+        native_team_visibility(spec.death_message_visibility),
+    );
     for entry in &spec.entries {
         let _ = team.join(&mut *host, mod_api::ScoreHolder::Name(entry.clone()));
     }
@@ -315,6 +399,39 @@ impl DisplayHost for BridgeDisplayHost {
 
     fn remove_boss_bar(&mut self, owner: &DisplayOwner, handle: BossBarHandle) -> SdkResult<()> {
         <DisplayEngine as DisplayHost>::remove_boss_bar(&mut self.engine, owner, handle)
+    }
+
+    fn add_viewer(
+        &mut self,
+        owner: &DisplayOwner,
+        handle: BossBarHandle,
+        player: PlayerId,
+    ) -> SdkResult<()> {
+        <DisplayEngine as DisplayHost>::add_viewer(&mut self.engine, owner, handle, player)?;
+        self.viewer_sync.insert(handle);
+        Ok(())
+    }
+
+    fn remove_viewer(
+        &mut self,
+        owner: &DisplayOwner,
+        handle: BossBarHandle,
+        player: PlayerId,
+    ) -> SdkResult<()> {
+        <DisplayEngine as DisplayHost>::remove_viewer(&mut self.engine, owner, handle, player)?;
+        self.viewer_sync.insert(handle);
+        Ok(())
+    }
+
+    fn set_viewers(
+        &mut self,
+        owner: &DisplayOwner,
+        handle: BossBarHandle,
+        players: &[PlayerId],
+    ) -> SdkResult<()> {
+        <DisplayEngine as DisplayHost>::set_viewers(&mut self.engine, owner, handle, players)?;
+        self.viewer_sync.insert(handle);
+        Ok(())
     }
 
     fn show_boss_bar(&mut self, player: PlayerId, bar: &BossBar) -> SdkResult<()> {

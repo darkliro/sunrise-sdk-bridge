@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use mod_api::{
     ActiveEffect as ModActiveEffect, AttributeOperation as ModAttributeOperation,
@@ -17,6 +18,7 @@ use sunrise_plugin_sdk::entity::{
 };
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
+use sunrise_plugin_sdk::nbt::{NbtCompound, NbtValue};
 use sunrise_plugin_sdk::pdc::{NamespacedKey, PersistentDataContainer};
 use sunrise_plugin_sdk::potion::{PotionEffect, PotionEffectType};
 use sunrise_plugin_sdk::spatial::{Location, Vec3};
@@ -42,6 +44,70 @@ pub(crate) fn plain_text_from_mod_text(text: &mod_api::Text) -> String {
     out
 }
 
+pub fn mod_compound_to_nbt(compound: &mod_api::Compound) -> NbtCompound {
+    let mut out = NbtCompound::new();
+    for (key, value) in compound {
+        if let Some(value) = mod_tag_to_nbt(value) {
+            out.insert(key.to_string_lossy(), value);
+        }
+    }
+    out
+}
+
+pub fn mod_tag_to_nbt(tag: &mod_api::Tag) -> Option<NbtValue> {
+    Some(match tag {
+        mod_api::Tag::Byte(value) => NbtValue::Byte(*value),
+        mod_api::Tag::Short(value) => NbtValue::Short(*value),
+        mod_api::Tag::Int(value) => NbtValue::Int(*value),
+        mod_api::Tag::Long(value) => NbtValue::Long(*value),
+        mod_api::Tag::Float(value) => NbtValue::Float(f32::from_bits(*value)),
+        mod_api::Tag::Double(value) => NbtValue::Double(f64::from_bits(*value)),
+        mod_api::Tag::ByteArray(value) => {
+            NbtValue::ByteArray(value.iter().map(|byte| *byte as i8).collect())
+        }
+        mod_api::Tag::String(value) => NbtValue::String(value.to_string_lossy()),
+        mod_api::Tag::List(value) => {
+            NbtValue::List(value.iter().filter_map(mod_tag_to_nbt).collect())
+        }
+        mod_api::Tag::Compound(value) => NbtValue::Compound(mod_compound_to_nbt(value)),
+        mod_api::Tag::IntArray(value) => NbtValue::IntArray(value.clone()),
+        mod_api::Tag::LongArray(value) => NbtValue::LongArray(value.clone()),
+        mod_api::Tag::End => return None,
+    })
+}
+
+pub fn nbt_compound_to_mod(compound: &NbtCompound) -> mod_api::Compound {
+    let mut out = mod_api::Compound::new();
+    for (key, value) in compound.iter() {
+        if let Some(value) = nbt_value_to_mod(value) {
+            out.insert(mod_api::JavaString::from(key), value);
+        }
+    }
+    out
+}
+
+pub fn nbt_value_to_mod(value: &NbtValue) -> Option<mod_api::Tag> {
+    Some(match value {
+        NbtValue::Byte(value) => mod_api::Tag::Byte(*value),
+        NbtValue::Short(value) => mod_api::Tag::Short(*value),
+        NbtValue::Int(value) => mod_api::Tag::Int(*value),
+        NbtValue::Long(value) => mod_api::Tag::Long(*value),
+        NbtValue::Float(value) => mod_api::Tag::Float(value.to_bits()),
+        NbtValue::Double(value) => mod_api::Tag::Double(value.to_bits()),
+        NbtValue::ByteArray(value) => {
+            mod_api::Tag::ByteArray(value.iter().map(|byte| *byte as u8).collect())
+        }
+        NbtValue::String(value) => mod_api::Tag::String(mod_api::JavaString::from(value.as_str())),
+        NbtValue::List(value) => {
+            mod_api::Tag::List(value.iter().filter_map(nbt_value_to_mod).collect())
+        }
+        NbtValue::Compound(value) => mod_api::Tag::Compound(nbt_compound_to_mod(value)),
+        NbtValue::IntArray(value) => mod_api::Tag::IntArray(value.clone()),
+        NbtValue::LongArray(value) => mod_api::Tag::LongArray(value.clone()),
+        _ => return None,
+    })
+}
+
 pub(crate) fn mod_stack_view_to_sdk(
     host: &dyn Host,
     view: &ModItemStackView<'_>,
@@ -56,6 +122,11 @@ pub(crate) fn mod_stack_view_to_sdk(
     if view.damage() > 0 {
         stack = stack.with_damage(view.damage());
     }
+    if let Some(projected) = view.project()
+        && let Some(components) = projected.components()
+    {
+        stack.set_raw_components(mod_compound_to_nbt(components.as_nbt()));
+    }
     Some(stack)
 }
 
@@ -68,6 +139,10 @@ pub(crate) fn sdk_stack_to_mod(host: &dyn Host, stack: &ItemStack) -> Option<Mod
     let mut native = ModItemStack::new(key, u32::from(stack.amount))?;
     if let Some(damage) = stack.components.damage {
         native.set_damage(damage);
+    }
+    if !stack.raw_components.is_empty() {
+        let patch = nbt_compound_to_mod(&stack.raw_components);
+        native.set_components(patch).ok()?;
     }
     Some(native)
 }
@@ -262,6 +337,11 @@ pub struct EntityView<'a> {
     attributes: HashMap<Attribute, AttributeInstance>,
     original_attributes: HashMap<Attribute, AttributeInstance>,
     potion_effects: Vec<PotionEffect>,
+    scoreboard_tags: Vec<String>,
+    is_tamed: bool,
+    owner_uuid: Option<EntityUuid>,
+    dropped_item: Option<ItemStack>,
+    persistent_data: Option<Vec<u8>>,
 }
 
 impl<'a> EntityView<'a> {
@@ -277,6 +357,46 @@ impl<'a> EntityView<'a> {
             .flatten()
             .map(|text| Component::text(plain_text_from_mod_text(&text)));
         let snapshot = load_living_snapshot(&*host, entity);
+        let (scoreboard_tags, is_tamed, owner_uuid, dropped_item) = {
+            let host_ref: &dyn Host = &*host;
+            let scoreboard_tags = catch_unwind(AssertUnwindSafe(|| {
+                entity
+                    .tags(host_ref)
+                    .map(|tags| {
+                        tags.iter_utf16()
+                            .map(String::from_utf16_lossy)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            }))
+            .unwrap_or_default();
+            let (is_tamed, owner_uuid) =
+                catch_unwind(AssertUnwindSafe(|| match host_ref.living(entity) {
+                    Some(living) => (
+                        living.is_tamed(host_ref).unwrap_or(false),
+                        living.owner(host_ref).map(EntityUuid::new),
+                    ),
+                    None => (false, None),
+                }))
+                .unwrap_or((false, None));
+            let dropped_item = catch_unwind(AssertUnwindSafe(|| {
+                host_ref
+                    .item_entity(entity)
+                    .and_then(|item| {
+                        item.with_stack(host_ref, |view| mod_stack_view_to_sdk(host_ref, &view))
+                    })
+                    .flatten()
+            }))
+            .unwrap_or(None);
+            (scoreboard_tags, is_tamed, owner_uuid, dropped_item)
+        };
+        let persistent_data = catch_unwind(AssertUnwindSafe(|| {
+            entity
+                .nbt(&mut *host)
+                .filter(|compound| !compound.is_empty())
+                .and_then(|compound| mod_compound_to_nbt(&compound).to_bytes().ok())
+        }))
+        .unwrap_or(None);
         Self {
             host,
             entity,
@@ -287,6 +407,11 @@ impl<'a> EntityView<'a> {
             original_attributes: snapshot.attributes.clone(),
             attributes: snapshot.attributes,
             potion_effects: snapshot.potion_effects,
+            scoreboard_tags,
+            is_tamed,
+            owner_uuid,
+            dropped_item,
+            persistent_data,
         }
     }
 
@@ -394,6 +519,46 @@ impl Entity for EntityView<'_> {
 
     fn pdc_mut(&mut self) -> &mut PersistentDataContainer {
         &mut self.pdc
+    }
+
+    fn persistent_data(&self) -> Option<&[u8]> {
+        self.persistent_data.as_deref()
+    }
+
+    fn set_persistent_data(&mut self, data: Option<Vec<u8>>) -> bool {
+        let Some(bytes) = data else {
+            return self.persistent_data.is_none();
+        };
+        let Ok(nbt) = NbtCompound::from_bytes(&bytes) else {
+            return false;
+        };
+        let compound = nbt_compound_to_mod(&nbt);
+        let applied = catch_unwind(AssertUnwindSafe(|| {
+            self.entity.merge_nbt(&mut *self.host, compound)
+        }))
+        .unwrap_or(false);
+        if applied {
+            self.persistent_data = Some(bytes);
+            true
+        } else {
+            self.persistent_data.as_deref() == Some(bytes.as_slice())
+        }
+    }
+
+    fn scoreboard_tags(&self) -> &[String] {
+        &self.scoreboard_tags
+    }
+
+    fn is_tamed(&self) -> bool {
+        self.is_tamed
+    }
+
+    fn owner_uuid(&self) -> Option<EntityUuid> {
+        self.owner_uuid
+    }
+
+    fn dropped_item(&self) -> Option<&ItemStack> {
+        self.dropped_item.as_ref()
     }
 
     fn is_glowing(&self) -> bool {

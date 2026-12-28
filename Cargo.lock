@@ -1425,14 +1425,15 @@ dependencies = [
 
 [[package]]
 name = "sunrise-plugin-sdk"
-version = "8.1.3"
+version = "8.2.0"
+source = "git+https://github.com/darkliro/sunrise-plugin-sdk?tag=v8.2.0#502ab273b6bd09f9a992fa1461c814d712079fa9"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "sunrise-sdk-bridge"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "sunrise-chunky",
  "sunrise-claims",

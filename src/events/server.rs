@@ -26,15 +26,25 @@ pub fn on_server_tick_phase(ctx: &mut ActiveBridgeContext<'_>, tick_end: bool) {
             let _ = plugins.enable_all(&mut **inner_ctx);
         }
     }
+    let tick = ctx.state.aux.folia.current_tick().saturating_add(1);
     if !tick_end {
         crate::host::worlds::set_tick_phase(TickPhase::PreTick);
         ctx.state.aux.folia.begin_tick();
+        ctx.state.aux.metrics.on_server_tick_start(tick);
+        ctx.state.aux.faults.begin_tick(tick);
+        ctx.state
+            .aux
+            .faults
+            .touch_heartbeat(tick, crate::host::audit::unix_millis());
         return;
     }
     crate::host::worlds::set_tick_phase(TickPhase::PostTick);
     ctx.state.scheduler.tick();
-
-    let tick = ctx.state.aux.folia.current_tick().saturating_add(1);
+    ctx.state.aux.metrics.on_server_tick_end();
+    ctx.state
+        .aux
+        .faults
+        .touch_heartbeat(tick, crate::host::audit::unix_millis());
     let due = ctx.state.aux.folia.take_due_tasks(tick);
     let out = due.run(ctx);
     ctx.state.aux.folia.finish_due(out);
@@ -61,12 +71,18 @@ pub fn on_server_tick_phase(ctx: &mut ActiveBridgeContext<'_>, tick_end: bool) {
         let _ = aux.network.flush_to(host);
     }
     let _ = aux.feedback.flush_to(host);
+    let _ = aux.advancement.flush_to(host);
+    let _ = aux.chat.flush_to(host);
+    let _ = aux.profile.flush_to(host);
+    aux.snapshot.flush_to(host);
+    let _ = aux.audit.flush();
 }
 
 pub fn on_server_started(
     ctx: &mut ActiveBridgeContext<'_>,
     _event: &mut mod_api::ServerStartedEvent,
 ) {
+    let _ = ctx.state.aux.escrow.recover_on_startup();
     let mut event = ServerLoadEvent::new(ServerLoadType::Startup);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let _ = dispatch_event_observe(ctx, &mut event);
@@ -94,12 +110,35 @@ pub fn on_permissions_changed(
 
 pub fn on_server_stopping(ctx: &mut ActiveBridgeContext<'_>) {
     disable_plugins_on_stop(ctx);
+    ctx.state.aux.faults.begin_drain();
     if let Some(host) = ctx.host.as_server_mut() {
         let aux = &mut ctx.state.aux;
+        let _ = aux.advancement.flush_to(host);
+        let _ = aux.chat.flush_to(host);
+        let _ = aux.profile.flush_to(host);
         let _ = aux.hologram.flush_to(host);
         let _ = aux.display.flush_to(host);
         let _ = aux.effect.flush_to(host);
+        aux.snapshot.flush_to(host);
+        let _ = aux.audit.flush();
     }
+    ctx.state.aux.faults.complete_drain();
+}
+
+pub fn on_server_stopped(
+    ctx: &mut ActiveBridgeContext<'_>,
+    _event: &mut mod_api::ServerStoppedEvent,
+) {
+    ctx.state.aux.snapshot.server_stopped();
+    ctx.state.aux.faults.stop();
+    if let Some(host) = ctx.host.as_server_mut() {
+        let aux = &mut ctx.state.aux;
+        let _ = aux.chat.flush_to(host);
+        let _ = aux.profile.flush_to(host);
+        let _ = aux.audit.flush();
+    }
+    let _ = ctx.state.aux.profile.save_directory();
+    let _ = ctx.state.aux.audit.flush();
 }
 
 pub(crate) fn disable_plugins_on_stop(ctx: &mut ActiveBridgeContext<'_>) {

@@ -284,6 +284,7 @@ pub fn on_entity_join_level(
         entity_id: entity_id(event.subject.id().get()),
         entity_type: parse_key(event.kind),
         location: location_for(event.dimension, event.pos),
+        loaded_from_disk: event.loaded_from_disk,
         cancelled: event.cancelled,
     };
     dispatch_cancellable(ctx, &mut sdk_event);
@@ -309,6 +310,11 @@ pub fn on_living_death(
     ctx: &mut ActiveBridgeContext<'_>,
     event: &mut mod_api::LivingDeathEvent<'_>,
 ) {
+    let _ = ctx
+        .state
+        .aux
+        .inventory_tx
+        .on_entity_death(entity_id(event.entity));
     let mut sdk_event = EntityDeathEvent {
         entity_id: entity_id(event.entity),
         entity_type: parse_key(event.kind),
@@ -342,6 +348,7 @@ pub fn on_living_death(
         };
         dispatch_cancellable(ctx, &mut death_event);
         event.cancelled = death_event.cancelled;
+        let _ = ctx.state.aux.inventory_tx.on_player_death(player);
     }
 }
 

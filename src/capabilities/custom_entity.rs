@@ -4,7 +4,7 @@ use sunrise_plugin_sdk::capabilities::HostTeardownToken;
 use sunrise_plugin_sdk::custom_entity::{
     CustomEntityEngine, CustomEntityHandle, CustomEntityHost, CustomEntityOwner,
 };
-use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::identity::WorldId;
 use sunrise_plugin_sdk::nbt::NbtCompound;
 use sunrise_plugin_sdk::spatial::Location;
@@ -46,11 +46,13 @@ impl BridgeCustomEntityHost {
 
     pub fn update_nbt_entity(
         &mut self,
-        owner: &CustomEntityOwner,
-        handle: CustomEntityHandle,
-        nbt: &NbtCompound,
+        _owner: &CustomEntityOwner,
+        _handle: CustomEntityHandle,
+        _nbt: &NbtCompound,
     ) -> SdkResult<()> {
-        self.engine.update_nbt_entity(owner, handle, nbt)
+        Err(SdkError::Unsupported(
+            "bounded NBT custom entity updates are not supported by this host".to_owned(),
+        ))
     }
 
     pub fn cleanup_chunk_direct(&mut self, world: WorldId, chunk: (i32, i32)) -> usize {
@@ -66,20 +68,24 @@ impl BridgeCustomEntityHost {
 impl CustomEntityHost for BridgeCustomEntityHost {
     fn spawn_nbt_entity(
         &mut self,
-        owner: &CustomEntityOwner,
-        world: &WorldId,
-        location: &Location,
-        nbt: &NbtCompound,
+        _owner: &CustomEntityOwner,
+        _world: &WorldId,
+        _location: &Location,
+        _nbt: &NbtCompound,
     ) -> SdkResult<CustomEntityHandle> {
-        self.engine.spawn_nbt_entity(owner, world, location, nbt)
+        Err(SdkError::Unsupported(
+            "bounded NBT custom entity spawning is not supported by this host".to_owned(),
+        ))
     }
 
     fn remove_nbt_entity(
         &mut self,
-        owner: &CustomEntityOwner,
-        handle: CustomEntityHandle,
+        _owner: &CustomEntityOwner,
+        _handle: CustomEntityHandle,
     ) -> SdkResult<()> {
-        self.engine.remove_nbt_entity(owner, handle)
+        Err(SdkError::Unsupported(
+            "bounded NBT custom entity removal is not supported by this host".to_owned(),
+        ))
     }
 
     fn custom_entity_count(&self, owner: &CustomEntityOwner) -> usize {

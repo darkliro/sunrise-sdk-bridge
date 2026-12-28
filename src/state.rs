@@ -21,12 +21,20 @@ use crate::capabilities::display::BridgeDisplayHost;
 use crate::capabilities::effect::BridgeEffectHost;
 use crate::capabilities::enchantment::BridgeEnchantmentHost;
 use crate::capabilities::hologram::BridgeHologramHost;
-use crate::capabilities::inventory_tx::BridgeInventoryTxHost;
+use crate::capabilities::inventory_tx::{BridgeEscrowHost, BridgeInventoryTxHost};
 use crate::capabilities::loot::BridgeLootHost;
 use crate::capabilities::network::BridgeNetworkHost;
+use crate::host::admin_console::BridgeAdminConsoleHost;
+use crate::host::audit::BridgeAuditSink;
+use crate::host::chat::BridgeChatDeliveryHost;
 use crate::host::config::BridgeConfigStore;
+use crate::host::faults::BridgeFaultGovernor;
 use crate::host::feedback::{BridgeFeedbackSink, BridgeLogger};
+use crate::host::metrics::BridgeMetricsState;
 use crate::host::permissions::BridgePermissionProvider;
+use crate::host::profile::BridgePlayerProfileHost;
+use crate::host::provenance::BridgeActorProvenanceHost;
+use crate::host::snapshot::BridgeWorldSnapshotHost;
 use crate::scheduler::BridgeFoliaScheduler;
 
 /// Persistent bridge state shared across every native hook callback.
@@ -71,6 +79,78 @@ impl BridgeState {
     pub fn batch_host_mut(&mut self) -> &mut BridgeBatchHost {
         &mut self.aux.batch
     }
+
+    pub fn metrics(&self) -> &BridgeMetricsState {
+        &self.aux.metrics
+    }
+
+    pub fn fault_governor(&self) -> &BridgeFaultGovernor {
+        &self.aux.faults
+    }
+
+    pub fn audit_sink(&self) -> &BridgeAuditSink {
+        &self.aux.audit
+    }
+
+    pub fn admin_console(&self) -> &BridgeAdminConsoleHost {
+        &self.aux.admin_console
+    }
+
+    pub fn chat_delivery(&self) -> &BridgeChatDeliveryHost {
+        &self.aux.chat
+    }
+
+    pub fn player_profiles(&self) -> &BridgePlayerProfileHost {
+        &self.aux.profile
+    }
+
+    pub fn provenance(&self) -> &BridgeActorProvenanceHost {
+        &self.aux.provenance
+    }
+
+    pub fn world_snapshots(&self) -> &BridgeWorldSnapshotHost {
+        &self.aux.snapshot
+    }
+
+    pub fn escrow(&self) -> &BridgeEscrowHost {
+        &self.aux.escrow
+    }
+
+    pub fn metrics_mut(&mut self) -> &mut BridgeMetricsState {
+        &mut self.aux.metrics
+    }
+
+    pub fn fault_governor_mut(&mut self) -> &mut BridgeFaultGovernor {
+        &mut self.aux.faults
+    }
+
+    pub fn audit_sink_mut(&mut self) -> &mut BridgeAuditSink {
+        &mut self.aux.audit
+    }
+
+    pub fn admin_console_mut(&mut self) -> &mut BridgeAdminConsoleHost {
+        &mut self.aux.admin_console
+    }
+
+    pub fn chat_delivery_mut(&mut self) -> &mut BridgeChatDeliveryHost {
+        &mut self.aux.chat
+    }
+
+    pub fn player_profiles_mut(&mut self) -> &mut BridgePlayerProfileHost {
+        &mut self.aux.profile
+    }
+
+    pub fn provenance_mut(&mut self) -> &mut BridgeActorProvenanceHost {
+        &mut self.aux.provenance
+    }
+
+    pub fn world_snapshots_mut(&mut self) -> &mut BridgeWorldSnapshotHost {
+        &mut self.aux.snapshot
+    }
+
+    pub fn escrow_mut(&mut self) -> &mut BridgeEscrowHost {
+        &mut self.aux.escrow
+    }
 }
 
 impl Default for BridgeState {
@@ -107,11 +187,20 @@ pub(crate) struct AuxState {
     pub(crate) display: BridgeDisplayHost,
     pub(crate) hologram: BridgeHologramHost,
     pub(crate) inventory_tx: BridgeInventoryTxHost,
+    pub(crate) escrow: BridgeEscrowHost,
     pub(crate) network: BridgeNetworkHost,
     pub(crate) custom_entity: BridgeCustomEntityHost,
     pub(crate) advancement: BridgeAdvancementHost,
     pub(crate) loot: BridgeLootHost,
     pub(crate) enchantment: BridgeEnchantmentHost,
+    pub(crate) metrics: BridgeMetricsState,
+    pub(crate) faults: BridgeFaultGovernor,
+    pub(crate) audit: BridgeAuditSink,
+    pub(crate) admin_console: BridgeAdminConsoleHost,
+    pub(crate) chat: BridgeChatDeliveryHost,
+    pub(crate) profile: BridgePlayerProfileHost,
+    pub(crate) provenance: BridgeActorProvenanceHost,
+    pub(crate) snapshot: BridgeWorldSnapshotHost,
     pub(crate) dispatch_depth: usize,
 }
 
@@ -121,7 +210,7 @@ impl AuxState {
         Self {
             config: BridgeConfigStore::new(&data_dir),
             logger: BridgeLogger::new(),
-            data_dir,
+            data_dir: data_dir.clone(),
             recipes: RecipeRegistry::new(),
             bans: BanList::new(BanType::Name),
             whitelist: Whitelist::new(false),
@@ -135,11 +224,20 @@ impl AuxState {
             display: BridgeDisplayHost::new(),
             hologram: BridgeHologramHost::new(),
             inventory_tx: BridgeInventoryTxHost::new(),
+            escrow: BridgeEscrowHost::with_data_dir(&data_dir),
             network: BridgeNetworkHost::new(),
             custom_entity: BridgeCustomEntityHost::new(),
             advancement: BridgeAdvancementHost::new(),
             loot: BridgeLootHost::new(),
             enchantment: BridgeEnchantmentHost::new(),
+            metrics: BridgeMetricsState::new(),
+            faults: BridgeFaultGovernor::new(),
+            audit: BridgeAuditSink::new(&data_dir),
+            admin_console: BridgeAdminConsoleHost::new(),
+            chat: BridgeChatDeliveryHost::new(),
+            profile: BridgePlayerProfileHost::with_data_dir(&data_dir),
+            provenance: BridgeActorProvenanceHost::new(),
+            snapshot: BridgeWorldSnapshotHost::with_root(data_dir.join("snapshots")),
             dispatch_depth: 0,
         }
     }
@@ -147,6 +245,10 @@ impl AuxState {
     pub(crate) fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
         let data_dir = data_dir.into();
         self.config = BridgeConfigStore::new(&data_dir);
+        self.audit = BridgeAuditSink::new(&data_dir);
+        self.profile = BridgePlayerProfileHost::with_data_dir(&data_dir);
+        self.escrow = BridgeEscrowHost::with_data_dir(&data_dir);
+        self.snapshot = BridgeWorldSnapshotHost::with_root(data_dir.join("snapshots"));
         self.data_dir = data_dir;
         self
     }

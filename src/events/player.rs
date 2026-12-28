@@ -10,6 +10,7 @@ use sunrise_plugin_sdk::events::player::{
     PlayerRespawnEvent, PlayerTeleportEvent, TeleportCause,
 };
 use sunrise_plugin_sdk::identity::PlayerId;
+use sunrise_plugin_sdk::provenance::ActorProvenanceHost;
 use sunrise_plugin_sdk::spatial::Location;
 
 use crate::host::worlds::world_id_for;
@@ -33,14 +34,6 @@ fn plain_text_from_mod_text(text: &mod_api::Text) -> String {
         out.push_str(&plain_text_from_mod_text(child));
     }
     out
-}
-
-fn component_from_mod_text(text: &mod_api::Text) -> Component {
-    Component::text(plain_text_from_mod_text(text))
-}
-
-fn mod_text_from_component(component: &Component) -> mod_api::Text {
-    mod_api::Text::literal(component.to_plain_text())
 }
 
 fn dispatch_player_join(ctx: &mut ActiveBridgeContext<'_>, player: PlayerId) {
@@ -84,7 +77,16 @@ pub fn on_player_logged_in(
     ctx: &mut ActiveBridgeContext<'_>,
     event: &mut mod_api::PlayerLoggedInEvent<'_>,
 ) {
-    dispatch_player_join(ctx, PlayerId::new(event.player));
+    let player = PlayerId::new(event.player);
+    dispatch_player_join(ctx, player);
+    let _ = ctx.state.aux.profile.on_player_join(player, event.name);
+    ctx.state.aux.provenance.register_player(player);
+    ctx.state.aux.inventory_tx.on_player_join(player);
+    ctx.state.aux.chat.enable_chat(player);
+    let crate::runtime::ActiveBridgeContext { host, state, .. } = ctx;
+    if let crate::runtime::BridgeHost::Server(server) = host {
+        let _ = state.aux.profile.load_from_native(&**server, player);
+    }
 }
 
 pub fn on_player_logged_out(
@@ -103,6 +105,10 @@ pub fn on_player_logged_out(
     ctx.state.aux.effect.cleanup_player(player);
     ctx.state.aux.hologram.cleanup_player(player);
     ctx.state.aux.feedback.cleanup_player(player);
+    ctx.state.aux.chat.clear_player(player);
+    ctx.state.aux.provenance.clear_provenance();
+    ctx.state.aux.inventory_tx.on_player_quit(player);
+    let _ = ctx.state.aux.profile.on_player_quit(player);
 }
 
 pub fn on_player_kicked(
@@ -121,7 +127,7 @@ pub fn on_player_kicked(
 }
 
 pub fn on_server_chat(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::ServerChatEvent<'_>) {
-    let message = component_from_mod_text(event.message);
+    let message = crate::host::chat::mod_text_to_component(event.message);
     let mut sdk_event = AsyncChatEvent {
         player: PlayerId::new(event.player),
         original_message: message.clone(),
@@ -135,7 +141,7 @@ pub fn on_server_chat(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::Se
     }));
     event.cancelled = sdk_event.cancelled;
     if sdk_event.message != sdk_event.original_message {
-        *event.message = mod_text_from_component(&sdk_event.message);
+        *event.message = crate::host::chat::component_to_mod_text(&sdk_event.message);
     }
 }
 

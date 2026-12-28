@@ -106,7 +106,6 @@ enum NativeArgKind {
     ColumnPos,
     Rotation,
     Id,
-    Custom(String),
     Other(String),
 }
 
@@ -182,9 +181,9 @@ fn native_arg_kind(kind: &str) -> (NativeArgKind, Option<ArgumentType>) {
         (NativeArgKind::Entities, Some(ArgumentType::EntitySelector))
     } else if kind == "block_pos" {
         (NativeArgKind::BlockPos, Some(ArgumentType::BlockPosition))
-    } else if kind == "vec3" {
+    } else if kind == "vec3" || kind == "vec3_uncentered" {
         (NativeArgKind::Vec3, Some(ArgumentType::BlockPosition))
-    } else if kind == "vec2" {
+    } else if kind == "vec2" || kind == "vec2_uncentered" {
         (NativeArgKind::Vec2, None)
     } else if kind == "column_pos" {
         (NativeArgKind::ColumnPos, None)
@@ -194,8 +193,6 @@ fn native_arg_kind(kind: &str) -> (NativeArgKind, Option<ArgumentType>) {
         (NativeArgKind::Id, Some(ArgumentType::Word))
     } else if kind.starts_with("resource") {
         (NativeArgKind::Word, Some(ArgumentType::Word))
-    } else if kind.contains(':') {
-        (NativeArgKind::Custom(kind.to_owned()), None)
     } else {
         (NativeArgKind::Other(kind.to_owned()), None)
     }
@@ -263,12 +260,13 @@ fn arg_usage(arg: &ArgSpec) -> String {
     let mut usage = String::new();
     usage.push(if arg.required { '<' } else { '[' });
     usage.push_str(&arg.name);
-    if let Some(arg_type) = &arg.arg_type
-        && let Some(kind) = sdk_type_kind(arg_type)
-    {
-        usage.push(':');
-        usage.push_str(&kind);
-    }
+    let kind = arg
+        .arg_type
+        .as_ref()
+        .and_then(sdk_type_kind)
+        .unwrap_or_else(|| "word".to_owned());
+    usage.push(':');
+    usage.push_str(&kind);
     usage.push(if arg.required { '>' } else { ']' });
     usage
 }
@@ -327,11 +325,12 @@ fn augment_usage(usage: &str, spec: &CommandSpec) -> String {
             {
                 if !body.contains(':') {
                     if let Some(arg) = find_arg(spec, body) {
-                        if let Some(kind) = arg.arg_type.as_ref().and_then(sdk_type_kind) {
-                            format!("{open}{body}:{kind}{close}")
-                        } else {
-                            token.to_owned()
-                        }
+                        let kind = arg
+                            .arg_type
+                            .as_ref()
+                            .and_then(sdk_type_kind)
+                            .unwrap_or_else(|| "word".to_owned());
+                        format!("{open}{body}:{kind}{close}")
                     } else {
                         token.to_owned()
                     }
@@ -776,13 +775,6 @@ fn parse_native_argument_value(
             Some(token) => Value::String(token.to_owned()),
             None => Value::String(String::new()),
         },
-        NativeArgKind::Custom(kind) => {
-            let value = next_token(tokens, index).unwrap_or("").to_owned();
-            Value::Custom {
-                kind: kind.clone(),
-                value,
-            }
-        }
     };
     mod_api::CommandArgument::new(def.name.clone(), value)
 }
@@ -1043,7 +1035,7 @@ mod tests {
             assert_eq!(commands.len(), 1);
             assert_eq!(commands[0].mod_id, BRIDGE_MOD_ID);
             let (command, executor) = split_command_registration(commands.remove(0).answer);
-            assert_eq!(command.usage, "sdkcmd <value>");
+            assert_eq!(command.usage, "sdkcmd <value:word>");
             let invocation = mod_api::CommandInvocation::new(
                 vec!["sdkcmd".to_owned()],
                 vec![mod_api::CommandArgument::new(
@@ -1074,7 +1066,7 @@ mod tests {
             mod_api::dispatch_register_commands(&mut host, &mut commands);
             assert_eq!(commands.len(), 1);
             let (command, _) = split_command_registration(commands.remove(0).answer);
-            assert_eq!(command.usage, "sdkcmd <value>");
+            assert_eq!(command.usage, "sdkcmd <value:word>");
             assert_eq!(hits.load(Ordering::SeqCst), 1);
         });
     }

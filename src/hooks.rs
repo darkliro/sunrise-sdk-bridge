@@ -101,6 +101,68 @@ impl Hooks for BridgeMod {
         );
     }
 
+    fn server_stopped(&self, host: &mut dyn ServerHost, event: &mut mod_api::ServerStoppedEvent) {
+        dispatch_server_event!(self, host, ctx, events::on_server_stopped(ctx, event));
+    }
+
+    fn world_saved(&self, host: &mut dyn ServerHost, event: &mut mod_api::WorldSavedEvent) {
+        dispatch_server_event!(self, host, ctx, events::on_world_saved(ctx, event));
+    }
+
+    fn living_knockback(
+        &self,
+        level: &mut dyn mod_api::LevelRandomHost,
+        event: &mut mod_api::LivingKnockbackEvent<'_>,
+    ) -> Flow {
+        let level: &dyn mod_api::LevelHost = &*level;
+        dispatch_level_event!(
+            self,
+            level,
+            ctx,
+            events::combat::on_living_knockback(ctx, event)
+        );
+        flow_for(event.cancelled)
+    }
+
+    fn explosion_knockback(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::ExplosionKnockbackEvent<'_>,
+    ) {
+        dispatch_server_event!(
+            self,
+            host,
+            ctx,
+            events::combat::on_explosion_knockback(ctx, event)
+        );
+    }
+
+    fn player_velocity(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerVelocityEvent<'_>,
+    ) {
+        dispatch_server_event!(
+            self,
+            host,
+            ctx,
+            events::combat::on_player_velocity(ctx, event)
+        );
+    }
+
+    fn critical_hit(&self, host: HostSide, event: &mut mod_api::CriticalHitEvent<'_>) {
+        if let HostSide::Server(host) = host {
+            dispatch_server_event!(self, host, ctx, events::combat::on_critical_hit(ctx, event));
+        }
+    }
+
+    fn sweep_attack(&self, host: HostSide, event: &mut mod_api::SweepAttackEvent<'_>) -> Flow {
+        if let HostSide::Server(host) = host {
+            dispatch_server_event!(self, host, ctx, events::combat::on_sweep_attack(ctx, event));
+        }
+        flow_for(event.cancelled)
+    }
+
     fn permissions_changed(
         &self,
         host: &mut dyn ServerHost,
@@ -763,6 +825,28 @@ impl Hooks for BridgeMod {
                 .flatten();
         }
         None
+    }
+
+    fn level_tick_pre(&self, host: HostSide, event: &mut mod_api::LevelTickPreEvent) {
+        if let HostSide::Server(host) = host {
+            dispatch_server_event!(
+                self,
+                host,
+                ctx,
+                events::world::on_level_tick_pre(ctx, event)
+            );
+        }
+    }
+
+    fn level_tick_post(&self, host: HostSide, event: &mut mod_api::LevelTickPostEvent) {
+        if let HostSide::Server(host) = host {
+            dispatch_server_event!(
+                self,
+                host,
+                ctx,
+                events::world::on_level_tick_post(ctx, event)
+            );
+        }
     }
 
     fn level_load(&self, host: &mut dyn ServerHost, event: &mut mod_api::LevelLoadEvent<'_>) {

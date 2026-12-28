@@ -1,9 +1,18 @@
 //! Host and player lifecycle bridge seams.
 
+pub mod admin_console;
+pub mod audit;
+pub mod chat;
 pub mod config;
+pub mod faults;
 pub mod feedback;
+pub mod metrics;
 pub mod permissions;
 pub mod players;
+pub mod profile;
+pub mod provenance;
+pub mod registry;
+pub mod snapshot;
 pub mod worlds;
 
 use std::path::Path;
@@ -23,13 +32,16 @@ use sunrise_plugin_sdk::folia::{
     RegionScheduler,
 };
 use sunrise_plugin_sdk::identity::{PlayerId, PlayerRef, WorldId};
+use sunrise_plugin_sdk::item::MaterialId;
 use sunrise_plugin_sdk::lifecycle::PluginLogger;
+use sunrise_plugin_sdk::pdc::NamespacedKey;
 use sunrise_plugin_sdk::permission::PermissionProvider;
 use sunrise_plugin_sdk::player::{OfflinePlayer, Player};
 use sunrise_plugin_sdk::plugin::ServiceRegistry;
 use sunrise_plugin_sdk::recipe::RecipeRegistry;
 use sunrise_plugin_sdk::scoreboard::Scoreboard;
 use sunrise_plugin_sdk::server::{CommandHost, DynScheduler, PluginHost, ServerContext, TickPhase};
+use sunrise_plugin_sdk::tags::{MobCategory, RegistryLookup};
 use sunrise_plugin_sdk::world::{ContainerWorld, World};
 
 use crate::runtime::ActiveBridgeContext;
@@ -63,7 +75,52 @@ pub fn cleanup_plugin(ctx: &mut ActiveBridgeContext<'_>, name: &str) {
     ctx.state.aux.advancement.cleanup_plugin(name);
     ctx.state.aux.loot.cleanup_plugin(name);
     ctx.state.aux.enchantment.cleanup_plugin(name);
+    ctx.state.aux.admin_console.cleanup_plugin(name);
+    ctx.state.aux.snapshot.cleanup_plugin(name);
+    ctx.state.aux.faults.reset_plugin(name);
     ctx.state.aux.folia.cancel_plugin(name);
+}
+
+impl RegistryLookup for ActiveBridgeContext<'_> {
+    fn item_in_tag(&self, item: &MaterialId, tag: &NamespacedKey) -> bool {
+        self.shared_host()
+            .is_some_and(|host| registry::BridgeRegistryLookup::new(host).item_in_tag(item, tag))
+    }
+
+    fn item_tags(&self, item: &MaterialId) -> Vec<NamespacedKey> {
+        self.shared_host()
+            .map(|host| registry::BridgeRegistryLookup::new(host).item_tags(item))
+            .unwrap_or_default()
+    }
+
+    fn block_in_tag(&self, block: &MaterialId, tag: &NamespacedKey) -> bool {
+        self.shared_host()
+            .is_some_and(|host| registry::BridgeRegistryLookup::new(host).block_in_tag(block, tag))
+    }
+
+    fn block_tags(&self, block: &MaterialId) -> Vec<NamespacedKey> {
+        self.shared_host()
+            .map(|host| registry::BridgeRegistryLookup::new(host).block_tags(block))
+            .unwrap_or_default()
+    }
+
+    fn entity_type_in_tag(&self, entity_type: &NamespacedKey, tag: &NamespacedKey) -> bool {
+        self.shared_host().is_some_and(|host| {
+            registry::BridgeRegistryLookup::new(host).entity_type_in_tag(entity_type, tag)
+        })
+    }
+
+    fn entity_type_tags(&self, entity_type: &NamespacedKey) -> Vec<NamespacedKey> {
+        self.shared_host()
+            .map(|host| registry::BridgeRegistryLookup::new(host).entity_type_tags(entity_type))
+            .unwrap_or_default()
+    }
+
+    fn entity_type_category(&self, entity_type: &NamespacedKey) -> Option<MobCategory> {
+        self.shared_host().and_then(|host| {
+            registry::BridgeRegistryLookup::new(host).entity_type_category(entity_type)
+        })
+    }
 }
 
 impl ServerContext for ActiveBridgeContext<'_> {
@@ -139,6 +196,64 @@ impl ServerContext for ActiveBridgeContext<'_> {
         Some(&mut self.state.aux.enchantment)
     }
 
+    fn server_metrics_host(
+        &mut self,
+    ) -> Option<&mut dyn sunrise_plugin_sdk::server_metrics::ServerMetricsHost> {
+        Some(&mut self.state.aux.metrics)
+    }
+
+    fn world_snapshot_host(
+        &mut self,
+    ) -> Option<&mut dyn sunrise_plugin_sdk::world_snapshot::WorldSnapshotHost> {
+        Some(&mut self.state.aux.snapshot)
+    }
+
+    fn world_lifecycle_host(
+        &mut self,
+    ) -> Option<&mut dyn sunrise_plugin_sdk::world_snapshot::WorldLifecycleHost> {
+        Some(&mut self.state.aux.chunk_world)
+    }
+
+    fn registry_lookup(&mut self) -> Option<&mut dyn RegistryLookup> {
+        Some(self)
+    }
+
+    fn chat_delivery_host(
+        &mut self,
+    ) -> Option<&mut dyn sunrise_plugin_sdk::chat::ChatDeliveryHost> {
+        Some(&mut self.state.aux.chat)
+    }
+
+    fn escrow_host(&mut self) -> Option<&mut dyn sunrise_plugin_sdk::escrow::EscrowHost> {
+        Some(&mut self.state.aux.escrow)
+    }
+
+    fn player_profile_host(
+        &mut self,
+    ) -> Option<&mut dyn sunrise_plugin_sdk::profile::PlayerProfileHost> {
+        Some(&mut self.state.aux.profile)
+    }
+
+    fn actor_provenance_host(
+        &mut self,
+    ) -> Option<&mut dyn sunrise_plugin_sdk::provenance::ActorProvenanceHost> {
+        Some(&mut self.state.aux.provenance)
+    }
+
+    fn fault_governor(&mut self) -> Option<&mut dyn sunrise_plugin_sdk::ops::FaultGovernor> {
+        Some(&mut self.state.aux.faults)
+    }
+
+    fn audit_sink(&mut self) -> Option<&mut dyn sunrise_plugin_sdk::ops::AuditSink> {
+        Some(&mut self.state.aux.audit)
+    }
+
+    fn admin_console_host(
+        &mut self,
+    ) -> Option<&mut dyn sunrise_plugin_sdk::admin_panel::AdminConsoleHost> {
+        Some(&mut self.state.aux.admin_console)
+    }
+
     fn player_by_entity(&self, id: EntityId) -> Option<PlayerId> {
         self.server_host_ref()
             .and_then(|host| players::player_by_entity(host, id))
@@ -182,12 +297,12 @@ impl ServerContext for ActiveBridgeContext<'_> {
             .unwrap_or_default()
     }
 
-    fn offline_player(&self, _id: PlayerId) -> Option<&dyn OfflinePlayer> {
-        None
+    fn offline_player(&self, id: PlayerId) -> Option<&dyn OfflinePlayer> {
+        self.state.aux.profile.offline_player(id)
     }
 
-    fn offline_player_by_name(&self, _name: &str) -> Option<&dyn OfflinePlayer> {
-        None
+    fn offline_player_by_name(&self, name: &str) -> Option<&dyn OfflinePlayer> {
+        self.state.aux.profile.offline_player_by_name(name)
     }
 
     fn broadcast(&mut self, msg: &Component) {

@@ -293,6 +293,7 @@ pub fn on_menu_clicked(
     } else {
         None
     };
+    ctx.state.aux.inventory_tx.begin_click_event(player, &[]);
     let mut sdk_event = InventoryClickEvent {
         player,
         inventory_id: InventoryId::new(event.window.max(0) as u64),
@@ -310,7 +311,9 @@ pub fn on_menu_clicked(
         cancelled: false,
     };
     dispatch_cancellable(ctx, &mut sdk_event);
-    sdk_event.cancelled
+    let suppressed = ctx.state.aux.inventory_tx.end_click_event();
+    let _ = ctx.state.aux.inventory_tx.take_click_suppressed();
+    sdk_event.cancelled || suppressed
 }
 
 pub fn on_inventory_move_item(
@@ -322,6 +325,7 @@ pub fn on_inventory_move_item(
     };
     let world = world_id_for("minecraft:overworld");
     let mut sdk_event = InventoryMoveItemEvent {
+        world: world.clone(),
         source_kind: InventoryKind::Hopper,
         destination_kind: InventoryKind::Chest(1),
         item,
@@ -337,12 +341,14 @@ pub fn on_inventory_move_item(
 
 pub fn on_prepare_item_craft(
     ctx: &mut ActiveBridgeContext<'_>,
-    _event: &mut mod_api::PrepareItemCraftEvent<'_>,
+    event: &mut mod_api::PrepareItemCraftEvent<'_>,
 ) -> Option<mod_api::ItemStack> {
     let mut sdk_event = PrepareItemCraftEvent {
+        player: PlayerId::new(event.player),
         recipe_key: None,
         result: None,
         is_repair: false,
+        cancelled: false,
     };
     dispatch_observe(ctx, &mut sdk_event);
     let host = ctx.host();
@@ -421,6 +427,7 @@ pub fn on_furnace_smelt(
         return;
     };
     let mut sdk_event = FurnaceSmeltEvent {
+        world: world_id_for("minecraft:overworld"),
         block: BlockPos::new(event.pos[0], event.pos[1], event.pos[2]),
         source,
         result,
@@ -533,7 +540,9 @@ pub fn on_dropped_by_player(
         cancelled: false,
     };
     dispatch_cancellable(ctx, &mut sdk_event);
-    sdk_event.cancelled
+    let suppressed = ctx.state.aux.inventory_tx.end_click_event();
+    let _ = ctx.state.aux.inventory_tx.take_click_suppressed();
+    sdk_event.cancelled || suppressed
 }
 
 pub fn on_right_click_block(
