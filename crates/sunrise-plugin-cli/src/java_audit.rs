@@ -1291,10 +1291,10 @@ fn find_manifest(dir: &Path) -> Option<PathBuf> {
 
 fn find_config_file(dir: &Path, manifest_path: Option<&Path>) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(path) = manifest_path {
-        if let Some(parent) = path.parent() {
-            candidates.push(parent.join("config.yml"));
-        }
+    if let Some(path) = manifest_path
+        && let Some(parent) = path.parent()
+    {
+        candidates.push(parent.join("config.yml"));
     }
     candidates.push(dir.join("src/main/resources/config.yml"));
     candidates.push(dir.join("config.yml"));

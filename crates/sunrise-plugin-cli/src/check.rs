@@ -6,7 +6,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 pub use crate::contracts::StructuredDiagnostic;
-use crate::contracts::{LauncherCheck, LauncherReport};
+use crate::contracts::{LauncherCheck, LauncherReport, ServiceGraphCheck, ServiceGraphReport};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckItem {
@@ -31,13 +31,54 @@ pub struct CheckReport {
     pub checks: Vec<CheckItem>,
     pub cargo_test: Option<CommandReport>,
     pub cargo_clippy: Option<CommandReport>,
+    pub service_graph: ServiceGraphReport,
     pub diagnostics: Vec<StructuredDiagnostic>,
 }
 
 pub fn check_plugin(path: &Path, run_cargo: bool) -> Result<CheckReport, String> {
     let root = resolve_root(path)?;
-    let (checks, mut diagnostics) =
+    let (mut checks, mut diagnostics) =
         launcher_report_checks(crate::launcher::validate_project(&root));
+    let service_graph = match crate::service_graph::check_service_graph(&root) {
+        Ok(report) => report,
+        Err(error) => ServiceGraphReport {
+            path: root.display().to_string(),
+            ok: false,
+            plugins: Vec::new(),
+            checks: vec![ServiceGraphCheck {
+                name: "manifest_discovery".to_owned(),
+                passed: false,
+                detail: error.clone(),
+            }],
+            load_order: None,
+            diagnostics: vec![StructuredDiagnostic {
+                level: "error".to_owned(),
+                code: Some("E_GRAPH_MANIFEST_MISSING".to_owned()),
+                file: Some("sunrise-mod.toml".to_owned()),
+                line: None,
+                column: None,
+                message: error.clone(),
+                hint: Some("Add sunrise-mod.toml at the plugin root.".to_owned()),
+            }],
+        },
+    };
+    let graph_detail = if service_graph.ok {
+        "declared depends and service contracts form an acyclic compatible graph".to_owned()
+    } else {
+        service_graph
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| format!("{}: {}", check.name, check.detail))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    checks.push(CheckItem {
+        name: "service_graph".to_owned(),
+        passed: service_graph.ok,
+        detail: graph_detail,
+    });
+    diagnostics.extend(service_graph.diagnostics.clone());
 
     let mut cargo_test = None;
     let mut cargo_clippy = None;
@@ -71,6 +112,7 @@ pub fn check_plugin(path: &Path, run_cargo: bool) -> Result<CheckReport, String>
         checks,
         cargo_test,
         cargo_clippy,
+        service_graph,
         diagnostics,
     })
 }
@@ -110,7 +152,7 @@ fn resolve_root(path: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-fn parse_compiler_diagnostics(stdout: &str) -> Vec<StructuredDiagnostic> {
+pub(crate) fn parse_compiler_diagnostics(stdout: &str) -> Vec<StructuredDiagnostic> {
     stdout
         .lines()
         .filter_map(|line| parse_compiler_diagnostic(line.trim()))
@@ -269,14 +311,14 @@ rust-version = "1.88"
 crate-type = ["cdylib"]
 
 [dependencies]
-sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2" }
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.2.0" }
 "#;
 
     const VALID_CARGO_LOCK: &str = r#"version = 4
 
 [[package]]
 name = "sunrise-plugin-sdk"
-version = "8.1.2"
+version = "8.2.0"
 "#;
 
     const VALID_LICENSE: &str = "MIT License\n\nCopyright (c) 2026 Sunrise Plugin Authors\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction.\n";
@@ -347,7 +389,8 @@ version = "8.1.2"
                 "readme_clean_room",
                 "rust_version",
                 "cdylib_crate_type",
-                "rust_analysis"
+                "rust_analysis",
+                "service_graph"
             ]
         );
         let json = serde_json::to_string(&report).unwrap_or_default();
@@ -426,7 +469,7 @@ fn on_enable() {
         let report = assert_check_fails("path-dep", "sdk_pin", |root| {
             fs::write(
                 root.join("Cargo.toml"),
-                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { path = \"../sdk\", version = \"8.1.2\" }\n",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { path = \"../sdk\", version = \"8.2.0\" }\n",
             )
             .unwrap_or_default();
         });
@@ -504,7 +547,7 @@ fn on_enable() {
 
         fs::write(
             temp.path().join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n\n[lib]\ncrate-type = [\"rlib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { git = \"https://github.com/darkliro/sunrise-plugin-sdk\", tag = \"v8.1.2\" }\n",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n\n[lib]\ncrate-type = [\"rlib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { git = \"https://github.com/darkliro/sunrise-plugin-sdk\", tag = \"v8.2.0\" }\n",
         )
         .unwrap_or_default();
         let report = check_plugin(temp.path(), false).unwrap_or_else(|err| panic!("{err}"));
@@ -603,6 +646,14 @@ fn on_enable() {
             checks: Vec::new(),
             cargo_test: None,
             cargo_clippy: None,
+            service_graph: ServiceGraphReport {
+                path: "demo".to_owned(),
+                ok: true,
+                plugins: Vec::new(),
+                checks: Vec::new(),
+                load_order: None,
+                diagnostics: Vec::new(),
+            },
             diagnostics,
         };
         let json = serde_json::to_string(&report).unwrap_or_default();

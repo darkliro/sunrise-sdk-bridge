@@ -195,7 +195,7 @@ fn resource_definitions() -> Value {
         json!({
             "uri": "sunrise://llms.txt",
             "name": "sunrise-llms-txt",
-            "description": "Concise SDK 8.1.2 rules, capability table, production recipes, and workflow for coding agents.",
+            "description": "Concise SDK 8.2.0 rules, capability table, production recipes, and workflow for coding agents.",
             "mimeType": "text/plain"
         }),
         json!({
@@ -483,7 +483,7 @@ fn prompt_arg(arguments: &Value, key: &str, default: &str) -> Result<String, Too
 
 fn build_plugin_prompt(plugin_name: &str, selected: &str) -> String {
     format!(
-        "Build the Sunrise SDK 8.1.2 plugin `{plugin_name}` with capabilities `{selected}`.\n\
+        "Build the Sunrise SDK 8.2.0 plugin `{plugin_name}` with capabilities `{selected}`.\n\
 1. Read the MCP resources `sunrise://skill`, `sunrise://llms.txt`, and `sunrise://compat` to confirm SDK rules and bridge gaps.\n\
 2. Call `lookup_capability` for each capability or recipe in `{selected}` to get its exact host trait, ServerContext accessor, owner method, cleanup contract, and snippet.\n\
 3. Call `scaffold_plugin` with `name` = \"{plugin_name}\" and `capabilities` = \"{selected}\" (recipes are lookup-only; remove any recipe id before scaffolding).\n\
@@ -496,7 +496,7 @@ fn build_plugin_prompt(plugin_name: &str, selected: &str) -> String {
 
 fn port_java_plugin_prompt(java_path: &str, plugin_name: &str) -> String {
     format!(
-        "Port the Java plugin at `{java_path}` to the Sunrise SDK 8.1.2 plugin `{plugin_name}`.\n\
+        "Port the Java plugin at `{java_path}` to the Sunrise SDK 8.2.0 plugin `{plugin_name}`.\n\
 1. Call `port_java_to_scaffold` with `java_dir` = \"{java_path}\" and `name` = \"{plugin_name}\" to audit the Java plugin and generate the clean-room Rust crate in one step (optionally pass `variant`, `capabilities`, or `out_dir`; call `audit_java_plugin` first only if you want to inspect the report or pass it as inline `audit_report` JSON).\n\
 2. Call `check_plugin` on the generated plugin path (use `run_cargo` = true when cargo is available) and fix every diagnostic.\n\
 3. Implement the ported behavior and verify it with `sim_plugin` scripted actions (or a .sim.toml scenario); use `host` = \"bridge-strict\" to detect reliance on bridge-gap capabilities.\n\
@@ -506,7 +506,7 @@ fn port_java_plugin_prompt(java_path: &str, plugin_name: &str) -> String {
 
 fn port_business_logic_prompt(java_dir: &str, plugin_dir: &str) -> String {
     format!(
-        "Port the business logic of the Java plugin at `{java_dir}` into the Sunrise SDK 8.1.2 plugin at `{plugin_dir}` slice by slice.\n\
+        "Port the business logic of the Java plugin at `{java_dir}` into the Sunrise SDK 8.2.0 plugin at `{plugin_dir}` slice by slice.\n\
 1. Call `extract_port_slices` with `java_dir` = \"{java_dir}\" (optionally pass `out_dir`) to get atomic scheduled-task, command, and event-handler slices with dependencies and SDK targets.\n\
 2. Implement the slices in order in `{plugin_dir}`, honoring `depends_on` and using `lookup_capability` for each slice's SDK targets; never use `unsafe` or invent non-SDK APIs.\n\
 3. Run the `sim_plugin` oracle cases in the plugin's `sim.toml` (including permission-denied and permission-granted cases) and fix mismatches in behavior or messages.\n\
@@ -1233,10 +1233,10 @@ fn concise_summary(tool: &str, value: &Value, info: &TruncationInfo) -> String {
                 "dropped",
                 "total_slices",
             ] {
-                if let Some(entry) = map.get(key) {
-                    if entry.is_string() || entry.is_boolean() || entry.is_number() {
-                        lines.push(format!("{key}: {}", scalar_text(entry)));
-                    }
+                if let Some(entry) = map.get(key)
+                    && (entry.is_string() || entry.is_boolean() || entry.is_number())
+                {
+                    lines.push(format!("{key}: {}", scalar_text(entry)));
                 }
             }
             for key in [

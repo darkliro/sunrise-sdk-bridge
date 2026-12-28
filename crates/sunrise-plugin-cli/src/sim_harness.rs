@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::contracts::{Action, HarnessSpec, PermExpectation};
 
 pub const OUTPUT_MARKER: &str = "__SUNRISE_SIM__";
+pub const CONFORMANCE_OUTPUT_MARKER: &str = "__SUNRISE_CONFORMANCE__";
 
 pub fn render_harness_cargo_toml(
     crate_name: &str,
@@ -60,6 +61,25 @@ pub fn render_harness_main(spec: &HarnessSpec<'_>) -> String {
             ("__CASE__", &case_literal),
             ("__ACTIONS__", &actions_src),
             ("__OUTPUT_MARKER__", OUTPUT_MARKER),
+            ("__BRIDGE_STRICT__", strict),
+        ],
+    )
+}
+
+pub fn render_conformance_main(
+    crate_ident: &str,
+    struct_name: &str,
+    expected_services: usize,
+    bridge_strict: bool,
+) -> String {
+    let strict = if bridge_strict { "true" } else { "false" };
+    fill_template(
+        CONFORMANCE_TEMPLATE,
+        &[
+            ("__CRATE__", crate_ident),
+            ("__STRUCT__", struct_name),
+            ("__EXPECTED_SERVICES__", &expected_services.to_string()),
+            ("__OUTPUT_MARKER__", CONFORMANCE_OUTPUT_MARKER),
             ("__BRIDGE_STRICT__", strict),
         ],
     )
@@ -2076,6 +2096,423 @@ fn main() {
         &errors.messages,
         &errors.frames,
         BRIDGE_STRICT,
+    );
+}
+"##;
+
+const CONFORMANCE_TEMPLATE: &str = r##"#![forbid(unsafe_code)]
+
+use sunrise_plugin_sdk::command::CommandSpec;
+use sunrise_plugin_sdk::prelude::*;
+use __CRATE__::__STRUCT__;
+
+const EXPECTED_SERVICES: usize = __EXPECTED_SERVICES__;
+const BRIDGE_STRICT: bool = __BRIDGE_STRICT__;
+
+struct ConformanceCheck {
+    id: &'static str,
+    category: &'static str,
+    passed: bool,
+    detail: String,
+}
+
+fn check(
+    checks: &mut Vec<ConformanceCheck>,
+    id: &'static str,
+    category: &'static str,
+    passed: bool,
+    detail: impl Into<String>,
+) {
+    checks.push(ConformanceCheck {
+        id,
+        category,
+        passed,
+        detail: detail.into(),
+    });
+}
+
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => out.push_str(&format!("\\u{{{:x}}}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+fn validate_usage_token(token: &str) -> Option<String> {
+    let inner = if token.starts_with('<') && token.ends_with('>') {
+        &token[1..token.len() - 1]
+    } else if token.starts_with('[') && token.ends_with(']') {
+        &token[1..token.len() - 1]
+    } else {
+        return None;
+    };
+    match inner.split_once(':') {
+        Some((name, kind))
+            if !name.trim().is_empty()
+                && !kind.trim().is_empty()
+                && kind
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') =>
+        {
+            None
+        }
+        _ => Some(format!(
+            "usage token '{token}' must use <name:kind> with non-empty name and kind"
+        )),
+    }
+}
+
+fn validate_command_spec(spec: &CommandSpec) -> Vec<String> {
+    let mut issues = Vec::new();
+    if spec.name.trim().is_empty() || spec.name.contains(char::is_whitespace) {
+        issues.push(format!("command name '{}' is invalid", spec.name));
+    }
+    for token in spec.usage.split_whitespace().skip(1) {
+        if let Some(issue) = validate_usage_token(token) {
+            issues.push(format!("command '{}': {issue}", spec.name));
+        }
+    }
+    for arg in &spec.args {
+        if arg.name.trim().is_empty() {
+            issues.push(format!("command '{}' has an arg with an empty name", spec.name));
+        }
+    }
+    for subcommand in &spec.subcommands {
+        issues.extend(validate_command_spec(subcommand));
+    }
+    issues
+}
+
+struct ObservePanicPlugin {
+    meta: PluginMeta,
+}
+
+impl Plugin for ObservePanicPlugin {
+    fn meta(&self) -> &PluginMeta {
+        &self.meta
+    }
+
+    fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        ctx.subscribe::<PlayerJoinEvent>(EventPriority::Normal, |_event, _server| {
+            panic!("conformance observe fault injection");
+        });
+        Ok(())
+    }
+}
+
+struct EnablePanicPlugin {
+    meta: PluginMeta,
+}
+
+impl Plugin for EnablePanicPlugin {
+    fn meta(&self) -> &PluginMeta {
+        &self.meta
+    }
+
+    fn on_enable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        panic!("conformance enable fault injection");
+    }
+}
+
+fn main() {
+    let mut checks = Vec::new();
+    let mut plugin_name = String::new();
+    let mut plugin_version = String::new();
+    let mut api_version = "missing".to_owned();
+
+    let data_dir = std::env::current_dir()
+        .map(|dir| dir.join("conformance-data"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("conformance-data"));
+    if let Err(err) = std::fs::create_dir_all(&data_dir) {
+        check(
+            &mut checks,
+            "lifecycle.data_dir",
+            "lifecycle",
+            false,
+            format!("failed to create conformance data directory: {err}"),
+        );
+    }
+    let mut host = LiveServerHost::new();
+    host.server_mut().set_data_dir(data_dir);
+    let mut manager = PluginManager::new();
+    let plugin = __STRUCT__::default();
+    plugin_name = plugin.meta().name.clone();
+    plugin_version = plugin.meta().version.clone();
+    api_version = plugin
+        .meta()
+        .api_version
+        .map(|v| format!("{}.{}", v.major, v.minor))
+        .unwrap_or_else(|| "missing".to_owned());
+
+    let baseline_services = host.services().len();
+    let baseline_commands = host.commands().command_count();
+    let baseline_listeners = host.event_bus().listener_count();
+
+    let mut registered = false;
+    match manager.register(Box::new(plugin)) {
+        Ok(()) => {
+            registered = true;
+            check(
+                &mut checks,
+                "lifecycle.register",
+                "lifecycle",
+                true,
+                format!("registered plugin '{}' v{} (api {})", plugin_name, plugin_version, api_version),
+            );
+        }
+        Err(err) => {
+            check(
+                &mut checks,
+                "lifecycle.register",
+                "lifecycle",
+                false,
+                format!("register failed: {err}"),
+            );
+        }
+    }
+
+    let mut enabled = false;
+    if registered {
+        match manager.enable_plugin(&plugin_name, &mut host) {
+            Ok(()) => {
+                enabled = manager.state(&plugin_name) == Some(&PluginState::Enabled);
+                check(
+                    &mut checks,
+                    "lifecycle.enable",
+                    "lifecycle",
+                    enabled,
+                    if enabled {
+                        format!("plugin '{}' enabled", plugin_name)
+                    } else {
+                        format!("plugin '{}' state is not Enabled", plugin_name)
+                    },
+                );
+            }
+            Err(err) => check(
+                &mut checks,
+                "lifecycle.enable",
+                "lifecycle",
+                false,
+                format!("enable failed: {err}"),
+            ),
+        }
+    }
+
+    if enabled {
+        let specs = host.commands().registered_specs();
+        let mut command_issues = Vec::new();
+        let mut seen_names = Vec::new();
+        for spec in &specs {
+            command_issues.extend(validate_command_spec(spec));
+            if !seen_names.contains(&spec.name) {
+                seen_names.push(spec.name.clone());
+            }
+        }
+        command_issues.sort();
+        command_issues.dedup();
+        check(
+            &mut checks,
+            "commands.name_kind_registration",
+            "commands",
+            command_issues.is_empty(),
+            if command_issues.is_empty() {
+                format!(
+                    "registered {} command(s) with valid <name:kind> usage tokens: {}",
+                    specs.len(),
+                    seen_names.join(", ")
+                )
+            } else {
+                command_issues.join("; ")
+            },
+        );
+
+        let services_after_enable = host.services().len();
+        let services_ok = if EXPECTED_SERVICES > 0 {
+            services_after_enable >= baseline_services + EXPECTED_SERVICES
+        } else {
+            services_after_enable >= baseline_services
+        };
+        check(
+            &mut checks,
+            "services.contract_registration",
+            "services",
+            services_ok,
+            format!(
+                "service registry holds {} service(s) after enable (expected at least {} declared contract(s))",
+                services_after_enable,
+                EXPECTED_SERVICES
+            ),
+        );
+
+        match manager.reload_plugin(&plugin_name, &mut host) {
+            Ok(()) => {
+                let reloaded = manager.state(&plugin_name) == Some(&PluginState::Enabled);
+                let specs_after = host.commands().registered_specs();
+                let stable_commands = specs_after.len() == specs.len();
+                check(
+                    &mut checks,
+                    "lifecycle.reload",
+                    "lifecycle",
+                    reloaded && stable_commands,
+                    format!(
+                        "reload state={:?} commands_before={} commands_after={}",
+                        manager.state(&plugin_name),
+                        specs.len(),
+                        specs_after.len()
+                    ),
+                );
+            }
+            Err(err) => check(
+                &mut checks,
+                "lifecycle.reload",
+                "lifecycle",
+                false,
+                format!("reload failed: {err}"),
+            ),
+        }
+    }
+
+    let mut probe_host = LiveServerHost::new();
+    let mut probe_manager = PluginManager::new();
+    let probe_meta = PluginMeta::new("sunrise-conformance-probe", "0.1.0")
+        .with_api_version(CURRENT_API_VERSION);
+    let probe_ready = probe_manager
+        .register(Box::new(ObservePanicPlugin { meta: probe_meta }))
+        .is_ok()
+        && probe_manager
+            .enable_plugin("sunrise-conformance-probe", &mut probe_host)
+            .is_ok();
+    let mut observe_event = PlayerJoinEvent {
+        player: PlayerId::new(1),
+        join_message: None,
+    };
+    let contained = if probe_ready {
+        dispatch_event_observe(&mut probe_host, &mut observe_event).is_ok()
+    } else {
+        false
+    };
+    check(
+        &mut checks,
+        "fault_containment.observe_panic",
+        "fault_containment",
+        contained,
+        if contained {
+            "panicking observe handler was contained and dispatch returned Ok".to_owned()
+        } else {
+            "panicking observe handler escaped containment".to_owned()
+        },
+    );
+
+    let mut lifecycle_host = LiveServerHost::new();
+    let mut lifecycle_manager = PluginManager::new();
+    let panic_meta = PluginMeta::new("sunrise-conformance-panic", "0.1.0")
+        .with_api_version(CURRENT_API_VERSION);
+    let panic_enable = lifecycle_manager
+        .register(Box::new(EnablePanicPlugin { meta: panic_meta }))
+        .is_ok()
+        && lifecycle_manager
+            .enable_plugin("sunrise-conformance-panic", &mut lifecycle_host)
+            .is_err()
+        && matches!(
+            lifecycle_manager.state("sunrise-conformance-panic"),
+            Some(PluginState::Failed(_))
+        );
+    check(
+        &mut checks,
+        "fault_containment.enable_panic",
+        "fault_containment",
+        panic_enable,
+        if panic_enable {
+            "panicking on_enable was isolated and marked Failed".to_owned()
+        } else {
+            "panicking on_enable was not isolated correctly".to_owned()
+        },
+    );
+
+    if enabled {
+        match manager.disable_plugin(&plugin_name, &mut host) {
+            Ok(()) => {
+                let commands_after = host.commands().command_count();
+                let services_after = host.services().len();
+                let listeners_after = host.event_bus().listener_count();
+                let disabled = manager.state(&plugin_name) == Some(&PluginState::Disabled);
+                check(
+                    &mut checks,
+                    "lifecycle.disable",
+                    "lifecycle",
+                    disabled,
+                    format!("state after disable: {:?}", manager.state(&plugin_name)),
+                );
+                check(
+                    &mut checks,
+                    "cleanup.commands",
+                    "cleanup",
+                    commands_after == baseline_commands,
+                    format!(
+                        "commands after disable: {} (baseline {})",
+                        commands_after, baseline_commands
+                    ),
+                );
+                check(
+                    &mut checks,
+                    "cleanup.services",
+                    "cleanup",
+                    services_after == baseline_services,
+                    format!(
+                        "services after disable: {} (baseline {})",
+                        services_after, baseline_services
+                    ),
+                );
+                check(
+                    &mut checks,
+                    "cleanup.listeners",
+                    "cleanup",
+                    listeners_after == baseline_listeners,
+                    format!(
+                        "listeners after disable: {} (baseline {})",
+                        listeners_after, baseline_listeners
+                    ),
+                );
+            }
+            Err(err) => check(
+                &mut checks,
+                "lifecycle.disable",
+                "lifecycle",
+                false,
+                format!("disable failed: {err}"),
+            ),
+        }
+    }
+
+    let host_mode = if BRIDGE_STRICT { "bridge-strict" } else { "live" };
+    let rendered: Vec<String> = checks
+        .iter()
+        .map(|item| {
+            format!(
+                "{{\"id\":\"{}\",\"category\":\"{}\",\"passed\":{},\"detail\":\"{}\"}}",
+                json_escape(item.id),
+                json_escape(item.category),
+                item.passed,
+                json_escape(&item.detail)
+            )
+        })
+        .collect();
+    println!(
+        "__OUTPUT_MARKER__{{\"plugin_name\":\"{}\",\"plugin_version\":\"{}\",\"api_version\":\"{}\",\"host\":\"{}\",\"checks\":[{}]}}",
+        json_escape(&plugin_name),
+        json_escape(&plugin_version),
+        json_escape(&api_version),
+        host_mode,
+        rendered.join(",")
     );
 }
 "##;

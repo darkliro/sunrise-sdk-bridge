@@ -10,7 +10,10 @@ use serde::Deserialize;
 pub use crate::contracts::{
     Action, HarnessSpec, PermExpectation, SimCase, SimCaseResult, SimResult,
 };
-use crate::sim_harness::{OUTPUT_MARKER, render_harness_cargo_toml, render_harness_main};
+use crate::sim_harness::{
+    CONFORMANCE_OUTPUT_MARKER, OUTPUT_MARKER, render_conformance_main, render_harness_cargo_toml,
+    render_harness_main,
+};
 
 const DEFAULT_ACTIONS: &str = "join TestPlayer; tick 5; quit TestPlayer";
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
@@ -218,6 +221,167 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct HarnessConformance {
+    plugin_name: String,
+    plugin_version: String,
+    api_version: String,
+    host: String,
+    checks: Vec<HarnessConformanceCheck>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HarnessConformanceCheck {
+    id: String,
+    category: String,
+    passed: bool,
+    detail: String,
+}
+
+pub fn run_conformance(
+    plugin_dir: &Path,
+    plugin_type: Option<&str>,
+    host_mode: SimHostMode,
+) -> Result<crate::contracts::ConformanceReport, String> {
+    if !plugin_dir.is_dir() {
+        return Err(format!(
+            "plugin directory {} does not exist",
+            plugin_dir.display()
+        ));
+    }
+    let plugin_dir = fs::canonicalize(plugin_dir)
+        .map_err(|err| format!("failed to resolve {}: {err}", plugin_dir.display()))?;
+    let cargo_path = plugin_dir.join("Cargo.toml");
+    let cargo_toml = fs::read_to_string(&cargo_path)
+        .map_err(|err| format!("failed to read {}: {err}", cargo_path.display()))?;
+    let crate_name = crate_name_from_cargo_toml(&cargo_toml)?;
+    let crate_ident = crate_name.replace('-', "_");
+    let sdk_dependency = sdk_dependency_from_cargo_toml(&cargo_toml, &plugin_dir)?;
+    let struct_name = match plugin_type {
+        Some(name) => {
+            validate_ident(name)?;
+            name.to_owned()
+        }
+        None => detect_plugin_struct(&plugin_dir)?,
+    };
+    let manifest_path = plugin_dir.join("sunrise-mod.toml");
+    let manifest = fs::read_to_string(&manifest_path).ok();
+    let mut contract_issues = Vec::new();
+    let mut expected_services = 0usize;
+    let mut expected_requires = 0usize;
+    if let Some(text) = &manifest {
+        match crate::launcher::parse_launcher_manifest(text) {
+            Ok(parsed) => {
+                expected_services = parsed.provides.len();
+                expected_requires = parsed.requires.len();
+                for provide in &parsed.provides {
+                    if provide.name.trim().is_empty() {
+                        contract_issues.push("provided service has an empty name".to_owned());
+                    }
+                    if let Some(version) = &provide.version
+                        && crate::service_graph::parse_version(version).is_none()
+                    {
+                        contract_issues.push(format!(
+                            "provided service '{}' has invalid version {version:?}",
+                            provide.name
+                        ));
+                    }
+                }
+                for require in &parsed.requires {
+                    if require.name.trim().is_empty() {
+                        contract_issues.push("required service has an empty name".to_owned());
+                    }
+                    if let Some(version) = &require.version
+                        && crate::service_graph::parse_version(version).is_none()
+                    {
+                        contract_issues.push(format!(
+                            "required service '{}' has invalid version {version:?}",
+                            require.name
+                        ));
+                    }
+                }
+            }
+            Err(diags) => {
+                for diagnostic in diags {
+                    contract_issues.push(diagnostic.message);
+                }
+            }
+        }
+    }
+
+    let harness = TempDir::new()?;
+    fs::create_dir_all(harness.path().join("src"))
+        .map_err(|err| format!("failed to create harness src: {err}"))?;
+    let cargo = render_harness_cargo_toml(&crate_name, &crate_ident, &plugin_dir, &sdk_dependency);
+    let main_rs = render_conformance_main(
+        &crate_ident,
+        &struct_name,
+        expected_services,
+        matches!(host_mode, SimHostMode::BridgeStrict),
+    );
+    fs::write(harness.path().join("Cargo.toml"), cargo)
+        .map_err(|err| format!("failed to write harness Cargo.toml: {err}"))?;
+    fs::write(harness.path().join("src").join("main.rs"), main_rs)
+        .map_err(|err| format!("failed to write harness main.rs: {err}"))?;
+    let output = run_harness(harness.path(), &plugin_dir, DEFAULT_TIMEOUT_SECS)?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json_line = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(CONFORMANCE_OUTPUT_MARKER))
+        .ok_or_else(|| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            format!(
+                "conformance harness produced no summary (stderr: {})",
+                stderr.trim()
+            )
+        })?;
+    let parsed = serde_json::from_str::<HarnessConformance>(json_line)
+        .map_err(|err| format!("failed to parse conformance harness output: {err}"))?;
+    let mut checks: Vec<crate::contracts::ConformanceCheck> = parsed
+        .checks
+        .into_iter()
+        .map(|check| crate::contracts::ConformanceCheck {
+            id: check.id,
+            category: check.category,
+            passed: check.passed,
+            detail: check.detail,
+        })
+        .collect();
+    checks.insert(
+        0,
+        crate::contracts::ConformanceCheck {
+            id: "service_contracts.declarations".to_owned(),
+            category: "services".to_owned(),
+            passed: contract_issues.is_empty(),
+            detail: if contract_issues.is_empty() {
+                format!(
+                    "validated {} provided and {} required service contract declaration(s)",
+                    expected_services, expected_requires
+                )
+            } else {
+                contract_issues.join("; ")
+            },
+        },
+    );
+    let passed = checks.iter().filter(|check| check.passed).count();
+    let total = checks.len();
+    Ok(crate::contracts::ConformanceReport {
+        path: plugin_dir.display().to_string(),
+        plugin_name: parsed.plugin_name,
+        plugin_version: parsed.plugin_version,
+        api_version: parsed.api_version,
+        host: parsed.host,
+        ok: passed == total,
+        checks,
+        summary: crate::contracts::ConformanceSummary {
+            total,
+            passed,
+            failed: total - passed,
+        },
+    })
 }
 
 pub fn sim_plugin(
@@ -1261,7 +1425,7 @@ name = "my-plugin"
 version = "0.1.0"
 
 [dependencies]
-sunrise-plugin-sdk = { git = "https://example.invalid/sdk", tag = "v8.1.2" }
+sunrise-plugin-sdk = { git = "https://example.invalid/sdk", tag = "v8.2.0" }
 "#;
         assert_eq!(
             crate_name_from_cargo_toml(cargo).unwrap_or_default(),
@@ -1270,7 +1434,7 @@ sunrise-plugin-sdk = { git = "https://example.invalid/sdk", tag = "v8.1.2" }
         assert_eq!(
             sdk_dependency_from_cargo_toml(cargo, Path::new("/plugins/my-plugin"))
                 .unwrap_or_default(),
-            "{ git = \"https://example.invalid/sdk\", tag = \"v8.1.2\" }"
+            "{ git = \"https://example.invalid/sdk\", tag = \"v8.2.0\" }"
         );
     }
 
@@ -1281,12 +1445,12 @@ sunrise-plugin-sdk = { git = "https://example.invalid/sdk", tag = "v8.1.2" }
 name = "path-plugin"
 
 [dependencies]
-sunrise-plugin-sdk = { path = "../sdk", version = "8.1.2" }
+sunrise-plugin-sdk = { path = "../sdk", version = "8.2.0" }
 "#;
         let spec = sdk_dependency_from_cargo_toml(cargo, Path::new("/work/plugins/path-plugin"))
             .unwrap_or_default();
         assert!(spec.contains("path = \"/work/plugins/path-plugin/../sdk\""));
-        assert!(spec.contains("version = \"8.1.2\""));
+        assert!(spec.contains("version = \"8.2.0\""));
     }
 
     #[test]
@@ -1295,13 +1459,13 @@ sunrise-plugin-sdk = { path = "../sdk", version = "8.1.2" }
             "my-plugin",
             "my_plugin",
             Path::new("/work/plugins/my-plugin"),
-            "{ git = \"https://example.invalid/sdk\", tag = \"v8.1.2\" }",
+            "{ git = \"https://example.invalid/sdk\", tag = \"v8.2.0\" }",
         );
         assert!(cargo.contains(
             "my_plugin = { package = \"my-plugin\", path = \"/work/plugins/my-plugin\" }"
         ));
         assert!(cargo.contains(
-            "sunrise-plugin-sdk = { git = \"https://example.invalid/sdk\", tag = \"v8.1.2\" }"
+            "sunrise-plugin-sdk = { git = \"https://example.invalid/sdk\", tag = \"v8.2.0\" }"
         ));
         assert!(cargo.contains("[workspace]"));
 

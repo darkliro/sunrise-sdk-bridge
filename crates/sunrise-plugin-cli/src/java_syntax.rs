@@ -763,10 +763,8 @@ fn find_top_level(tokens: &[Token], target: &str) -> Option<usize> {
                 "[" => bracket += 1,
                 "]" => bracket -= 1,
                 "<" => angle += 1,
-                ">" => {
-                    if angle > 0 {
-                        angle -= 1;
-                    }
+                ">" if angle > 0 => {
+                    angle -= 1;
                 }
                 _ => {}
             }

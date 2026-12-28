@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const CLI_VERSION: &str = "0.8.0";
-pub const SDK_TAG: &str = "v8.1.2";
+pub const CLI_VERSION: &str = "0.9.0";
+pub const SDK_TAG: &str = "v8.2.0";
 pub const LAUNCHER_API: &str = "0.2";
 pub const NATIVE_GAME: &str = "26.3";
 pub const NATIVE_SUNRISE: &str = "608da278572b173ce8ad16035da8e1691347cd08";
@@ -336,4 +336,100 @@ pub struct HarnessSpec<'a> {
     pub case_name: &'a str,
     pub actions: &'a [Action],
     pub bridge_strict: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceContractDecl {
+    pub name: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub required: Option<bool>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceGraphNode {
+    pub id: String,
+    pub directory: String,
+    pub depends: Vec<String>,
+    pub soft_depends: Vec<String>,
+    pub provides: Vec<ServiceContractDecl>,
+    pub requires: Vec<ServiceContractDecl>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceGraphCheck {
+    pub name: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceGraphReport {
+    pub path: String,
+    pub ok: bool,
+    pub plugins: Vec<ServiceGraphNode>,
+    pub checks: Vec<ServiceGraphCheck>,
+    pub load_order: Option<Vec<String>>,
+    pub diagnostics: Vec<StructuredDiagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConformanceCheck {
+    pub id: String,
+    pub category: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConformanceSummary {
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConformanceReport {
+    pub path: String,
+    pub plugin_name: String,
+    pub plugin_version: String,
+    pub api_version: String,
+    pub host: String,
+    pub ok: bool,
+    pub checks: Vec<ConformanceCheck>,
+    pub summary: ConformanceSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevCommandReport {
+    pub command: String,
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevCycleReport {
+    pub cycle: usize,
+    pub changed_files: Vec<String>,
+    pub ok: bool,
+    pub cargo: DevCommandReport,
+    pub graph_ok: bool,
+    pub diagnostics: Vec<StructuredDiagnostic>,
+    pub reload: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevReport {
+    pub path: String,
+    pub once: bool,
+    pub ok: bool,
+    pub cycles: Vec<DevCycleReport>,
 }

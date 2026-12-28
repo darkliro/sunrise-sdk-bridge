@@ -588,15 +588,14 @@ fn build_slice(request: SliceRequest<'_>) -> PortSlice {
     let config_keys = match_config_keys(&source, audit);
     let sql_tables = match_sql_tables(&source, audit);
     let mut permissions = BTreeSet::new();
-    if let Some(command) = command {
-        if let Some(permission) = command
+    if let Some(command) = command
+        && let Some(permission) = command
             .permission
             .as_deref()
             .map(str::trim)
             .filter(|permission| !permission.is_empty())
-        {
-            permissions.insert(permission.to_owned());
-        }
+    {
+        permissions.insert(permission.to_owned());
     }
     for permission in source_permissions(&source, audit) {
         permissions.insert(permission);

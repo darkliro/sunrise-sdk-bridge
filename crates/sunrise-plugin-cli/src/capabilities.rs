@@ -1,4 +1,4 @@
-//! Accurate SDK 8.1.2 metadata for the eleven owner-bound host capabilities and seven production recipes.
+//! Accurate SDK 8.2.0 metadata for the eleven owner-bound host capabilities and seven production recipes.
 
 use serde::Serialize;
 

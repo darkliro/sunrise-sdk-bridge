@@ -175,7 +175,7 @@ fn scaffold_plugin_spec() -> ToolSpec {
     ToolSpec {
         name: ToolName::ScaffoldPlugin,
         tool_name: ToolName::ScaffoldPlugin.as_str(),
-        description: "Create a standalone Sunrise SDK 8.1.2 plugin crate from the minimal, standard, or storage template with selected optional host capability owner tokens wired into lifecycle hooks. Generates launcher-ready Cargo.toml (SDK v8.1.2 git pin, rust-version 1.88, cdylib crate-type), sunrise-mod.toml, sim.toml, LICENSE (MIT), and a clean-room README notice: an independent Rust implementation with zero upstream Java code. Optionally derives name, capabilities, and variant from an audit-java JSON report via from_audit, java_dir, or inline audit_report; name is optional when an audit source is provided.",
+        description: "Create a standalone Sunrise SDK 8.2.0 plugin crate from the minimal, standard, or storage template with selected optional host capability owner tokens wired into lifecycle hooks. Generates launcher-ready Cargo.toml (SDK v8.2.0 git pin, rust-version 1.88, cdylib crate-type), sunrise-mod.toml, sim.toml, LICENSE (MIT), and a clean-room README notice: an independent Rust implementation with zero upstream Java code. Optionally derives name, capabilities, and variant from an audit-java JSON report via from_audit, java_dir, or inline audit_report; name is optional when an audit source is provided.",
         input_schema,
         output_schema: scaffold_output_schema(),
         annotations: ToolAnnotations::write(),
@@ -230,7 +230,7 @@ fn port_java_to_scaffold_spec() -> ToolSpec {
     ToolSpec {
         name: ToolName::PortJavaToScaffold,
         tool_name: ToolName::PortJavaToScaffold.as_str(),
-        description: "Port a Java Bukkit/Paper/Folia plugin to a clean-room Sunrise SDK 8.1.2 Rust scaffold by combining audit-java analysis with inline scaffolding. Accepts java_dir to audit on the fly or an inline audit_report JSON object/string (optionally overriding name, out_dir, capabilities, and variant). Enforces the clean-room policy (independent Rust implementation; never copy, translate, link, or depend on upstream Java or Bukkit/Paper/CraftBukkit classes), LICENSE generation, NMS/CraftBukkit blockers as unsupported, AST/static lifecycle and safety rules, and launcher-readiness checks (SDK v8.1.2 git pin without path, rust-version 1.88, cdylib crate-type, manifest side/api/native, lockfile).",
+        description: "Port a Java Bukkit/Paper/Folia plugin to a clean-room Sunrise SDK 8.2.0 Rust scaffold by combining audit-java analysis with inline scaffolding. Accepts java_dir to audit on the fly or an inline audit_report JSON object/string (optionally overriding name, out_dir, capabilities, and variant). Enforces the clean-room policy (independent Rust implementation; never copy, translate, link, or depend on upstream Java or Bukkit/Paper/CraftBukkit classes), LICENSE generation, NMS/CraftBukkit blockers as unsupported, AST/static lifecycle and safety rules, and launcher-readiness checks (SDK v8.2.0 git pin without path, rust-version 1.88, cdylib crate-type, manifest side/api/native, lockfile).",
         input_schema,
         output_schema: scaffold_output_schema(),
         annotations: ToolAnnotations::write(),
@@ -277,7 +277,7 @@ fn lookup_capability_spec() -> ToolSpec {
     ToolSpec {
         name: ToolName::LookupCapability,
         tool_name: ToolName::LookupCapability.as_str(),
-        description: "Return exact SDK 8.1.2 metadata for one host capability or production recipe: host trait, trait path, ServerContext accessor, PluginContext owner type/method, on_disable cleanup contract, bridge status, and a snippet. Supports list (\"list\" or omitted) for all 11 host capabilities and 7 production recipes (multitick_scheduler, crash_safe_persistence, world_uuid_guard, async_off_tick_planning, tick_budget_slicing, dedicated_sqlite_wal_conn, chunked_purge), or case-insensitive keyword search.",
+        description: "Return exact SDK 8.2.0 metadata for one host capability or production recipe: host trait, trait path, ServerContext accessor, PluginContext owner type/method, on_disable cleanup contract, bridge status, and a snippet. Supports list (\"list\" or omitted) for all 11 host capabilities and 7 production recipes (multitick_scheduler, crash_safe_persistence, world_uuid_guard, async_off_tick_planning, tick_budget_slicing, dedicated_sqlite_wal_conn, chunked_purge), or case-insensitive keyword search.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -302,7 +302,7 @@ fn check_plugin_spec() -> ToolSpec {
     ToolSpec {
         name: ToolName::CheckPlugin,
         tool_name: ToolName::CheckPlugin.as_str(),
-        description: "Statically inspect a Sunrise SDK 8.1.2 plugin crate with AST-aware Rust source rules and launcher-readiness checks: require ApiVersion::new(8, 0), Plugin::on_disable cleanup, #![forbid(unsafe_code)] / no unsafe, Folia run_at_fixed_rate cancellation in on_disable, Cargo.toml cdylib crate-type, SDK v8.1.2 git tag dependency (never path), rust-version >= 1.88, Cargo.lock, valid sunrise-mod.toml side/api/native table, a LICENSE file (LICENSE, LICENSE.md, LICENSE-MIT, or LICENSE-APACHE), clean-room README wording, warn on blocking sleep/filesystem/network calls in tick or lifecycle code and unwrap/expect/panic in lifecycle code, and enforce perf AST rules that flag mutex/rwlock lock acquisition inside loops in lifecycle handlers and database opens inside hot tick/handler scopes. Optionally run cargo test and cargo clippy --all-targets -- -D warnings.",
+        description: "Statically inspect a Sunrise SDK 8.2.0 plugin crate with AST-aware Rust source rules and launcher-readiness checks: require ApiVersion::new(8, 0), Plugin::on_disable cleanup, #![forbid(unsafe_code)] / no unsafe, Folia run_at_fixed_rate cancellation in on_disable, Cargo.toml cdylib crate-type, SDK v8.2.0 git tag dependency (never path), rust-version >= 1.88, Cargo.lock, valid sunrise-mod.toml side/api/native table, a LICENSE file (LICENSE, LICENSE.md, LICENSE-MIT, or LICENSE-APACHE), clean-room README wording, warn on blocking sleep/filesystem/network calls in tick or lifecycle code and unwrap/expect/panic in lifecycle code, and enforce perf AST rules that flag mutex/rwlock lock acquisition inside loops in lifecycle handlers and database opens inside hot tick/handler scopes. Optionally run cargo test and cargo clippy --all-targets -- -D warnings.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -401,7 +401,7 @@ fn doctor_plugin_spec() -> ToolSpec {
     ToolSpec {
         name: ToolName::DoctorPlugin,
         tool_name: ToolName::DoctorPlugin.as_str(),
-        description: "Diagnose the local Sunrise SDK toolchain (rustc >= 1.88 and cargo) and workspace environment, optionally inspecting a plugin crate path for launcher readiness: Cargo.toml parse, cdylib crate-type, SDK v8.1.2 git pin, rust-version, manifest side/api/native, LICENSE, Cargo.lock, #![forbid(unsafe_code)], clean-room README wording, tick-thread blocking calls, lifecycle unwrap/expect/panic, and perf AST rules for locks inside lifecycle loops and database opens in hot tick/handler scopes. Returns a JSON report.",
+        description: "Diagnose the local Sunrise SDK toolchain (rustc >= 1.88 and cargo) and workspace environment, optionally inspecting a plugin crate path for launcher readiness: Cargo.toml parse, cdylib crate-type, SDK v8.2.0 git pin, rust-version, manifest side/api/native, LICENSE, Cargo.lock, #![forbid(unsafe_code)], clean-room README wording, tick-thread blocking calls, lifecycle unwrap/expect/panic, and perf AST rules for locks inside lifecycle loops and database opens in hot tick/handler scopes. Returns a JSON report.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -443,7 +443,7 @@ fn audit_java_plugin_spec() -> ToolSpec {
     ToolSpec {
         name: ToolName::AuditJavaPlugin,
         tool_name: ToolName::AuditJavaPlugin.as_str(),
-        description: "Audit a Java Bukkit/Paper/Folia plugin directory and return a JSON report with plugin metadata, commands, permissions, API findings mapped to Sunrise SDK 8.1.2 equivalents, summary counts, unsupported NMS/CraftBukkit blockers, and a phased migration plan. Enforces the clean-room policy: ports are independent Rust implementations and upstream Java code must never be copied, translated, linked, or depended on.",
+        description: "Audit a Java Bukkit/Paper/Folia plugin directory and return a JSON report with plugin metadata, commands, permissions, API findings mapped to Sunrise SDK 8.2.0 equivalents, summary counts, unsupported NMS/CraftBukkit blockers, and a phased migration plan. Enforces the clean-room policy: ports are independent Rust implementations and upstream Java code must never be copied, translated, linked, or depended on.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -498,7 +498,7 @@ fn bench_plugin_spec() -> ToolSpec {
     ToolSpec {
         name: ToolName::BenchPlugin,
         tool_name: ToolName::BenchPlugin.as_str(),
-        description: "Generate and run a temporary 20 TPS in-process benchmark harness for a Sunrise SDK 8.1.2 plugin, dispatch scripted tick events and commands, and return a JSON BenchReport with p50/p95/p99/max MSPT, optional VM high-water memory, dispatch/drop/error counters, and SLO violation details.",
+        description: "Generate and run a temporary 20 TPS in-process benchmark harness for a Sunrise SDK 8.2.0 plugin, dispatch scripted tick events and commands, and return a JSON BenchReport with p50/p95/p99/max MSPT, optional VM high-water memory, dispatch/drop/error counters, and SLO violation details.",
         input_schema: json!({
             "type": "object",
             "properties": {

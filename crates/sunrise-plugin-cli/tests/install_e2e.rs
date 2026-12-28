@@ -12,7 +12,7 @@ use zip::write::SimpleFileOptions;
 
 const CLI: &str = env!("CARGO_BIN_EXE_sunrise-plugin");
 const MINIMAL_CARGO_LOCK: &str =
-    "version = 4\n\n[[package]]\nname = \"sunrise-plugin-sdk\"\nversion = \"8.1.2\"\n";
+    "version = 4\n\n[[package]]\nname = \"sunrise-plugin-sdk\"\nversion = \"8.2.0\"\n";
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 

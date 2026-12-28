@@ -6,6 +6,7 @@ mod capabilities;
 mod check;
 mod codegen;
 mod contracts;
+mod dev;
 mod doctor;
 mod install;
 mod java_audit;
@@ -20,6 +21,7 @@ mod pack;
 mod port_slice;
 mod rust_analysis;
 mod scaffold;
+mod service_graph;
 mod sim;
 mod sim_harness;
 mod verify;
@@ -61,6 +63,7 @@ fn run() -> Result<ExitCode, String> {
         "install" => install::run_cli(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "check" => cmd_check(&args[1..]),
+        "dev" => cmd_dev(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
         "sim" => cmd_sim(&args[1..]),
         "audit-java" => cmd_audit_java(&args[1..]),
@@ -246,26 +249,26 @@ fn cmd_lookup(args: &[String]) -> Result<ExitCode, String> {
         print_usage();
         return Ok(ExitCode::SUCCESS);
     }
-    if let Some(first) = args.first() {
-        if first == "--search" || first.starts_with("--search=") {
-            let query = if first == "--search" {
-                if args.len() != 2 {
-                    return Err("lookup --search requires exactly one query".to_owned());
-                }
-                args[1].as_str()
-            } else {
-                if args.len() != 1 {
-                    return Err("lookup --search requires exactly one query".to_owned());
-                }
-                first.strip_prefix("--search=").unwrap_or_default()
-            };
-            if query.trim().is_empty() {
-                return Err("lookup --search requires a non-empty query".to_owned());
+    if let Some(first) = args.first()
+        && (first == "--search" || first.starts_with("--search="))
+    {
+        let query = if first == "--search" {
+            if args.len() != 2 {
+                return Err("lookup --search requires exactly one query".to_owned());
             }
-            let matches = capabilities::search_capabilities(query);
-            print_json(&json!({ "query": query, "matches": matches }))?;
-            return Ok(ExitCode::SUCCESS);
+            args[1].as_str()
+        } else {
+            if args.len() != 1 {
+                return Err("lookup --search requires exactly one query".to_owned());
+            }
+            first.strip_prefix("--search=").unwrap_or_default()
+        };
+        if query.trim().is_empty() {
+            return Err("lookup --search requires a non-empty query".to_owned());
         }
+        let matches = capabilities::search_capabilities(query);
+        print_json(&json!({ "query": query, "matches": matches }))?;
+        return Ok(ExitCode::SUCCESS);
     }
     if args.len() != 1 {
         return Err(
@@ -363,9 +366,11 @@ fn cmd_verify(args: &[String]) -> Result<ExitCode, String> {
 fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
     let mut path: Option<&str> = None;
     let mut run_cargo = false;
+    let mut graph_only = false;
     for arg in args {
         match arg.as_str() {
             "--cargo" | "--run-cargo" => run_cargo = true,
+            "--graph" | "--service-graph" => graph_only = true,
             "-h" | "--help" => {
                 print_usage();
                 return Ok(ExitCode::SUCCESS);
@@ -378,7 +383,87 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
         }
     }
     let path = path.ok_or_else(|| "check requires <path>".to_owned())?;
+    if graph_only {
+        let report = service_graph::check_service_graph(Path::new(path))?;
+        print_json(&report)?;
+        return if report.ok {
+            Ok(ExitCode::SUCCESS)
+        } else {
+            Ok(ExitCode::from(1))
+        };
+    }
     let report = check::check_plugin(Path::new(path), run_cargo)?;
+    print_json(&report)?;
+    if report.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::from(1))
+    }
+}
+
+fn cmd_dev(args: &[String]) -> Result<ExitCode, String> {
+    let mut path: Option<String> = None;
+    let mut once = false;
+    let mut reload = false;
+    let mut debounce_ms = 500u64;
+    let mut host_raw: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "-h" || arg == "--help" {
+            print_usage();
+            return Ok(ExitCode::SUCCESS);
+        } else if arg == "--once" {
+            once = true;
+            index += 1;
+        } else if arg == "--reload" {
+            reload = true;
+            index += 1;
+        } else if arg == "--debounce-ms" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--debounce-ms requires a value".to_owned());
+            };
+            debounce_ms = value
+                .parse::<u64>()
+                .map_err(|err| format!("invalid --debounce-ms '{value}': {err}"))?;
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--debounce-ms=") {
+            debounce_ms = value
+                .parse::<u64>()
+                .map_err(|err| format!("invalid --debounce-ms '{value}': {err}"))?;
+            index += 1;
+        } else if arg == "--host" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--host requires live or bridge-strict".to_owned());
+            };
+            host_raw = Some(value.clone());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--host=") {
+            host_raw = Some(value.to_owned());
+            index += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option '{arg}'"));
+        } else if path.is_none() {
+            path = Some(arg.clone());
+            index += 1;
+        } else {
+            return Err(format!("unexpected argument '{arg}'"));
+        }
+    }
+    let path = path.ok_or_else(|| "dev requires <plugin_dir>".to_owned())?;
+    let host_mode = match host_raw {
+        Some(raw) => sim::SimHostMode::parse(&raw)?,
+        None => sim::SimHostMode::Live,
+    };
+    let report = dev::run_dev(&dev::DevOptions {
+        path: std::path::PathBuf::from(path),
+        once,
+        debounce_ms,
+        reload,
+        host_mode,
+    })?;
     print_json(&report)?;
     if report.ok {
         Ok(ExitCode::SUCCESS)
@@ -447,10 +532,25 @@ fn cmd_sim(args: &[String]) -> Result<ExitCode, String> {
     let mut plugin_type: Option<String> = None;
     let mut actions: Option<String> = None;
     let mut host_raw: Option<String> = None;
+    let mut conformance = false;
+    let mut format_raw: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
-        if arg == "--scenario" {
+        if arg == "--conformance" {
+            conformance = true;
+            index += 1;
+        } else if arg == "--format" {
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err("--format requires json or human".to_owned());
+            };
+            format_raw = Some(value.clone());
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--format=") {
+            format_raw = Some(value.to_owned());
+            index += 1;
+        } else if arg == "--scenario" {
             index += 1;
             let Some(value) = args.get(index) else {
                 return Err("--scenario requires a .sim.toml path".to_owned());
@@ -507,6 +607,38 @@ fn cmd_sim(args: &[String]) -> Result<ExitCode, String> {
         Some(raw) => Some(sim::SimHostMode::parse(&raw)?),
         None => None,
     };
+    if conformance {
+        if scenario.is_some() || actions.is_some() {
+            return Err("--conformance cannot be combined with --scenario or --actions".to_owned());
+        }
+        let format = match format_raw.as_deref() {
+            None | Some("json") => "json",
+            Some("human") => "human",
+            Some(other) => {
+                return Err(format!(
+                    "invalid --format '{other}'; expected json or human"
+                ));
+            }
+        };
+        let report = sim::run_conformance(
+            Path::new(&plugin_dir),
+            plugin_type.as_deref(),
+            host_mode.unwrap_or(sim::SimHostMode::Live),
+        )?;
+        if format == "human" {
+            print_conformance_human(&report);
+        } else {
+            print_json(&report)?;
+        }
+        return if report.ok {
+            Ok(ExitCode::SUCCESS)
+        } else {
+            Ok(ExitCode::from(1))
+        };
+    }
+    if format_raw.is_some() {
+        return Err("--format is only supported with --conformance".to_owned());
+    }
     let result = if let Some(scenario) = scenario {
         if plugin_type.is_some() || actions.is_some() {
             return Err("--scenario cannot be combined with --plugin-type or --actions".to_owned());
@@ -675,6 +807,21 @@ fn cmd_port_slice(args: &[String]) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn print_conformance_human(report: &contracts::ConformanceReport) {
+    println!(
+        "Conformance {} v{} (api {}, host {})",
+        report.plugin_name, report.plugin_version, report.api_version, report.host
+    );
+    for check in &report.checks {
+        let status = if check.passed { "PASS" } else { "FAIL" };
+        println!("  [{status}] {}: {}", check.id, check.detail);
+    }
+    println!(
+        "{}/{} checks passed",
+        report.summary.passed, report.summary.total
+    );
+}
+
 fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value)
         .map_err(|err| format!("failed to serialize output: {err}"))?;
@@ -684,7 +831,7 @@ fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
 
 pub(crate) fn print_usage() {
     println!(
-        "sunrise-plugin - Sunrise SDK 8.1.2 plugin toolkit v0.8.0\n\
+        "sunrise-plugin - Sunrise SDK 8.2.0 plugin toolkit v0.9.0\n\
 \n\
 USAGE:\n\
     sunrise-plugin scaffold [name] [--capabilities <csv>] [--variant minimal|standard|storage] [--from-audit <audit.json> | --java-dir <java_dir>] [--out <dir>]\n\
@@ -692,9 +839,10 @@ USAGE:\n\
     sunrise-plugin compat\n\
     sunrise-plugin doctor [path]\n\
     sunrise-plugin verify <plugin_dir>\n\
-    sunrise-plugin check <path> [--cargo]\n\
+    sunrise-plugin check <path> [--cargo] [--graph]\n\
+    sunrise-plugin dev <plugin_dir> [--once] [--reload] [--debounce-ms N] [--host live|bridge-strict]\n\
     sunrise-plugin pack <plugin_dir> <out.smod> [--release] [--locked]\n\
-    sunrise-plugin sim <plugin_dir> [--scenario <file.sim.toml>] [--plugin-type <StructName>] [--actions \"<script>\"] [--host live|bridge-strict]\n\
+    sunrise-plugin sim <plugin_dir> [--scenario <file.sim.toml>] [--plugin-type <StructName>] [--actions \"<script>\"] [--host live|bridge-strict] [--conformance] [--format json|human]\n\
     sunrise-plugin install <plugin-id> [--catalog <path-or-url>] [--out <dir>] [--json]\n\
     sunrise-plugin install --list [--catalog <path-or-url>] [--json]\n\
     sunrise-plugin audit-java <dir> [--markdown]\n\
@@ -703,12 +851,13 @@ USAGE:\n\
     sunrise-plugin mcp\n\
 \n\
 COMMANDS:\n\
-    scaffold    Create a standalone SDK 8.1.2 plugin crate (optionally from audit JSON, Java sources, and variant)\n\
+    scaffold    Create a standalone SDK 8.2.0 plugin crate (optionally from audit JSON, Java sources, and variant)\n\
     lookup      Print SDK metadata and a snippet for one capability or recipe, list all, or search by query\n\
     compat      Print the SDK capability compatibility matrix\n\
     doctor      Print JSON diagnostics about the local environment and toolchain\n\
     verify      Verify a plugin directory (including the strict launcher contract) and print JSON results\n\
-    check       Statically inspect src/, Cargo.toml, and manifest; --cargo also runs cargo test and clippy\n\
+    check       Statically inspect src/, Cargo.toml, manifest, and service graph; --cargo also runs cargo test and clippy; --graph validates only the dependency/service contract graph\n\
+    dev         Watch src/, Cargo.toml, and sunrise-mod.toml and rebuild incrementally with optional harness reload; --once runs one deterministic cycle\n\
     pack        Build the cdylib and write a .smod zip archive\n\
     sim         Boot a plugin in a temporary harness (Sim v3) and run scripted actions\n\
                 (join, cmd, console_cmd, op, perm, grant_perm, deny_perm, assert_perm, tp,\n\
@@ -716,7 +865,9 @@ COMMANDS:\n\
                 assert_inventory, assert_entity_count, tick, reload, crash_restart,\n\
                 assert_msg, assert_no_msg, quit) or a .sim.toml scenario with actions or\n\
                 multi-case [[cases]]; permission nodes stay fail-closed unless granted;\n\
-                --host bridge-strict exposes only live host stubs to catch bridge gaps\n\
+                --host bridge-strict exposes only live host stubs to catch bridge gaps;\n\
+                --conformance runs lifecycle, command <name:kind>, service contract, and\n\
+                fault containment invariants with --format json|human\n\
     install     Install a catalog plugin's .smod with SHA-256 and archive verification, or list catalog plugins\n\
     audit-java  Audit a Java plugin directory and print JSON results, or Markdown migration plan with --markdown\n\
     bench       Boot a plugin in a temporary bench harness and report MSPT percentiles against SLOs\n\

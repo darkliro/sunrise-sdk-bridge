@@ -181,14 +181,14 @@ rust-version = "1.88"
 crate-type = ["cdylib"]
 
 [dependencies]
-sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2" }
+sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.2.0" }
 "#;
 
     const VALID_CARGO_LOCK: &str = r#"version = 4
 
 [[package]]
 name = "sunrise-plugin-sdk"
-version = "8.1.2"
+version = "8.2.0"
 "#;
 
     const VALID_LICENSE: &str = "MIT License\n\nCopyright (c) 2026 Sunrise Plugin Authors\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction.\n";
@@ -305,7 +305,7 @@ version = "8.1.2"
         assert_plugin_check_fails("path-dep", "sdk_pin", |root| {
             fs::write(
                 root.join("Cargo.toml"),
-                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { path = \"../sdk\", version = \"8.1.2\" }\n",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { path = \"../sdk\", version = \"8.2.0\" }\n",
             )
             .unwrap_or_default();
         });
@@ -326,7 +326,7 @@ version = "8.1.2"
         assert_plugin_check_fails("rlib", "cdylib_crate_type", |root| {
             fs::write(
                 root.join("Cargo.toml"),
-                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n\n[lib]\ncrate-type = [\"rlib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { git = \"https://github.com/darkliro/sunrise-plugin-sdk\", tag = \"v8.1.2\" }\n",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n\n[lib]\ncrate-type = [\"rlib\"]\n\n[dependencies]\nsunrise-plugin-sdk = { git = \"https://github.com/darkliro/sunrise-plugin-sdk\", tag = \"v8.2.0\" }\n",
             )
             .unwrap_or_default();
         });

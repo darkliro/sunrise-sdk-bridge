@@ -12,7 +12,7 @@ use zip::write::SimpleFileOptions;
 
 const CLI: &str = env!("CARGO_BIN_EXE_sunrise-plugin");
 const MINIMAL_CARGO_LOCK: &str =
-    "version = 4\n\n[[package]]\nname = \"sunrise-plugin-sdk\"\nversion = \"8.1.2\"\n";
+    "version = 4\n\n[[package]]\nname = \"sunrise-plugin-sdk\"\nversion = \"8.2.0\"\n";
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -273,7 +273,7 @@ fn path_sdk_dependency_fails_check() {
     let root = scaffold_fixture(&temp);
     mutate_file(
         &root.join("Cargo.toml"),
-        "sunrise-plugin-sdk = { git = \"https://github.com/darkliro/sunrise-plugin-sdk\", tag = \"v8.1.2\" }",
+        "sunrise-plugin-sdk = { git = \"https://github.com/darkliro/sunrise-plugin-sdk\", tag = \"v8.2.0\" }",
         "sunrise-plugin-sdk = { path = \"../sunrise-plugin-sdk\" }",
     );
 

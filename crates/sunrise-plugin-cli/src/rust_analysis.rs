@@ -365,10 +365,10 @@ fn lock_kind_of_type(ty: &Type, aliases: &HashMap<String, ImportKind>) -> Option
 fn lock_kind_of_expr(expr: &Expr, aliases: &HashMap<String, ImportKind>) -> Option<LockKind> {
     match expr {
         Expr::Call(call) => {
-            if let Expr::Path(path) = &*call.func {
-                if let Some(kind) = lock_kind_of_path(&path.path, aliases) {
-                    return Some(kind);
-                }
+            if let Expr::Path(path) = &*call.func
+                && let Some(kind) = lock_kind_of_path(&path.path, aliases)
+            {
+                return Some(kind);
             }
             call.args
                 .iter()
@@ -837,40 +837,36 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
             }
         }
 
-        if self.lifecycle_depth > 0 && self.loop_depth > 0 {
-            if let Expr::Path(path) = &*i.func {
-                if let Some(method) = path_last_ident(&path.path) {
-                    let kind = lock_kind_of_path(&path.path, &self.aliases);
-                    let lock_in_loop = (method == "lock" && kind == Some(LockKind::Mutex))
-                        || (matches!(method.as_str(), "read" | "write")
-                            && kind == Some(LockKind::RwLock));
-                    if lock_in_loop {
-                        self.emit(
-                            "E_PERF_LOCK_IN_LOOP",
-                            i.func.span(),
-                            format!(
-                                "lock acquisition {method}() inside a loop in a lifecycle handler"
-                            ),
-                            HINT_PERF_LOCK,
-                        );
-                    }
-                }
+        if self.lifecycle_depth > 0
+            && self.loop_depth > 0
+            && let Expr::Path(path) = &*i.func
+            && let Some(method) = path_last_ident(&path.path)
+        {
+            let kind = lock_kind_of_path(&path.path, &self.aliases);
+            let lock_in_loop = (method == "lock" && kind == Some(LockKind::Mutex))
+                || (matches!(method.as_str(), "read" | "write") && kind == Some(LockKind::RwLock));
+            if lock_in_loop {
+                self.emit(
+                    "E_PERF_LOCK_IN_LOOP",
+                    i.func.span(),
+                    format!("lock acquisition {method}() inside a loop in a lifecycle handler"),
+                    HINT_PERF_LOCK,
+                );
             }
         }
 
-        if self.hot_depth > 0 {
-            if let Expr::Path(path) = &*i.func {
-                if let Some(method) = path_last_ident(&path.path) {
-                    if is_db_open_method(&method) && path_qualifier_contains_db(&path.path) {
-                        self.emit(
-                            "E_PERF_DB_OPEN_IN_TICK",
-                            i.func.span(),
-                            format!("database {method} call inside a hot tick/handler scope"),
-                            HINT_PERF_DB_OPEN,
-                        );
-                    }
-                }
-            }
+        if self.hot_depth > 0
+            && let Expr::Path(path) = &*i.func
+            && let Some(method) = path_last_ident(&path.path)
+            && is_db_open_method(&method)
+            && path_qualifier_contains_db(&path.path)
+        {
+            self.emit(
+                "E_PERF_DB_OPEN_IN_TICK",
+                i.func.span(),
+                format!("database {method} call inside a hot tick/handler scope"),
+                HINT_PERF_DB_OPEN,
+            );
         }
 
         let register_like = match &*i.func {
@@ -961,20 +957,20 @@ impl<'ast> Visit<'ast> for Analyzer<'_> {
     }
 
     fn visit_macro(&mut self, i: &'ast Macro) {
-        if self.lifecycle_depth > 0 {
-            if let Some(last) = i.path.segments.last() {
-                let name = last.ident.to_string();
-                if matches!(
-                    name.as_str(),
-                    "panic" | "todo" | "unimplemented" | "unreachable"
-                ) {
-                    self.emit(
-                        "E_LIFECYCLE_PANIC",
-                        last.ident.span(),
-                        format!("lifecycle handler uses {name}!"),
-                        HINT_PANIC,
-                    );
-                }
+        if self.lifecycle_depth > 0
+            && let Some(last) = i.path.segments.last()
+        {
+            let name = last.ident.to_string();
+            if matches!(
+                name.as_str(),
+                "panic" | "todo" | "unimplemented" | "unreachable"
+            ) {
+                self.emit(
+                    "E_LIFECYCLE_PANIC",
+                    last.ident.span(),
+                    format!("lifecycle handler uses {name}!"),
+                    HINT_PANIC,
+                );
             }
         }
         visit::visit_macro(self, i);
