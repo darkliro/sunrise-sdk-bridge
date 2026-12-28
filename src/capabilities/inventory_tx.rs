@@ -286,6 +286,7 @@ pub struct BridgeEscrowHost {
     idempotency: BTreeMap<String, u64>,
     next_id: u64,
     recovered_entries: usize,
+    last_recovery_error: Option<String>,
 }
 
 impl BridgeEscrowHost {
@@ -299,7 +300,11 @@ impl BridgeEscrowHost {
             journal_path: Some(path),
             ..Self::default()
         };
-        let _ = host.recover();
+        if let Err(error) = host.recover() {
+            let message = format!("escrow WAL recovery failed: {error}");
+            eprintln!("{message}");
+            host.last_recovery_error = Some(message);
+        }
         host
     }
 
@@ -318,7 +323,11 @@ impl BridgeEscrowHost {
             journal_path: Some(path.into()),
             ..Self::default()
         };
-        let _ = host.recover();
+        if let Err(error) = host.recover() {
+            let message = format!("escrow WAL recovery failed: {error}");
+            eprintln!("{message}");
+            host.last_recovery_error = Some(message);
+        }
         host
     }
 
@@ -328,6 +337,14 @@ impl BridgeEscrowHost {
 
     pub fn recovered_entries(&self) -> usize {
         self.recovered_entries
+    }
+
+    pub fn last_recovery_error(&self) -> Option<&str> {
+        self.last_recovery_error.as_deref()
+    }
+
+    pub(crate) fn note_recovery_error(&mut self, error: impl Into<String>) {
+        self.last_recovery_error = Some(error.into());
     }
 
     pub fn transaction_count(&self) -> usize {
@@ -366,6 +383,7 @@ impl BridgeEscrowHost {
                 self.idempotency.clear();
                 self.next_id = 0;
                 self.recovered_entries = 0;
+                self.last_recovery_error = None;
                 return Ok(0);
             }
             Err(error) => return Err(io_error("escrow WAL read failed", error)),
@@ -373,22 +391,31 @@ impl BridgeEscrowHost {
         self.transactions.clear();
         self.idempotency.clear();
         self.next_id = 0;
-        let complete = if bytes.is_empty() || bytes.ends_with(b"\n") {
-            bytes.as_slice()
-        } else {
-            match bytes.iter().rposition(|&byte| byte == b'\n') {
-                Some(index) => &bytes[..=index],
-                None => &[],
-            }
-        };
-        let text = String::from_utf8_lossy(complete);
-        for line in text.lines() {
-            if line.is_empty() {
+        let mut valid_end = 0usize;
+        for raw_line in bytes.split_inclusive(|&byte| byte == b'\n') {
+            let line_bytes = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+            if String::from_utf8_lossy(line_bytes).is_empty() {
+                valid_end += raw_line.len();
                 continue;
             }
-            self.replay_line(line);
+            let line = String::from_utf8_lossy(line_bytes);
+            if !self.replay_line(&line) {
+                break;
+            }
+            valid_end += raw_line.len();
+        }
+        if valid_end < bytes.len() {
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .map_err(|error| io_error("escrow WAL open for truncate failed", error))?;
+            file.set_len(valid_end as u64)
+                .map_err(|error| io_error("escrow WAL truncate failed", error))?;
+            file.sync_all()
+                .map_err(|error| io_error("escrow WAL truncate sync failed", error))?;
         }
         self.recovered_entries = self.transactions.len();
+        self.last_recovery_error = None;
         Ok(self.recovered_entries)
     }
 
@@ -416,52 +443,52 @@ impl BridgeEscrowHost {
         self.recover()
     }
 
-    fn replay_line(&mut self, line: &str) {
+    fn replay_line(&mut self, line: &str) -> bool {
         let mut fields = line.split('\t');
         let Some(tag) = fields.next() else {
-            return;
+            return false;
         };
         if fields.next() != Some(WAL_VERSION) {
-            return;
+            return false;
         }
         match tag {
             "BEGIN" => {
                 let Some(raw_id) = fields.next() else {
-                    return;
+                    return false;
                 };
                 let Ok(id) = raw_id.parse::<u64>() else {
-                    return;
+                    return false;
                 };
                 let Some(from) = fields.next().and_then(decode_player) else {
-                    return;
+                    return false;
                 };
                 let Some(to) = fields.next().and_then(decode_player) else {
-                    return;
+                    return false;
                 };
                 let Some(Ok(amount)) = fields.next().map(str::parse::<u64>) else {
-                    return;
+                    return false;
                 };
                 let Some(namespace) = fields.next() else {
-                    return;
+                    return false;
                 };
                 let Some(key) = fields.next() else {
-                    return;
+                    return false;
                 };
                 let Some(currency) = decode_namespaced_key(namespace, key) else {
-                    return;
+                    return false;
                 };
                 let Some(Some(memo)) = fields.next().map(decode_optional_text) else {
-                    return;
+                    return false;
                 };
                 let Some(Some(idempotency_key)) = fields.next().map(decode_optional_text) else {
-                    return;
+                    return false;
                 };
                 if let Some(key) = idempotency_key {
                     self.idempotency.entry(key).or_insert(id);
                 }
                 self.next_id = self.next_id.max(id.saturating_add(1));
                 if self.transactions.contains_key(&id) {
-                    return;
+                    return true;
                 }
                 let mut tx = EscrowTx::new(from, to, amount, currency).with_id(id);
                 if let Some(memo) = memo {
@@ -469,38 +496,42 @@ impl BridgeEscrowHost {
                 }
                 tx.state = EscrowState::Pending;
                 self.transactions.insert(id, tx);
+                true
             }
             "COMMIT" => {
                 let Some(Ok(id)) = fields.next().map(str::parse::<u64>) else {
-                    return;
+                    return false;
                 };
                 if let Some(tx) = self.transactions.get_mut(&id)
                     && tx.state == EscrowState::Pending
                 {
                     tx.state = EscrowState::Committed;
                 }
+                true
             }
             "CANCEL" => {
                 let Some(Ok(id)) = fields.next().map(str::parse::<u64>) else {
-                    return;
+                    return false;
                 };
                 if let Some(tx) = self.transactions.get_mut(&id)
                     && tx.state == EscrowState::Pending
                 {
                     tx.state = EscrowState::Cancelled;
                 }
+                true
             }
             "FAIL" => {
                 let Some(Ok(id)) = fields.next().map(str::parse::<u64>) else {
-                    return;
+                    return false;
                 };
                 if let Some(tx) = self.transactions.get_mut(&id)
                     && tx.state == EscrowState::Pending
                 {
                     tx.state = EscrowState::Failed;
                 }
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -664,5 +695,98 @@ impl EscrowHost for BridgeEscrowHost {
 
     fn escrow(&self, tx_id: u64) -> Option<EscrowTx> {
         BridgeEscrowHost::escrow(self, tx_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "sunrise-escrow-wal-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn escrow(amount: u64) -> EscrowTx {
+        EscrowTx::new(
+            PlayerId::new(1),
+            PlayerId::new(2),
+            amount,
+            NamespacedKey::new("sunrise", "coins").expect("valid key"),
+        )
+    }
+
+    #[test]
+    fn torn_wal_tail_is_truncated_before_next_append_and_both_transactions_survive() {
+        let dir = TempDir::new("torn");
+        let wal_path = dir.0.join(ESCROW_JOURNAL_FILE);
+        let mut host = BridgeEscrowHost::with_data_dir(&dir.0);
+        let first = host.begin_escrow(escrow(10)).expect("first escrow");
+        drop(host);
+
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .expect("open wal");
+        file.write_all(b"BEGIN\\tv1\\t2\\t")
+            .expect("write torn tail");
+        file.sync_all().expect("sync torn tail");
+        drop(file);
+
+        let mut recovered = BridgeEscrowHost::with_data_dir(&dir.0);
+        assert_eq!(recovered.recovered_entries(), 1);
+        assert!(recovered.last_recovery_error().is_none());
+        let second = recovered.begin_escrow(escrow(20)).expect("second escrow");
+        drop(recovered);
+
+        let reloaded = BridgeEscrowHost::with_data_dir(&dir.0);
+        assert_eq!(reloaded.recovered_entries(), 2);
+        assert_eq!(reloaded.escrow_state(first), Some(EscrowState::Pending));
+        assert_eq!(reloaded.escrow_state(second), Some(EscrowState::Pending));
+        assert_eq!(reloaded.escrow(first).map(|tx| tx.amount), Some(10));
+        assert_eq!(reloaded.escrow(second).map(|tx| tx.amount), Some(20));
+    }
+
+    #[test]
+    fn recovery_truncates_invalid_trailing_record() {
+        let dir = TempDir::new("invalid");
+        let wal_path = dir.0.join(ESCROW_JOURNAL_FILE);
+        let mut host = BridgeEscrowHost::with_data_dir(&dir.0);
+        let first = host.begin_escrow(escrow(10)).expect("first escrow");
+        drop(host);
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .expect("open wal");
+        file.write_all(b"CORRUPT\\tv1\\tnot-a-number\\n")
+            .expect("append corrupt");
+        file.sync_all().expect("sync corrupt");
+        drop(file);
+
+        let mut recovered = BridgeEscrowHost::with_data_dir(&dir.0);
+        assert_eq!(recovered.recovered_entries(), 1);
+        let second = recovered.begin_escrow(escrow(20)).expect("second escrow");
+        drop(recovered);
+        let reloaded = BridgeEscrowHost::with_data_dir(&dir.0);
+        assert_eq!(reloaded.recovered_entries(), 2);
+        assert_eq!(reloaded.escrow_state(first), Some(EscrowState::Pending));
+        assert_eq!(reloaded.escrow_state(second), Some(EscrowState::Pending));
     }
 }

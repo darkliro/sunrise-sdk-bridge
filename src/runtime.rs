@@ -5,8 +5,9 @@ use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Instant;
 
 use mod_api::{Host as ModHost, LevelHost, ServerHost};
 use sunrise_plugin_sdk::manager::PluginManager;
@@ -52,7 +53,7 @@ thread_local! {
     static OWNED_STATE_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
-fn owned_state_depth() -> usize {
+pub(crate) fn owned_state_depth() -> usize {
     OWNED_STATE_DEPTH.with(Cell::get)
 }
 
@@ -73,10 +74,12 @@ pub(crate) struct BridgeRuntime {
     cell: Mutex<RuntimeCell>,
     ready: Condvar,
     reentrant_drops: AtomicUsize,
+    world_saved_signal: Arc<AtomicBool>,
 }
 
 impl BridgeRuntime {
     fn new(state: BridgeState) -> Self {
+        let world_saved_signal = state.aux.snapshot.saved_signal_handle();
         Self {
             cell: Mutex::new(RuntimeCell {
                 state: Some(state),
@@ -84,7 +87,12 @@ impl BridgeRuntime {
             }),
             ready: Condvar::new(),
             reentrant_drops: AtomicUsize::new(0),
+            world_saved_signal,
         }
+    }
+
+    pub(crate) fn signal_world_saved(&self) {
+        self.world_saved_signal.store(true, Ordering::SeqCst);
     }
 
     fn lock(&self) -> MutexGuard<'_, RuntimeCell> {
@@ -218,6 +226,10 @@ impl BridgeMod {
 
     pub fn clear_permission_delegate(&self) {
         self.state().clear_permission_delegate();
+    }
+
+    pub(crate) fn signal_world_saved(&self) {
+        self.runtime.signal_world_saved();
     }
 
     pub(crate) fn dispatch_hook<R>(
@@ -436,13 +448,26 @@ impl<'a> ActiveBridgeContext<'a> {
         plugin: &str,
         f: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, String> {
-        catch_unwind(AssertUnwindSafe(|| f(self))).map_err(|payload| {
+        self.state.aux.faults.begin_call(plugin);
+        let started = Instant::now();
+        let outcome = catch_unwind(AssertUnwindSafe(|| f(self)));
+        let elapsed = started.elapsed();
+        self.state.aux.faults.charge_tick_budget(plugin, elapsed);
+        let _ = self.state.aux.faults.end_call(plugin);
+        self.state.harvest_event_faults();
+        outcome.map_err(|payload| {
             let message = payload
                 .downcast_ref::<&str>()
                 .copied()
                 .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                 .unwrap_or("unknown panic");
-            format!("plugin {plugin} panicked: {message}")
+            let detail = format!("plugin {plugin} panicked: {message}");
+            self.state.aux.faults.record_fault(
+                plugin,
+                sunrise_plugin_sdk::ops::FaultKind::Panic,
+                &detail,
+            );
+            detail
         })
     }
 }
@@ -544,6 +569,55 @@ mod tests {
             .expect_err("panic must be contained");
         assert!(error.contains("plugin exploding panicked: boom"));
         assert!(bridge.state().booted);
+    }
+
+    #[test]
+    fn panicking_dispatch_records_fault_and_quarantines_plugin() {
+        let bridge = BridgeMod::new();
+        let mut host = TestHost;
+        for _ in 0..5 {
+            let outcome = bridge.dispatch_hook(
+                &mut host,
+                "exploding",
+                "demo",
+                |_ctx| -> () { panic!("boom") },
+                || Box::new(|_ctx| {}),
+            );
+            assert!(outcome.expect("hook runs").is_err());
+        }
+        let state = bridge.state();
+        assert_eq!(
+            state.fault_governor().plugin_health("demo"),
+            sunrise_plugin_sdk::ops::PluginHealth::Quarantined
+        );
+        assert_eq!(state.fault_governor().deferred_unload_count(), 1);
+    }
+
+    #[test]
+    fn dispatch_charges_tick_budget_and_records_overrun() {
+        let bridge = BridgeMod::new();
+        bridge.state().fault_governor_mut().set_default_tick_budget(
+            sunrise_plugin_sdk::scheduler::TickBudget::new(
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            ),
+        );
+        let mut host = TestHost;
+        let outcome = bridge.dispatch_hook(
+            &mut host,
+            "work",
+            "demo",
+            |_ctx| 1usize,
+            || Box::new(|_ctx| {}),
+        );
+        assert_eq!(outcome.expect("hook runs").expect("no panic"), 1);
+        let state = bridge.state();
+        assert!(
+            state
+                .fault_governor()
+                .fault_history("demo", 8)
+                .contains(&sunrise_plugin_sdk::ops::FaultKind::TickOverrun)
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Minimal standalone Sunrise SDK 8.1.2 plugin starter.
+//! Minimal standalone Sunrise SDK 8.2.0 plugin starter.
 
 #![forbid(unsafe_code)]
 

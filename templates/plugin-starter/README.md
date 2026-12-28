@@ -6,7 +6,7 @@ A minimal Clean-room Sunrise plugin starter with a console command and a player 
 
 - `src/lib.rs` — plugin entry point, command handler, join listener, and tests.
 - `sunrise-mod.toml` — plugin manifest (`api = "0.2"`, server side, `registries` capability, native 26.3 / Sunrise pin).
-- `Cargo.toml` — crate configuration pinned to SDK tag `v8.1.2`.
+- `Cargo.toml` — crate configuration pinned to SDK tag `v8.2.0`.
 - `sim.toml` — runnable simulation scenario covering join, command, assertion, and quit.
 - `LICENSE` — MIT license.
 

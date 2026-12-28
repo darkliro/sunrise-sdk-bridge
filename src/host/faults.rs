@@ -352,10 +352,23 @@ impl BridgeFaultGovernor {
     }
 
     pub fn with_active_call<R>(&mut self, plugin: &str, f: impl FnOnce(&mut Self) -> R) -> R {
+        struct ActiveCallGuard<'a> {
+            governor: &'a mut BridgeFaultGovernor,
+            plugin: &'a str,
+        }
+
+        impl Drop for ActiveCallGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.governor.end_call(self.plugin);
+            }
+        }
+
         self.begin_call(plugin);
-        let result = f(self);
-        let _ = self.end_call(plugin);
-        result
+        let guard = ActiveCallGuard {
+            governor: self,
+            plugin,
+        };
+        f(&mut *guard.governor)
     }
 
     pub fn active_call_count(&self, plugin: &str) -> usize {
@@ -535,5 +548,41 @@ impl FaultGovernor for BridgeFaultGovernor {
 
     fn reset_plugin(&mut self, plugin: &str) {
         BridgeFaultGovernor::reset_plugin(self, plugin);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+
+    #[test]
+    fn with_active_call_releases_call_on_panic() {
+        let mut governor = BridgeFaultGovernor::new();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            governor.with_active_call("demo", |_| -> () { panic!("boom") });
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(governor.active_call_count("demo"), 0);
+    }
+
+    #[test]
+    fn faults_degrade_then_quarantine_and_defer_unload() {
+        let mut governor = BridgeFaultGovernor::new();
+        for _ in 0..DEFAULT_DEGRADED_THRESHOLD {
+            governor.record_fault("demo", FaultKind::Panic, "panic");
+        }
+        assert_eq!(governor.plugin_health("demo"), PluginHealth::Degraded);
+        for _ in DEFAULT_DEGRADED_THRESHOLD..DEFAULT_QUARANTINE_THRESHOLD {
+            governor.record_fault("demo", FaultKind::Panic, "panic");
+        }
+        assert_eq!(governor.plugin_health("demo"), PluginHealth::Quarantined);
+        assert!(governor.is_unload_deferred("demo"));
+        governor.begin_call("demo");
+        assert!(governor.take_deferred_unloads().is_empty());
+        let _ = governor.end_call("demo");
+        assert_eq!(governor.take_deferred_unloads(), vec!["demo".to_owned()]);
+        assert_eq!(governor.deferred_unloads_completed(), 1);
     }
 }

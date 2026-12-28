@@ -397,7 +397,7 @@ fn bridge_strict_capability_gaps(host: &mut LiveServerHost) -> Vec<String> {
     record_capability_gap(
         &mut gaps,
         "chunk_world",
-        ServerContext::chunk_world_host(host).is_some(),
+        ServerContext::chunk_world_host(host).is_none(),
     );
     record_capability_gap(
         &mut gaps,
@@ -2153,7 +2153,9 @@ fn validate_usage_token(token: &str) -> Option<String> {
     } else if token.starts_with('[') && token.ends_with(']') {
         &token[1..token.len() - 1]
     } else {
-        return None;
+        return Some(format!(
+            "usage token '{token}' must use <name:kind> or [name:kind]"
+        ));
     };
     match inner.split_once(':') {
         Some((name, kind))
@@ -2177,8 +2179,22 @@ fn validate_command_spec(spec: &CommandSpec) -> Vec<String> {
         issues.push(format!("command name '{}' is invalid", spec.name));
     }
     for token in spec.usage.split_whitespace().skip(1) {
-        if let Some(issue) = validate_usage_token(token) {
-            issues.push(format!("command '{}': {issue}", spec.name));
+        let is_arg_token = token.starts_with('<')
+            || token.starts_with('[')
+            || token.ends_with('>')
+            || token.ends_with(']');
+        if is_arg_token {
+            if let Some(issue) = validate_usage_token(token) {
+                issues.push(format!("command '{}': {issue}", spec.name));
+            }
+        } else if token
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | '[' | ']'))
+        {
+            issues.push(format!(
+                "command '{}': usage literal '{token}' is invalid",
+                spec.name
+            ));
         }
     }
     for arg in &spec.args {
@@ -2190,6 +2206,74 @@ fn validate_command_spec(spec: &CommandSpec) -> Vec<String> {
         issues.extend(validate_command_spec(subcommand));
     }
     issues
+}
+
+fn record_capability_gap(gaps: &mut Vec<String>, name: &str, present: bool) {
+    if present {
+        gaps.push(format!(
+            "bridge-strict: host exposes optional capability '{name}' but sunrise-sdk-bridge ActiveBridgeContext returns None"
+        ));
+    }
+}
+
+fn bridge_strict_capability_gaps(host: &mut LiveServerHost) -> Vec<String> {
+    let mut gaps = Vec::new();
+    record_capability_gap(
+        &mut gaps,
+        "batch",
+        ServerContext::batch_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "chunk_world",
+        ServerContext::chunk_world_host(host).is_none(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "display",
+        ServerContext::display_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "inventory_tx",
+        ServerContext::inventory_tx_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "network",
+        ServerContext::network_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "custom_entity",
+        ServerContext::custom_entity_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "effect",
+        ServerContext::effect_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "hologram",
+        ServerContext::hologram_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "advancement",
+        ServerContext::advancement_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "loot",
+        ServerContext::loot_host(host).is_some(),
+    );
+    record_capability_gap(
+        &mut gaps,
+        "enchantment",
+        ServerContext::enchantment_host(host).is_some(),
+    );
+    gaps
 }
 
 struct ObservePanicPlugin {
@@ -2379,6 +2463,21 @@ fn main() {
                 format!("reload failed: {err}"),
             ),
         }
+    }
+
+    if enabled && BRIDGE_STRICT {
+        let gaps = bridge_strict_capability_gaps(&mut host);
+        check(
+            &mut checks,
+            "bridge_strict.capabilities",
+            "bridge_strict",
+            gaps.is_empty(),
+            if gaps.is_empty() {
+                "bridge-strict capability parity checks passed".to_owned()
+            } else {
+                gaps.join("; ")
+            },
+        );
     }
 
     let mut probe_host = LiveServerHost::new();
@@ -2638,6 +2737,18 @@ mod tests {
         assert!(source.contains("\\\"action_index\\\":"));
         assert!(source.contains("\\\"error_frames\\\":"));
         assert!(source.contains("error_frame"));
+    }
+
+    #[test]
+    fn conformance_template_wires_bridge_strict_and_literal_usage_tokens() {
+        let strict = render_conformance_main("demo_plugin", "DemoPlugin", 0, true);
+        assert!(strict.contains("const BRIDGE_STRICT: bool = true;"));
+        assert!(strict.contains("bridge_strict_capability_gaps"));
+        assert!(strict.contains("\"bridge_strict.capabilities\""));
+        assert!(strict.contains("ServerContext::chunk_world_host(host).is_none()"));
+        assert!(strict.contains("let is_arg_token"));
+        let live = render_conformance_main("demo_plugin", "DemoPlugin", 0, false);
+        assert!(live.contains("const BRIDGE_STRICT: bool = false;"));
     }
 
     #[test]

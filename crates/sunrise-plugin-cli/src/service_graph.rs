@@ -115,7 +115,9 @@ pub fn check_service_graph(path: &Path) -> Result<ServiceGraphReport, String> {
             if let Some(failure) = validate_requires(node, require, &providers) {
                 service_mismatches.push(failure.clone());
                 diagnostics.push(diag(
-                    if failure.contains("version mismatch") {
+                    if failure.contains("version mismatch")
+                        || failure.contains("invalid requirement version")
+                    {
                         "E_GRAPH_SERVICE_VERSION"
                     } else {
                         "E_GRAPH_SERVICE_MISSING"
@@ -339,10 +341,18 @@ fn validate_requires(
         return None;
     }
     let required_version = require.version.as_deref()?;
-    let (req_major, req_minor) = parse_version(required_version)?;
+    let Some((req_major, req_minor)) = parse_version(required_version) else {
+        return Some(format!(
+            "plugin '{}' requires service '{}' with invalid requirement version {:?}",
+            node.id, require.name, required_version
+        ));
+    };
     let mut offered = Vec::new();
     for &(provider, version) in &filtered {
-        let version = version?;
+        let Some(version) = version else {
+            offered.push(format!("{provider}@<unversioned>"));
+            continue;
+        };
         offered.push(format!("{provider}@{version}"));
         if let Some((major, minor)) = parse_version(version)
             && major == req_major
@@ -479,6 +489,65 @@ fn diag(code: &str, level: &str, message: String, hint: &str) -> StructuredDiagn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn node(id: &str, requires: Vec<ServiceContractDecl>) -> ServiceGraphNode {
+        ServiceGraphNode {
+            id: id.to_owned(),
+            directory: id.to_owned(),
+            depends: Vec::new(),
+            soft_depends: Vec::new(),
+            provides: Vec::new(),
+            requires,
+        }
+    }
+
+    fn require(name: &str, version: Option<&str>) -> ServiceContractDecl {
+        ServiceContractDecl {
+            name: name.to_owned(),
+            version: version.map(str::to_owned),
+            provider: None,
+            required: Some(true),
+            description: None,
+        }
+    }
+
+    #[test]
+    fn versioned_requirement_is_not_satisfied_by_unversioned_provider() {
+        let consumer = node("consumer", vec![require("economy", Some("1.0"))]);
+        let mut providers: BTreeMap<&str, Vec<(&str, Option<&str>)>> = BTreeMap::new();
+        providers.insert("economy", vec![("unversioned", None)]);
+        let failure = validate_requires(&consumer, &consumer.requires[0], &providers)
+            .expect("unversioned provider must not satisfy a versioned requirement");
+        assert!(failure.contains("version mismatch"), "failure={failure}");
+        assert!(
+            failure.contains("unversioned@<unversioned>"),
+            "failure={failure}"
+        );
+    }
+
+    #[test]
+    fn versioned_requirement_keeps_scanning_after_unversioned_provider() {
+        let consumer = node("consumer", vec![require("economy", Some("1.2"))]);
+        let mut providers: BTreeMap<&str, Vec<(&str, Option<&str>)>> = BTreeMap::new();
+        providers.insert(
+            "economy",
+            vec![("unversioned", None), ("versioned", Some("1.3"))],
+        );
+        assert!(validate_requires(&consumer, &consumer.requires[0], &providers).is_none());
+    }
+
+    #[test]
+    fn malformed_requirement_version_is_rejected_explicitly() {
+        let consumer = node("consumer", vec![require("economy", Some("not-a-version"))]);
+        let mut providers: BTreeMap<&str, Vec<(&str, Option<&str>)>> = BTreeMap::new();
+        providers.insert("economy", vec![("versioned", Some("1.0"))]);
+        let failure = validate_requires(&consumer, &consumer.requires[0], &providers)
+            .expect("malformed requirement version must fail");
+        assert!(
+            failure.contains("invalid requirement version"),
+            "failure={failure}"
+        );
+    }
 
     #[test]
     fn version_parsing_accepts_two_or_three_components() {

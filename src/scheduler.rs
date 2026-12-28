@@ -13,6 +13,7 @@ use sunrise_plugin_sdk::folia::{
     MAX_PENDING_TASKS, OnceTask, PendingFoliaTask, RegionScheduler, RepeatingTask,
 };
 use sunrise_plugin_sdk::identity::WorldId;
+use sunrise_plugin_sdk::ops::FaultKind;
 use sunrise_plugin_sdk::plugin::owner_generation_ceiling;
 use sunrise_plugin_sdk::scheduler::{Scheduler, TestScheduler};
 use sunrise_plugin_sdk::server::ServerContext;
@@ -178,7 +179,9 @@ impl DueTasks {
             if !generation_valid_with(&revoked_before, &entry.owner) {
                 continue;
             }
-            let _ = catch_unwind(AssertUnwindSafe(|| (entry.task)(ctx)));
+            if catch_unwind(AssertUnwindSafe(|| (entry.task)(ctx))).is_err() {
+                record_scheduler_fault(ctx, entry.owner.plugin_name(), "scheduled task panicked");
+            }
             outcome.ran += 1;
         }
 
@@ -198,13 +201,18 @@ impl DueTasks {
             }
             match callback {
                 TaskCallback::Once(cb) => {
-                    let _ = catch_unwind(AssertUnwindSafe(|| cb(ctx)));
+                    if catch_unwind(AssertUnwindSafe(|| cb(ctx))).is_err() {
+                        record_scheduler_fault(ctx, owner.plugin_name(), "scheduled task panicked");
+                    }
                     outcome.ran += 1;
                 }
                 TaskCallback::Repeating(mut cb) => {
                     let mut task_handle = FoliaTaskHandle::new(id);
                     let panicked =
                         catch_unwind(AssertUnwindSafe(|| cb(ctx, &mut task_handle))).is_err();
+                    if panicked {
+                        record_scheduler_fault(ctx, owner.plugin_name(), "repeating task panicked");
+                    }
                     outcome.ran += 1;
                     if panicked
                         || task_handle.is_cancelled()
@@ -251,11 +259,20 @@ impl DueTasks {
                     continue;
                 }
             }
-            let _ = catch_unwind(AssertUnwindSafe(|| task.run(ctx)));
+            let owner = task.owner().unwrap_or("unknown").to_owned();
+            if catch_unwind(AssertUnwindSafe(|| task.run(ctx))).is_err() {
+                record_scheduler_fault(ctx, &owner, "task panicked");
+            }
             outcome.ran += 1;
         }
 
         outcome
+    }
+}
+
+fn record_scheduler_fault(ctx: &mut dyn ServerContext, plugin: &str, detail: &str) {
+    if let Some(governor) = ctx.fault_governor() {
+        governor.record_fault(plugin, FaultKind::Panic, detail);
     }
 }
 

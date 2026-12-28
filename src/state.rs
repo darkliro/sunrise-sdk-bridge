@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use sunrise_plugin_sdk::admin::{BanList, BanType, OperatorList, Whitelist};
 use sunrise_plugin_sdk::command::{CommandDispatcher, CommandSpec};
-use sunrise_plugin_sdk::event::EventBus;
+use sunrise_plugin_sdk::event::{EventBus, FaultRecord};
 use sunrise_plugin_sdk::manager::PluginManager;
+use sunrise_plugin_sdk::ops::FaultKind;
 use sunrise_plugin_sdk::permission::PermissionProvider;
 use sunrise_plugin_sdk::plugin::ServiceRegistry;
 use sunrise_plugin_sdk::recipe::RecipeRegistry;
@@ -151,6 +152,27 @@ impl BridgeState {
     pub fn escrow_mut(&mut self) -> &mut BridgeEscrowHost {
         &mut self.aux.escrow
     }
+
+    pub(crate) fn harvest_event_faults(&mut self) {
+        let current = self.event_bus.faults();
+        let previous = &self.aux.harvested_event_faults;
+        let start = if previous.is_empty() {
+            0
+        } else {
+            (0..=current.len().saturating_sub(previous.len()))
+                .find(|&index| current[index..index + previous.len()] == previous[..])
+                .map(|index| index + previous.len())
+                .unwrap_or(0)
+        };
+        let new_faults: Vec<FaultRecord> = current[start..].to_vec();
+        self.aux.harvested_event_faults = current;
+        for fault in new_faults {
+            let detail = format!("{}: {}", fault.event_name, fault.message);
+            self.aux
+                .faults
+                .record_fault(&fault.plugin, FaultKind::Panic, &detail);
+        }
+    }
 }
 
 impl Default for BridgeState {
@@ -201,6 +223,7 @@ pub(crate) struct AuxState {
     pub(crate) profile: BridgePlayerProfileHost,
     pub(crate) provenance: BridgeActorProvenanceHost,
     pub(crate) snapshot: BridgeWorldSnapshotHost,
+    pub(crate) harvested_event_faults: Vec<FaultRecord>,
     pub(crate) dispatch_depth: usize,
 }
 
@@ -238,6 +261,7 @@ impl AuxState {
             profile: BridgePlayerProfileHost::with_data_dir(&data_dir),
             provenance: BridgeActorProvenanceHost::new(),
             snapshot: BridgeWorldSnapshotHost::with_root(data_dir.join("snapshots")),
+            harvested_event_faults: Vec::new(),
             dispatch_depth: 0,
         }
     }

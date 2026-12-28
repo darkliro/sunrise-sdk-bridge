@@ -400,6 +400,8 @@ fn dispatch_to_player(
     }
 }
 
+pub const MAX_PENDING_DELIVERIES: usize = 512;
+
 /// Bridge host for tracked chat delivery with per-viewer opt-out enforcement.
 #[derive(Default)]
 pub struct BridgeChatDeliveryHost {
@@ -407,6 +409,7 @@ pub struct BridgeChatDeliveryHost {
     disabled: BTreeSet<PlayerId>,
     delivered_messages: usize,
     dropped_offline: usize,
+    dropped_overflow: usize,
     failed_messages: usize,
 }
 
@@ -441,6 +444,10 @@ impl BridgeChatDeliveryHost {
 
     pub fn failed_messages(&self) -> usize {
         self.failed_messages
+    }
+
+    pub fn dropped_overflow(&self) -> usize {
+        self.dropped_overflow
     }
 
     pub fn set_chat_delivery_enabled(&mut self, player: PlayerId, enabled: bool) {
@@ -552,6 +559,10 @@ impl ChatDeliveryHost for BridgeChatDeliveryHost {
             return Ok(0);
         }
         let accepted = recipients.len();
+        if self.pending.len() >= MAX_PENDING_DELIVERIES {
+            self.dropped_overflow = self.dropped_overflow.saturating_add(1);
+            return Ok(0);
+        }
         filtered.recipients = recipients;
         self.pending.push(filtered);
         Ok(accepted)
@@ -576,4 +587,30 @@ pub fn dispatch_async_chat_event(host: &mut dyn ServerHost, event: &AsyncChatEve
         .unwrap_or_else(|| Component::text(event.player.to_string()));
     let mut delivery = BridgeChatDeliveryHost::new();
     delivery.deliver_async_chat_event(host, event, &display_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_delivery_queue_is_bounded() {
+        let mut host = BridgeChatDeliveryHost::new();
+        let recipient = PlayerId::new(1);
+        for _ in 0..MAX_PENDING_DELIVERIES {
+            let accepted = host
+                .deliver_chat(ChatDelivery::new(vec![recipient], Component::text("hello")))
+                .expect("delivery accepted");
+            assert_eq!(accepted, 1);
+        }
+        let accepted = host
+            .deliver_chat(ChatDelivery::new(
+                vec![recipient],
+                Component::text("overflow"),
+            ))
+            .expect("overflow handled");
+        assert_eq!(accepted, 0);
+        assert_eq!(host.pending_count(), MAX_PENDING_DELIVERIES);
+        assert_eq!(host.dropped_overflow(), 1);
+    }
 }

@@ -106,6 +106,13 @@ impl Hooks for BridgeMod {
     }
 
     fn world_saved(&self, host: &mut dyn ServerHost, event: &mut mod_api::WorldSavedEvent) {
+        let wait = event.wait;
+        if wait {
+            self.signal_world_saved();
+            if crate::runtime::owned_state_depth() > 0 {
+                return;
+            }
+        }
         dispatch_server_event!(self, host, ctx, events::on_world_saved(ctx, event));
     }
 

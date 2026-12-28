@@ -358,8 +358,7 @@ pub fn run_conformance(
             passed: contract_issues.is_empty(),
             detail: if contract_issues.is_empty() {
                 format!(
-                    "validated {} provided and {} required service contract declaration(s)",
-                    expected_services, expected_requires
+                    "validated {expected_services} provided and {expected_requires} required service contract declaration(s)"
                 )
             } else {
                 contract_issues.join("; ")

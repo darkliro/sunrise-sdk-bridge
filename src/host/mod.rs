@@ -62,8 +62,7 @@ pub fn disable_all_plugins(ctx: &mut ActiveBridgeContext<'_>) -> SdkResult<()> {
     }
 }
 
-pub fn cleanup_plugin(ctx: &mut ActiveBridgeContext<'_>, name: &str) {
-    sunrise_plugin_sdk::manager::PluginManager::cleanup_plugin(ctx, name);
+pub(crate) fn cleanup_plugin_aux(ctx: &mut ActiveBridgeContext<'_>, name: &str) {
     ctx.state.aux.batch.cleanup_plugin(name);
     ctx.state.aux.chunk_world.cleanup_plugin(name);
     ctx.state.aux.effect.cleanup_plugin(name);
@@ -77,8 +76,13 @@ pub fn cleanup_plugin(ctx: &mut ActiveBridgeContext<'_>, name: &str) {
     ctx.state.aux.enchantment.cleanup_plugin(name);
     ctx.state.aux.admin_console.cleanup_plugin(name);
     ctx.state.aux.snapshot.cleanup_plugin(name);
-    ctx.state.aux.faults.reset_plugin(name);
     ctx.state.aux.folia.cancel_plugin(name);
+}
+
+pub fn cleanup_plugin(ctx: &mut ActiveBridgeContext<'_>, name: &str) {
+    sunrise_plugin_sdk::manager::PluginManager::cleanup_plugin(ctx, name);
+    cleanup_plugin_aux(ctx, name);
+    ctx.state.aux.faults.reset_plugin(name);
 }
 
 impl RegistryLookup for ActiveBridgeContext<'_> {

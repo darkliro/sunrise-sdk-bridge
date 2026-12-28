@@ -75,6 +75,7 @@ pub struct BridgeWorldSnapshotHost {
     revoked_before: BTreeMap<String, u64>,
     waiting_for_save: bool,
     saved_ready: bool,
+    saved_signal: Arc<AtomicBool>,
 }
 
 impl Default for BridgeWorldSnapshotHost {
@@ -109,7 +110,20 @@ impl BridgeWorldSnapshotHost {
             revoked_before: BTreeMap::new(),
             waiting_for_save: false,
             saved_ready: false,
+            saved_signal: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn signal_world_saved(&self) {
+        self.saved_signal.store(true, Ordering::SeqCst);
+    }
+
+    pub fn saved_signal_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.saved_signal)
+    }
+
+    fn take_saved_signal(&self) -> bool {
+        self.saved_signal.swap(false, Ordering::SeqCst)
     }
 
     pub fn root(&self) -> &Path {
@@ -276,6 +290,7 @@ impl BridgeWorldSnapshotHost {
         if !wait {
             return;
         }
+        let _ = self.take_saved_signal();
         self.bump_save_epoch();
         if !self.waiting_for_save {
             return;
@@ -287,7 +302,12 @@ impl BridgeWorldSnapshotHost {
 
     pub fn flush_to(&mut self, host: &mut dyn ServerHost) {
         self.drain_completed();
-        if self.waiting_for_save && self.saved_ready {
+        let signaled = self.take_saved_signal();
+        if signaled {
+            self.bump_save_epoch();
+        }
+        if self.waiting_for_save && (self.saved_ready || signaled) {
+            self.saved_ready = true;
             let source = host.world_dir();
             self.start_ready_jobs(source);
         }
@@ -300,6 +320,11 @@ impl BridgeWorldSnapshotHost {
                 self.push_unstarted_failure(SnapshotError::Failed(
                     "save-all flush was not accepted".to_owned(),
                 ));
+            } else if self.waiting_for_save && self.take_saved_signal() {
+                self.bump_save_epoch();
+                self.saved_ready = true;
+                let source = host.world_dir();
+                self.start_ready_jobs(source);
             }
         }
     }
@@ -372,6 +397,7 @@ impl BridgeWorldSnapshotHost {
                 }
             }
         }
+        self.drain_completed();
         let mut kept_results = VecDeque::new();
         while let Some(result) = self.results.pop_front() {
             if result.plugin == plugin {
@@ -399,7 +425,6 @@ impl BridgeWorldSnapshotHost {
         }
         self.revoked_before
             .insert(plugin.to_owned(), owner_generation_ceiling());
-        self.drain_completed();
         removed
     }
 
@@ -430,7 +455,7 @@ impl sunrise_plugin_sdk::world_snapshot::WorldSnapshotHost for BridgeWorldSnapsh
     fn snapshot_world(
         &mut self,
         owner: &SnapshotOwner,
-        request: SnapshotRequest,
+        mut request: SnapshotRequest,
     ) -> SdkResult<SnapshotJobId> {
         self.check_owner(owner)?;
         if request.format != SnapshotFormat::TarGz {
@@ -445,11 +470,26 @@ impl sunrise_plugin_sdk::world_snapshot::WorldSnapshotHost for BridgeWorldSnapsh
                 request.path.display()
             ))
         })?;
-        if join_under_root(&self.root, &relative).is_none() {
+        let plugin = owner.plugin_name();
+        if plugin.is_empty()
+            || plugin == "."
+            || plugin == ".."
+            || plugin
+                .chars()
+                .any(|ch| ch == '/' || ch == '\\' || ch == '\0')
+        {
+            return Err(SdkError::InvalidArgument(
+                "invalid plugin snapshot namespace".to_owned(),
+            ));
+        }
+        let mut namespaced = PathBuf::from(plugin);
+        namespaced.push(&relative);
+        if join_under_root(&self.root, &namespaced).is_none() {
             return Err(SdkError::InvalidArgument(
                 "snapshot path escapes snapshot root".to_owned(),
             ));
         }
+        request.path = namespaced;
         if request.world.as_str().trim().is_empty() {
             return Err(SdkError::InvalidArgument(
                 "snapshot world id is empty".to_owned(),
@@ -1955,5 +1995,132 @@ impl Sha256 {
             out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sunrise_plugin_sdk::prelude::*;
+    use sunrise_plugin_sdk::world_snapshot::{SnapshotFormat, SnapshotRequest};
+
+    struct SnapshotPlugin {
+        meta: PluginMeta,
+    }
+
+    impl SnapshotPlugin {
+        fn new() -> Self {
+            Self {
+                meta: PluginMeta::new("snap-plugin", "1.0.0")
+                    .with_api_version(ApiVersion::new(8, 0)),
+            }
+        }
+    }
+
+    impl Plugin for SnapshotPlugin {
+        fn meta(&self) -> &PluginMeta {
+            &self.meta
+        }
+
+        fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+            let owner = ctx.snapshot_owner();
+            let request = SnapshotRequest::new(
+                WorldId::new("overworld")?,
+                "world.tar.gz",
+                SnapshotFormat::TarGz,
+            )?;
+            let host = ctx
+                .server()
+                .world_snapshot_host()
+                .ok_or_else(|| SdkError::Unsupported("snapshot host unavailable".to_owned()))?;
+            host.snapshot_world(&owner, request)?;
+            Ok(())
+        }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "sunrise-snapshot-test-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn reentrant_world_saved_signal_starts_snapshot_and_paths_are_namespaced() {
+        let data_dir = TempDir::new("data");
+        let world_dir = TempDir::new("world");
+        fs::write(world_dir.0.join("level.dat"), b"world").expect("write world file");
+
+        let bridge = crate::BridgeMod::with_data_dir(&data_dir.0);
+        {
+            let mut state = bridge.state();
+            state
+                .plugins
+                .register(Box::new(SnapshotPlugin::new()))
+                .expect("register snapshot plugin");
+        }
+
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "sunrise-sdk-bridge",
+            Box::new(bridge.clone()),
+        )]
+        .into();
+        let mut host = mod_api::testing::FakeHost::new();
+        host.world_dir = Some(world_dir.0.clone());
+        host.commands.known("save-all flush");
+
+        mod_api::testing::with_mods(mods, || {
+            let _ = bridge.dispatch_hook(
+                &mut host,
+                "outer",
+                "bridge",
+                |ctx| {
+                    crate::events::on_server_tick_phase(ctx, true);
+                    mod_api::dispatch_world_saved(ctx.host(), true);
+                    crate::events::on_server_tick_phase(ctx, true);
+                },
+                || Box::new(|_| {}),
+            );
+        });
+
+        assert_eq!(bridge.reentrant_drops(), 0);
+        let mut state = bridge.state();
+        assert!(!state.aux.snapshot.waiting_for_save());
+        let job = state
+            .aux
+            .snapshot
+            .jobs
+            .get(&SnapshotJobId(1))
+            .expect("snapshot job queued");
+        assert_eq!(
+            job.request.path,
+            PathBuf::from("snap-plugin").join("world.tar.gz")
+        );
+        assert!(job.started);
+        let removed = state.aux.snapshot.cleanup_plugin("snap-plugin");
+        assert!(removed >= 1);
+        assert!(
+            state
+                .aux
+                .snapshot
+                .results
+                .iter()
+                .all(|result| result.plugin != "snap-plugin")
+        );
     }
 }

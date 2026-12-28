@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const CLI_VERSION: &str = "0.9.0";
+pub const CLI_VERSION: &str = "0.9.1";
 pub const SDK_TAG: &str = "v8.2.0";
 pub const LAUNCHER_API: &str = "0.2";
 pub const NATIVE_GAME: &str = "26.3";

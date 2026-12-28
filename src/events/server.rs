@@ -5,8 +5,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use sunrise_plugin_sdk::event::dispatch_event_observe;
 use sunrise_plugin_sdk::events::server::{PluginDisableEvent, ServerLoadEvent, ServerLoadType};
 use sunrise_plugin_sdk::identity::PlayerId;
+use sunrise_plugin_sdk::lifecycle::PluginLogger;
 use sunrise_plugin_sdk::server::TickPhase;
 
+use crate::host::cleanup_plugin_aux;
 use crate::runtime::{ActiveBridgeContext, PluginManagerGuard};
 
 pub fn on_server_tick(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::ServerTickEvent<'_>) {
@@ -36,6 +38,7 @@ pub fn on_server_tick_phase(ctx: &mut ActiveBridgeContext<'_>, tick_end: bool) {
             .aux
             .faults
             .touch_heartbeat(tick, crate::host::audit::unix_millis());
+        process_fault_governance(ctx);
         return;
     }
     crate::host::worlds::set_tick_phase(TickPhase::PostTick);
@@ -76,13 +79,45 @@ pub fn on_server_tick_phase(ctx: &mut ActiveBridgeContext<'_>, tick_end: bool) {
     let _ = aux.profile.flush_to(host);
     aux.snapshot.flush_to(host);
     let _ = aux.audit.flush();
+    process_fault_governance(ctx);
+}
+
+fn process_fault_governance(ctx: &mut ActiveBridgeContext<'_>) {
+    ctx.state.harvest_event_faults();
+    let unloads = ctx.state.aux.faults.take_deferred_unloads();
+    if unloads.is_empty() {
+        return;
+    }
+    let mut guard = PluginManagerGuard::take(ctx);
+    let PluginManagerGuard {
+        ctx: inner_ctx,
+        plugins,
+    } = &mut guard;
+    for name in unloads {
+        let mut event = PluginDisableEvent::new(name.clone());
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _ = dispatch_event_observe(&mut **inner_ctx, &mut event);
+        }));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(plugins) = plugins.as_mut() {
+                let _ = plugins.disable_plugin(&name, &mut **inner_ctx);
+            }
+        }));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            cleanup_plugin_aux(inner_ctx, &name);
+        }));
+    }
 }
 
 pub fn on_server_started(
     ctx: &mut ActiveBridgeContext<'_>,
     _event: &mut mod_api::ServerStartedEvent,
 ) {
-    let _ = ctx.state.aux.escrow.recover_on_startup();
+    if let Err(error) = ctx.state.aux.escrow.recover_on_startup() {
+        let message = format!("escrow WAL recovery failed: {error}");
+        ctx.state.aux.logger.error("sunrise-sdk-bridge", &message);
+        ctx.state.aux.escrow.note_recovery_error(message);
+    }
     let mut event = ServerLoadEvent::new(ServerLoadType::Startup);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let _ = dispatch_event_observe(ctx, &mut event);

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 use sunrise_plugin_sdk::admin_panel::{
     AdminConsoleHost, EvidenceRef, PanelAction, PanelDescriptor, PanelLink, PanelWidget,
 };
+use sunrise_plugin_sdk::component::{Component, ComponentContent, HoverEvent};
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 
 pub const MAX_PANELS: usize = 256;
@@ -26,6 +27,9 @@ pub const MAX_EVIDENCE_BYTES: usize = 1024 * 1024;
 pub const MAX_TOTAL_EVIDENCE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_DISPATCHED_ACTIONS: usize = 256;
 pub const MAX_ACTION_HANDLERS: usize = 512;
+pub const MAX_COMPONENT_DEPTH: usize = 16;
+pub const MAX_COMPONENT_NODES: usize = 256;
+pub const MAX_COMPONENT_TEXT_LEN: usize = MAX_STRING_LEN;
 
 type ActionHandler = Box<dyn FnMut(&PanelAction) -> SdkResult<()> + Send>;
 
@@ -150,6 +154,14 @@ impl BridgeAdminConsoleHost {
             )));
         }
         let key = (reference.kind.clone(), reference.id.clone());
+        if let Some(existing) = self.evidence.get(&key)
+            && existing.owner != plugin
+        {
+            return Err(SdkError::InvalidArgument(format!(
+                "evidence {}:{} is owned by another plugin",
+                reference.kind, reference.id
+            )));
+        }
         if !self.evidence.contains_key(&key) && self.evidence.len() >= MAX_EVIDENCE_ENTRIES {
             return Err(SdkError::InvalidArgument(format!(
                 "evidence store is full (max {MAX_EVIDENCE_ENTRIES})"
@@ -213,12 +225,18 @@ impl BridgeAdminConsoleHost {
         validate_owner(plugin)?;
         validate_name("panel", panel)?;
         validate_name("action", action)?;
-        if let Some(owner) = self.panel_owners.get(panel)
-            && owner != plugin
-        {
-            return Err(SdkError::InvalidArgument(format!(
-                "panel {panel} is owned by another plugin"
-            )));
+        match self.panel_owners.get(panel) {
+            Some(owner) if owner == plugin => {}
+            Some(_) => {
+                return Err(SdkError::InvalidArgument(format!(
+                    "panel {panel} is owned by another plugin"
+                )));
+            }
+            None => {
+                return Err(SdkError::InvalidArgument(format!(
+                    "panel {panel} is not owned by plugin {plugin}"
+                )));
+            }
         }
         let key = (panel.to_owned(), action.to_owned());
         if !self.handlers.contains_key(&key) && self.handlers.len() >= MAX_ACTION_HANDLERS {
@@ -369,9 +387,113 @@ fn validate_reference(reference: &EvidenceRef) -> SdkResult<()> {
     Ok(())
 }
 
+fn validate_component(component: &Component, label: &str) -> SdkResult<()> {
+    fn check_string(value: &str, label: &str) -> SdkResult<()> {
+        if value.len() > MAX_STRING_LEN {
+            return Err(SdkError::InvalidArgument(format!(
+                "{label} string too long"
+            )));
+        }
+        Ok(())
+    }
+
+    fn walk(
+        component: &Component,
+        depth: usize,
+        nodes: &mut usize,
+        text_bytes: &mut usize,
+        label: &str,
+    ) -> SdkResult<()> {
+        if depth > MAX_COMPONENT_DEPTH {
+            return Err(SdkError::InvalidArgument(format!(
+                "{label} exceeds component depth cap {MAX_COMPONENT_DEPTH}"
+            )));
+        }
+        *nodes = nodes.saturating_add(1);
+        if *nodes > MAX_COMPONENT_NODES {
+            return Err(SdkError::InvalidArgument(format!(
+                "{label} exceeds component node cap {MAX_COMPONENT_NODES}"
+            )));
+        }
+        check_string(&component.content, label)?;
+        *text_bytes = text_bytes.saturating_add(component.content.len());
+        if let Some(insertion) = &component.insertion {
+            check_string(insertion, label)?;
+        }
+        match &component.kind {
+            Some(ComponentContent::Text(text)) => {
+                check_string(text, label)?;
+                *text_bytes = text_bytes.saturating_add(text.len());
+            }
+            Some(ComponentContent::Translatable {
+                key,
+                fallback,
+                args,
+            }) => {
+                check_string(key, label)?;
+                *text_bytes =
+                    text_bytes.saturating_add(fallback.as_deref().map_or(key.len(), str::len));
+                if let Some(fallback) = fallback {
+                    check_string(fallback, label)?;
+                }
+                for arg in args {
+                    walk(arg, depth + 1, nodes, text_bytes, label)?;
+                }
+            }
+            Some(ComponentContent::Keybind(key)) => {
+                check_string(key, label)?;
+                *text_bytes = text_bytes.saturating_add(key.len());
+            }
+            Some(ComponentContent::Score { name, objective }) => {
+                check_string(name, label)?;
+                check_string(objective, label)?;
+                *text_bytes = text_bytes.saturating_add(name.len() + objective.len() + 1);
+            }
+            Some(ComponentContent::Selector { pattern, separator }) => {
+                check_string(pattern, label)?;
+                *text_bytes = text_bytes.saturating_add(pattern.len());
+                if let Some(separator) = separator {
+                    walk(separator, depth + 1, nodes, text_bytes, label)?;
+                }
+            }
+            _ => {}
+        }
+        match &component.hover_event {
+            Some(HoverEvent::ShowText(inner)) => {
+                walk(inner, depth + 1, nodes, text_bytes, label)?;
+            }
+            Some(HoverEvent::ShowItem {
+                components: Some(components),
+                ..
+            }) => {
+                check_string(components, label)?;
+            }
+            Some(HoverEvent::ShowEntity {
+                name: Some(name), ..
+            }) => {
+                walk(name, depth + 1, nodes, text_bytes, label)?;
+            }
+            _ => {}
+        }
+        for child in &component.children {
+            walk(child, depth + 1, nodes, text_bytes, label)?;
+        }
+        if *text_bytes > MAX_COMPONENT_TEXT_LEN {
+            return Err(SdkError::InvalidArgument(format!(
+                "{label} exceeds component text cap {MAX_COMPONENT_TEXT_LEN} bytes"
+            )));
+        }
+        Ok(())
+    }
+
+    let mut nodes = 0usize;
+    let mut text_bytes = 0usize;
+    walk(component, 0, &mut nodes, &mut text_bytes, label)
+}
+
 fn validate_widget(widget: &PanelWidget) -> SdkResult<()> {
     match widget {
-        PanelWidget::Text { .. } => Ok(()),
+        PanelWidget::Text { text } => validate_component(text, "text widget"),
         PanelWidget::Metric { label, unit, value } => {
             if label.len() > MAX_STRING_LEN
                 || unit
@@ -412,7 +534,12 @@ fn validate_widget(widget: &PanelWidget) -> SdkResult<()> {
             }
             Ok(())
         }
-        PanelWidget::InventoryGrid { .. } => Ok(()),
+        PanelWidget::InventoryGrid { title, .. } => {
+            if let Some(title) = title {
+                validate_component(title, "inventory grid title")?;
+            }
+            Ok(())
+        }
         PanelWidget::ChunkHeatmap { cells, .. } => {
             if cells.len() > MAX_HEATMAP_CELLS {
                 return Err(SdkError::InvalidArgument(
@@ -465,6 +592,7 @@ fn validate_widget(widget: &PanelWidget) -> SdkResult<()> {
 
 fn validate_panel(panel: &PanelDescriptor) -> SdkResult<()> {
     validate_name("panel", &panel.id)?;
+    validate_component(&panel.title, "panel title")?;
     if panel.widgets.len() > MAX_WIDGETS_PER_PANEL {
         return Err(SdkError::InvalidArgument(format!(
             "panel has more than {MAX_WIDGETS_PER_PANEL} widgets"
@@ -604,4 +732,82 @@ fn sanitize_panel_ref(panel: &PanelDescriptor) -> PanelDescriptor {
 
 fn sanitize_panel(panel: PanelDescriptor) -> PanelDescriptor {
     sanitize_panel_ref(&panel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sunrise_plugin_sdk::component::Component;
+    use sunrise_plugin_sdk::identity::InventoryId;
+
+    fn panel(id: &str) -> PanelDescriptor {
+        PanelDescriptor::new(id, Component::text("Panel"))
+    }
+
+    #[test]
+    fn put_evidence_rejects_cross_plugin_overwrite() {
+        let mut host = BridgeAdminConsoleHost::new();
+        let reference = EvidenceRef::new("log", "one");
+        host.put_evidence("alpha", reference.clone(), b"alpha".to_vec())
+            .expect("alpha evidence");
+        let err = host
+            .put_evidence("beta", reference.clone(), b"beta".to_vec())
+            .expect_err("beta must not overwrite alpha evidence");
+        assert!(err.to_string().contains("owned by another plugin"));
+        assert_eq!(host.evidence(&reference), Some(b"alpha".to_vec()));
+    }
+
+    #[test]
+    fn register_action_handler_requires_panel_ownership() {
+        let mut host = BridgeAdminConsoleHost::new();
+        let err = host
+            .register_action_handler("alpha", "ghost", "run", |_| Ok(()))
+            .expect_err("unowned panel must be rejected");
+        assert!(err.to_string().contains("not owned"));
+        host.register_panel("alpha", panel("alpha-panel"))
+            .expect("register panel");
+        let err = host
+            .register_action_handler("beta", "alpha-panel", "run", |_| Ok(()))
+            .expect_err("foreign panel must be rejected");
+        assert!(err.to_string().contains("owned by another plugin"));
+        host.register_action_handler("alpha", "alpha-panel", "run", |_| Ok(()))
+            .expect("owner handler");
+    }
+
+    #[test]
+    fn oversized_text_and_titles_are_rejected() {
+        let mut host = BridgeAdminConsoleHost::new();
+        let huge = Component::text("x".repeat(MAX_STRING_LEN + 1));
+        let err = host
+            .register_panel(
+                "alpha",
+                panel("huge-title").with_widget(PanelWidget::new(huge)),
+            )
+            .expect_err("oversized text widget must be rejected");
+        assert!(err.to_string().contains("too long"));
+
+        let deep = {
+            let mut component = Component::text("leaf");
+            for _ in 0..=MAX_COMPONENT_DEPTH {
+                component = Component {
+                    children: vec![component],
+                    ..Component::default()
+                };
+            }
+            component
+        };
+        let err = host
+            .register_panel("alpha", PanelDescriptor::new("deep-title", deep.clone()))
+            .expect_err("deep title must be rejected");
+        assert!(err.to_string().contains("depth"));
+
+        let grid = PanelWidget::InventoryGrid {
+            inventory_id: InventoryId::new(1),
+            title: Some(Component::text("y".repeat(MAX_STRING_LEN + 1))),
+        };
+        let err = host
+            .register_panel("alpha", panel("grid").with_widget(grid))
+            .expect_err("oversized grid title must be rejected");
+        assert!(err.to_string().contains("too long"));
+    }
 }
