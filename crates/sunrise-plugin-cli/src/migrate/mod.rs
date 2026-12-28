@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod importer;
 pub mod ledger;
+pub mod luckperms;
 pub mod scan;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,7 @@ use crate::migrate::ledger::{
     FileDigest, Ledger, LedgerImporter, LedgerRun, LedgerSource, ledger_path, load_ledger,
     new_run_id, now_rfc3339, sha256_file, write_json_atomic, write_ledger,
 };
+use crate::migrate::luckperms::LuckPermsImporter;
 use crate::migrate::scan::{
     Diagnostic, ScanOptions, ScanReport, collect_files, fingerprint_files, scan_source,
 };
@@ -284,6 +286,14 @@ fn run_scan_command(parsed: ParsedArgs) -> Result<ExitCode, String> {
     Ok(ExitCode::from(human_code))
 }
 
+fn importer_registry() -> ImporterRegistry {
+    let mut registry = ImporterRegistry::new();
+    registry
+        .register(Box::new(LuckPermsImporter))
+        .expect("built-in importer ids are unique");
+    registry
+}
+
 fn run_plan_command(parsed: ParsedArgs) -> Result<ExitCode, String> {
     let source = parsed.source.as_ref().expect("validated source");
     let options = scan_options_from(&parsed);
@@ -294,7 +304,7 @@ fn run_plan_command(parsed: ParsedArgs) -> Result<ExitCode, String> {
             return Ok(ExitCode::from(code));
         }
     };
-    let registry = ImporterRegistry::new();
+    let registry = importer_registry();
     let diff = build_plan(&parsed, &report, &registry);
     write_report_if_requested(&parsed, &diff)?;
     if parsed.json {
@@ -315,7 +325,7 @@ fn run_apply_command(parsed: ParsedArgs) -> Result<ExitCode, String> {
             return Ok(ExitCode::from(code));
         }
     };
-    let registry = ImporterRegistry::new();
+    let registry = importer_registry();
     let diff = build_plan(&parsed, &report, &registry);
     if parsed.dry_run {
         write_report_if_requested(&parsed, &diff)?;
@@ -666,6 +676,7 @@ fn build_plan(parsed: &ParsedArgs, report: &ScanReport, registry: &ImporterRegis
                 source_root: Path::new(&report.source_path),
                 stage_root: Path::new(""),
                 scan: report,
+                db_url_env: parsed.db_url_env.as_deref(),
             };
             match importer.analyze(&ctx) {
                 Ok(analysis) => {
@@ -1051,6 +1062,7 @@ fn stage_migration(
             source_root: source,
             stage_root: &stage_dir,
             scan: report,
+            db_url_env: parsed.db_url_env.as_deref(),
         };
         let stage_report = importer.stage(&ctx).map_err(|failure| {
             ApplyError::new(failure_exit_code(&failure), &failure.code, failure.message)

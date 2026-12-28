@@ -21,5 +21,7 @@ flate2 = "1"
 syn = { version = "=2.0.119", default-features = false, features = ["full", "parsing", "printing", "visit"] }
 toml = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+rusqlite = { version = "0.37", default-features = false }
+mysql = { version = "28", default-features = false }
 
 [workspace]

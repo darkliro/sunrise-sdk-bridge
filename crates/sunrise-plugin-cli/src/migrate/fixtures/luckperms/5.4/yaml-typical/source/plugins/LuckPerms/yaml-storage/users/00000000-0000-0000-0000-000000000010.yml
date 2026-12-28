@@ -1,0 +1,16 @@
+uuid: 00000000-0000-0000-0000-000000000010
+name: Player001
+primary-group: default
+parents:
+- moderator
+permissions:
+- essentials.tpa
+- 'essentials.tpahere: false'
+- 'prefix.150.&aPlayer '
+- temp.vip:
+    value: true
+    contexts:
+      world: world
+      server: survival
+      custom_key: custom
+    expiry: 1600000000000

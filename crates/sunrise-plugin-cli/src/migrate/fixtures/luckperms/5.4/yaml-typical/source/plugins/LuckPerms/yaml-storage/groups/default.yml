@@ -1,0 +1,6 @@
+name: default
+weight: 0
+display-name: Default
+permissions:
+- essentials.help
+- 'essentials.home: false'

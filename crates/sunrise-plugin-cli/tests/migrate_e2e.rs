@@ -180,8 +180,12 @@ fn certified_data_fixture(root: &Path) {
         b"storage-method: yaml\n",
     );
     write_file(
+        &root.join("plugins/LuckPerms/yaml-storage/groups/default.yml"),
+        b"name: default\nweight: 0\npermissions:\n- essentials.help\n",
+    );
+    write_file(
         &root.join("plugins/LuckPerms/yaml-storage/users/00000000-0000-0000-0000-000000000010.yml"),
-        b"username: Player001\n",
+        b"uuid: 00000000-0000-0000-0000-000000000010\nname: Player001\nprimary-group: default\n",
     );
     write_file(
         &root.join("plugins/Essentials/config.yml"),
@@ -557,8 +561,11 @@ fn plan_and_dry_run_are_semantic_and_write_nothing() {
         .iter()
         .find(|item| item["importer_id"] == "luckperms")
         .unwrap();
-    assert_eq!(lp["registered"], Value::Bool(false));
-    assert_eq!(lp["status"], "pending-importer");
+    assert_eq!(lp["registered"], Value::Bool(true));
+    assert_eq!(lp["status"], "planned");
+    assert_eq!(lp["counts"]["groups"], 1);
+    assert_eq!(lp["counts"]["users"], 1);
+    assert_eq!(lp["counts"]["nodes"], 1);
     assert!(
         plan["warnings"]
             .as_array()

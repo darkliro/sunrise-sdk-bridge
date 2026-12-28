@@ -1,0 +1,15 @@
+{
+  "name": "vip",
+  "weight": 25,
+  "display-name": "VIP",
+  "permissions": [
+    "vip.hat",
+    {
+      "vip.fly": {
+        "value": true,
+        "contexts": { "world": "world" },
+        "expiry": 1900000000000
+      }
+    }
+  ]
+}

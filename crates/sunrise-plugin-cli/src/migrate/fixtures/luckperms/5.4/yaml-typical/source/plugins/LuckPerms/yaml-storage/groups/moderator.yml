@@ -1,0 +1,16 @@
+name: moderator
+weight: 50
+display-name: Moderator
+permissions:
+- group.default
+- essentials.kick
+- essentials.mute:
+    value: false
+    contexts:
+      server: lobby
+- moderation.ban.temp:
+    value: true
+    contexts:
+      world: world
+    expiry: 1900000000000
+- suffix.100.&7[Mod]

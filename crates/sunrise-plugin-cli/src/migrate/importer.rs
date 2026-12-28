@@ -15,12 +15,13 @@ pub const BUILT_IN_IMPORTER_IDS: &[&str] = &[
     "litebans",
 ];
 
-#[allow(dead_code)]
 pub struct ImporterContext<'a> {
     pub run_id: &'a str,
     pub source_root: &'a Path,
     pub stage_root: &'a Path,
+    #[allow(dead_code)]
     pub scan: &'a ScanReport,
+    pub db_url_env: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

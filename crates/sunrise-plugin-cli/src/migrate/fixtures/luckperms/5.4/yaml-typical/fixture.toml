@@ -1,0 +1,4 @@
+schema = "luckperms:yaml:yaml-storage-v1"
+storage = "yaml"
+expected = { groups = 3, users = 1, nodes = 10, inheritance = 2, tracks = 1, track_groups = 2, meta = 5, expired_nodes = 1 }
+warnings = ["W_CONTEXT_UNSUPPORTED"]

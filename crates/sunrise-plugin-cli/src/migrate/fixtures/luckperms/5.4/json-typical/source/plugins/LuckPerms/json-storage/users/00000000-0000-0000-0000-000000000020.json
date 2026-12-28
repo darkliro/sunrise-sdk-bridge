@@ -1,0 +1,9 @@
+{
+  "uuid": "00000000-0000-0000-0000-000000000020",
+  "name": "Player002",
+  "primary-group": "member",
+  "permissions": [
+    { "member.expired": { "value": true, "expiry": 1600000000000 } },
+    { "prefix.10.&eVIP ": { "value": "&eVIP ", "contexts": { "world": "world" } } }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "member",
+  "weight": 0,
+  "permissions": [
+    "group.vip",
+    "member.chat: false",
+    "member.expired: true"
+  ]
+}

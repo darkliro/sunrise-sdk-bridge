@@ -1,0 +1,9 @@
+name: admin
+weight: 100
+display-name: Admin
+permissions:
+- group.moderator
+- '*'
+- 'prefix.100.&c[Admin] '
+- 'prefix.200.&4[Owner] '
+- suffix.100.&r
