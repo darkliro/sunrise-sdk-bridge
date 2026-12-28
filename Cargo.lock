@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "sunrise-sdk-bridge"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "sunrise-chunky",
  "sunrise-claims",
