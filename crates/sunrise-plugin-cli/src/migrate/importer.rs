@@ -22,6 +22,9 @@ pub struct ImporterContext<'a> {
     #[allow(dead_code)]
     pub scan: &'a ScanReport,
     pub db_url_env: Option<&'a str>,
+    pub economy_provider: Option<&'a str>,
+    pub currency_scale: Option<i64>,
+    pub resolve_legacy_userdata: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

@@ -1,0 +1,21 @@
+schema = "essentialsx-fixture/v1"
+importer = "essentialsx"
+plugin_version = "2.20.x"
+source_mc = "26.3"
+online_mode = true
+
+[expected]
+users = 2
+homes = 2
+balances = 2
+accounts_with_balance = 2
+kit_cooldowns = 1
+warps = 3
+spawn = 1
+kits = 2
+kit_items = 4
+
+[metadata]
+currency_symbol = "$"
+currency_scale = 2
+balance_total_minor = 11795

@@ -1,0 +1,35 @@
+last-account-name: Player101
+teleport-enabled: true
+nickname: '&6Builder'
+muted: false
+jailed: false
+money: '123.45'
+homes:
+  home:
+    world: world
+    x: 10.5
+    y: 64.0
+    z: -20.25
+    yaw: 90.0
+    pitch: 0.0
+  base:
+    world: world_nether
+    x: 1.0
+    y: 70.0
+    z: 2.0
+    yaw: 0.0
+    pitch: 0.0
+kitCooldowns:
+  starter: 1900000000000
+timestamps:
+  login: 1700000000000
+  logout: 1700000100000
+ignore:
+  - Player102
+lastlocation:
+  world: world
+  x: 0.5
+  y: 65.0
+  z: 0.5
+  yaw: 180.0
+  pitch: 0.0

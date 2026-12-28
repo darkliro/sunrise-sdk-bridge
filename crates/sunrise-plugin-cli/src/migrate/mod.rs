@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod essentials;
 pub mod importer;
 pub mod ledger;
 pub mod luckperms;
@@ -11,6 +12,7 @@ use std::process::ExitCode;
 
 use serde::Serialize;
 
+use crate::migrate::essentials::EssentialsImporter;
 use crate::migrate::importer::{
     BUILT_IN_IMPORTER_IDS, ImportFailure, ImporterContext, ImporterRegistry, PlannedFile,
 };
@@ -70,6 +72,7 @@ struct ParsedArgs {
     db_url_env: Option<String>,
     economy_provider: Option<String>,
     currency_scale: Option<i64>,
+    resolve_legacy_userdata: bool,
     resume: bool,
     replace: bool,
     no_world_copy: bool,
@@ -114,6 +117,7 @@ fn parse_args(args: &[String]) -> Result<Option<ParsedArgs>, String> {
         db_url_env: None,
         economy_provider: None,
         currency_scale: None,
+        resolve_legacy_userdata: false,
         resume: false,
         replace: false,
         no_world_copy: false,
@@ -146,6 +150,7 @@ fn parse_args(args: &[String]) -> Result<Option<ParsedArgs>, String> {
                 saw_dry_run = true;
             }
             "--accept-unmapped-plugins" => parsed.accept_unmapped_plugins = true,
+            "--resolve-legacy-userdata" => parsed.resolve_legacy_userdata = true,
             "--resume" => parsed.resume = true,
             "--replace" => parsed.replace = true,
             "--no-world-copy" => parsed.no_world_copy = true,
@@ -290,6 +295,9 @@ fn importer_registry() -> ImporterRegistry {
     let mut registry = ImporterRegistry::new();
     registry
         .register(Box::new(LuckPermsImporter))
+        .expect("built-in importer ids are unique");
+    registry
+        .register(Box::new(EssentialsImporter))
         .expect("built-in importer ids are unique");
     registry
 }
@@ -677,6 +685,9 @@ fn build_plan(parsed: &ParsedArgs, report: &ScanReport, registry: &ImporterRegis
                 stage_root: Path::new(""),
                 scan: report,
                 db_url_env: parsed.db_url_env.as_deref(),
+                economy_provider: parsed.economy_provider.as_deref(),
+                currency_scale: parsed.currency_scale,
+                resolve_legacy_userdata: parsed.resolve_legacy_userdata,
             };
             match importer.analyze(&ctx) {
                 Ok(analysis) => {
@@ -1063,6 +1074,9 @@ fn stage_migration(
             stage_root: &stage_dir,
             scan: report,
             db_url_env: parsed.db_url_env.as_deref(),
+            economy_provider: parsed.economy_provider.as_deref(),
+            currency_scale: parsed.currency_scale,
+            resolve_legacy_userdata: parsed.resolve_legacy_userdata,
         };
         let stage_report = importer.stage(&ctx).map_err(|failure| {
             ApplyError::new(failure_exit_code(&failure), &failure.code, failure.message)
@@ -2197,6 +2211,9 @@ COMMON OPTIONS:\n\
     --stage <dir>                 stage the target tree at <dir> without promoting\n\
     --accept-unmapped-plugins     record unmapped jars with port-slice guidance instead of blocking\n\
     --acknowledge <key>           explicitly acknowledge a blocker key (recorded in the ledger)\n\
+    --economy-provider <name>     choose the authoritative economy source when ambiguous\n\
+    --currency-scale <n>          explicit decimal scale for EssentialsX balances\n\
+    --resolve-legacy-userdata     resolve legacy EssentialsX name-keyed userdata via usercache.json\n\
     --no-world-copy               skip world copy (plugin data only)\n\
     --replace                     allow promoting over a non-empty target after taking a backup\n\
     --report <file>               write the JSON report/diff outside the source directory\n\

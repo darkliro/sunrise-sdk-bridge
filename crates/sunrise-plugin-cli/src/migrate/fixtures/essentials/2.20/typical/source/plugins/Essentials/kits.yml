@@ -1,0 +1,24 @@
+kits:
+  starter:
+    delay: 300
+    items:
+      - STONE:16
+      - DIAMOND_SWORD
+      - ==: org.bukkit.inventory.ItemStack
+        type: BREAD
+        amount: 4
+  donor:
+    delay: 0
+    items:
+      - ==: org.bukkit.inventory.ItemStack
+        type: DIAMOND_SWORD
+        damage: 0
+        meta:
+          ==: org.bukkit.inventory.meta.ItemMeta
+          display-name: '&bDonor Blade'
+          lore:
+            - '&7A blade'
+          enchants:
+            DAMAGE_ALL: 5
+            UNBREAKING: 2
+          unbreakable: true

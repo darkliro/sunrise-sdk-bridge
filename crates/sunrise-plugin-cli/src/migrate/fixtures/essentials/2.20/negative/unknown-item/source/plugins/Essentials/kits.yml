@@ -1,0 +1,7 @@
+kits:
+  broken:
+    delay: 0
+    items:
+      - ==: org.bukkit.inventory.ItemStack
+        type: STONE
+        custom-provider: forbidden
