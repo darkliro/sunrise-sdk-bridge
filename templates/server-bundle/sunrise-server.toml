@@ -1,0 +1,44 @@
+schema = 1
+
+[server]
+version = "v0.9.0"
+channel = "pinned"
+commit = "608da278572b173ce8ad16035da8e1691347cd08"
+minecraft = "26.3"
+target = "x86_64-unknown-linux-gnu"
+profile = "server"
+game_files = "owner-supplied"
+
+[bridge]
+version = "0.9.1"
+sdk = "8.2.0"
+source = "release"
+commit = ""
+sha256 = "9063597b7b9c19582f4d2bbc321062c6ef896b8128df78af523c2014dc0327ad"
+enabled = true
+
+[[plugins]]
+id = "sunrise-perms"
+version = "0.1.0"
+source = "catalog"
+sha256 = "cd402cb80e21d71713092753976ffc862571e921ef3740609c9607a82a0094d5"
+commit = ""
+enabled = true
+
+[panel]
+include = true
+version = "0.1.0"
+profile = "web+pwa"
+bind = "127.0.0.1:8130"
+tls = "tailscale"
+allow_public = false
+
+[security]
+require_signatures = true
+require_sha256 = true
+allow_wasm = false
+provenance = "github-oidc"
+sbom = true
+# Replace with trusted ed25519 release signer key IDs.
+signers = ["ed25519:REPLACE_WITH_TRUSTED_RELEASE_SIGNER"]
+offline = false

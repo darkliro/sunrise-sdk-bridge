@@ -1,0 +1,10 @@
+.git
+.github
+**/target
+bundle
+dist
+**/*.wasm
+**/mod.wasm
+**/server.properties
+**/secrets
+**/secrets.*

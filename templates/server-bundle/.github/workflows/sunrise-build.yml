@@ -1,0 +1,179 @@
+name: sunrise-native-build
+
+on:
+  workflow_call:
+    inputs:
+      manifest:
+        description: Path to the sunrise-server.toml bundle manifest
+        required: false
+        default: sunrise-server.toml
+        type: string
+      target:
+        description: Native Rust target triple
+        required: false
+        default: x86_64-unknown-linux-gnu
+        type: string
+      cli-url:
+        description: Pinned sunrise-plugin release archive URL
+        required: false
+        default: https://github.com/darkliro/sunrise-sdk-bridge/releases/download/v0.9.1/sunrise-plugin-v0.9.1-x86_64-unknown-linux-gnu.tar.gz
+        type: string
+      cli-sha256:
+        description: SHA-256 of the sunrise-plugin release archive
+        required: false
+        default: d55ad37925fed61dee9871a32c9600c2aa24a5f9ded96fc97a508c5effb79347
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sunrise-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SUNRISE_MANIFEST: ${{ inputs.manifest }}
+  SUNRISE_TARGET: ${{ inputs.target }}
+  SUNRISE_CLI_URL: ${{ inputs.cli-url }}
+  SUNRISE_CLI_SHA256: ${{ inputs.cli-sha256 }}
+  RUSTUP_TOOLCHAIN: "1.88.0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    name: Validate manifest
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned sunrise-plugin CLI (SHA-256 checked)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/sunrise-plugin.tar.gz" "${SUNRISE_CLI_URL}"
+          echo "${SUNRISE_CLI_SHA256}  ${RUNNER_TEMP}/sunrise-plugin.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/sunrise-plugin.tar.gz" -C /usr/local/bin sunrise-plugin
+          chmod +x /usr/local/bin/sunrise-plugin
+          sunrise-plugin --version
+      - name: Validate strict manifest and zero-WASM policy
+        run: sunrise-plugin server-build "${SUNRISE_MANIFEST}" --validate-only > validate.json
+      - name: Emit deterministic build plan
+        run: sunrise-plugin server-build "${SUNRISE_MANIFEST}" --plan --relock > build-plan.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sunrise-build-plan
+          path: |
+            validate.json
+            build-plan.json
+          if-no-files-found: error
+
+  build:
+    name: Build native bundle (${{ inputs.target }})
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.88.0"
+          targets: ${{ inputs.target }}
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            bundle/target
+          key: sunrise-${{ inputs.target }}-${{ hashFiles(inputs.manifest, 'sunrise-server.lock', 'bundle/Cargo.lock') }}-${{ env.RUSTUP_TOOLCHAIN }}
+          restore-keys: |
+            sunrise-${{ inputs.target }}-
+      - name: Install pinned sunrise-plugin CLI (SHA-256 checked)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/sunrise-plugin.tar.gz" "${SUNRISE_CLI_URL}"
+          echo "${SUNRISE_CLI_SHA256}  ${RUNNER_TEMP}/sunrise-plugin.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/sunrise-plugin.tar.gz" -C /usr/local/bin sunrise-plugin
+          chmod +x /usr/local/bin/sunrise-plugin
+      - name: Validate manifest and emit native project
+        run: |
+          set -euo pipefail
+          sunrise-plugin server-build "${SUNRISE_MANIFEST}" --validate-only > validate.json
+          sunrise-plugin server-build "${SUNRISE_MANIFEST}" --emit-project bundle --no-compile > emit.json
+      - name: Build native server bundle (zero WASM)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo generate-lockfile --manifest-path bundle/Cargo.toml
+          cargo build --release --locked --manifest-path bundle/Cargo.toml \
+            --target "${SUNRISE_TARGET}" --bin sunrise-server
+      - name: Package checksums, signed manifest, and archive
+        shell: bash
+        env:
+          MANIFEST_PATH: ${{ inputs.manifest }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist/bin
+          cp "bundle/target/${SUNRISE_TARGET}/release/sunrise-server" dist/bin/sunrise-server
+          if [[ -f "bundle/target/${SUNRISE_TARGET}/release/sunrise-panel" ]]; then
+            cp "bundle/target/${SUNRISE_TARGET}/release/sunrise-panel" dist/bin/sunrise-panel
+          fi
+          cp bundle/manifest.sha256 dist/manifest.sha256
+          if [ -n "$(find dist bundle -type f \( -iname '*.wasm' -o -name 'mod.wasm' \) -print -quit)" ]; then
+            echo "forbidden WASM artifact detected" >&2
+            exit 5
+          fi
+          (cd dist && sha256sum bin/* manifest.sha256 > SHA256SUMS)
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          dist = pathlib.Path("dist")
+          manifest_sha = (dist / "manifest.sha256").read_text().split()[0]
+          files = {}
+          for line in (dist / "SHA256SUMS").read_text().splitlines():
+              digest, name = line.split(None, 1)
+              files[name.strip()] = digest
+          payload = {
+              "schema": 1,
+              "generator": "sunrise-plugin server-build",
+              "manifest_sha256": manifest_sha,
+              "manifest_path": os.environ["MANIFEST_PATH"],
+              "target": os.environ["SUNRISE_TARGET"],
+              "files": files,
+              "binary_sha256": files["bin/sunrise-server"],
+              "wasm_present": False,
+          }
+          (dist / "sunrise-server.manifest.json").write_text(
+              json.dumps(payload, indent=2, sort_keys=True) + "\n"
+          )
+          PY
+          archive="sunrise-server-${SUNRISE_TARGET}.tar.gz"
+          tar -czf "dist/${archive}" -C dist bin manifest.sha256 SHA256SUMS sunrise-server.manifest.json
+          (cd dist && sha256sum "${archive}" >> SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sunrise-native-${{ inputs.target }}
+          path: dist/
+          if-no-files-found: error
+
+  sign:
+    name: Attest release bundle
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sunrise-native-${{ inputs.target }}
+          path: dist
+      - name: Verify checksums before signing
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: Create GitHub build provenance attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh attestation create "dist/sunrise-server-${{ inputs.target }}.tar.gz" --repo "${GITHUB_REPOSITORY}"
