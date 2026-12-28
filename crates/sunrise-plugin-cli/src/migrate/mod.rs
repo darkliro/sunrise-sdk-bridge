@@ -4,6 +4,7 @@ pub mod essentials;
 pub mod griefprevention;
 pub mod importer;
 pub mod ledger;
+pub mod litebans;
 pub mod luckperms;
 pub mod scan;
 pub mod worldguard;
@@ -25,6 +26,7 @@ use crate::migrate::ledger::{
     FileDigest, Ledger, LedgerImporter, LedgerRun, LedgerSource, ledger_path, load_ledger,
     new_run_id, now_rfc3339, sha256_file, write_json_atomic, write_ledger,
 };
+use crate::migrate::litebans::LiteBansImporter;
 use crate::migrate::luckperms::LuckPermsImporter;
 use crate::migrate::scan::{
     Diagnostic, ScanOptions, ScanReport, collect_files, fingerprint_files, scan_source,
@@ -325,6 +327,9 @@ fn importer_registry() -> ImporterRegistry {
         .expect("built-in importer ids are unique");
     registry
         .register(Box::new(CoreProtectImporter))
+        .expect("built-in importer ids are unique");
+    registry
+        .register(Box::new(LiteBansImporter))
         .expect("built-in importer ids are unique");
     registry
 }

@@ -1,0 +1,2 @@
+expected_error = "E_STATE_INCONSISTENT"
+mutation = "UPDATE litebans_bans SET active = 1, until = 1695000000000 WHERE id = 3;"

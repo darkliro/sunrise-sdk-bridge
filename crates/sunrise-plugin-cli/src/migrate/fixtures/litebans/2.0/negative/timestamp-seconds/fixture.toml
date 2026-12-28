@@ -1,0 +1,2 @@
+expected_error = "E_TIMESTAMP_UNIT"
+mutation = "UPDATE litebans_bans SET time = 1700000000 WHERE id = 1;"

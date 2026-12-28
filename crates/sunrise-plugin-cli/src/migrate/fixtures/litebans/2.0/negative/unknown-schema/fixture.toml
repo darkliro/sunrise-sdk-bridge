@@ -1,0 +1,2 @@
+expected_error = "E_SCHEMA_UNSUPPORTED"
+mutation = "ALTER TABLE litebans_bans ADD COLUMN extra_state TEXT;"

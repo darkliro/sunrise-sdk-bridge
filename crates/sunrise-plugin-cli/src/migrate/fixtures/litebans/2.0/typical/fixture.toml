@@ -1,0 +1,19 @@
+schema = "litebans-fixture/v1"
+importer = "litebans"
+plugin_version = "2.0.10"
+source_mc = "26.3"
+online_mode = true
+
+[expected]
+bans = 4
+ipbans = 2
+mutes = 2
+warnings = 2
+kicks = 2
+history = 3
+active = 6
+temporary = 5
+permanent = 5
+
+[metadata]
+source_schema = "litebans:2:sqlite"

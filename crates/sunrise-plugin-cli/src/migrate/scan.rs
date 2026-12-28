@@ -852,18 +852,30 @@ fn detect_certified_data(
             "litebans" => {
                 let base = plugins_dir.join("LiteBans");
                 let config = base.join("config.yml");
+                let db = base.join("litebans.db");
+                if db.is_file() {
+                    detection.detected = true;
+                    detection.signature = Some("sqlite:litebans".to_owned());
+                    detection.storage = Some("sqlite".to_owned());
+                    detection.files.push("LiteBans/litebans.db".to_owned());
+                }
                 if config.is_file() {
                     detection.detected = true;
-                    detection.signature = Some("litebans-config".to_owned());
-                    detection.storage = Some("mysql-or-external".to_owned());
+                    if !db.is_file() {
+                        detection.signature = Some("litebans-config".to_owned());
+                        detection.storage = Some("mysql-or-external".to_owned());
+                    }
                     detection.files.push("LiteBans/config.yml".to_owned());
                 }
                 if let Ok(entries) = fs::read_dir(&base) {
                     for entry in entries.flatten() {
                         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
                         if name.ends_with(".mv.db") || name.ends_with(".h2.db") {
+                            detection.detected = true;
                             detection.files.push(format!("LiteBans/{name}"));
-                            detection.storage = Some("h2-local".to_owned());
+                            if !db.is_file() {
+                                detection.storage = Some("h2-local".to_owned());
+                            }
                         }
                     }
                 }

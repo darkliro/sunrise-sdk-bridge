@@ -1,0 +1,2 @@
+expected_error = "E_SENTINEL_UNKNOWN"
+mutation = "UPDATE litebans_bans SET until = -1 WHERE id = 1;"

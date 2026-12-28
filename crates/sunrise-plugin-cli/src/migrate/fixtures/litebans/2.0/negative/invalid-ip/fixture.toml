@@ -1,0 +1,2 @@
+expected_error = "E_IDENTITY_INVALID"
+mutation = "UPDATE litebans_bans SET ip = '999.999.999.999' WHERE id = 4;"

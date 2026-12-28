@@ -212,10 +212,17 @@ fn certified_data_fixture(root: &Path) {
     .unwrap();
     conn.execute_batch("INSERT INTO co_version (version) VALUES (22);")
         .unwrap();
-    write_file(
-        &root.join("plugins/LiteBans/config.yml"),
-        b"database: mysql\n",
-    );
+    let litebans_db = root.join("plugins/LiteBans/litebans.db");
+    fs::create_dir_all(litebans_db.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&litebans_db).unwrap();
+    conn.execute_batch(include_str!(
+        "../src/migrate/fixtures/litebans/2.0/typical/schema.sql"
+    ))
+    .unwrap();
+    conn.execute_batch(include_str!(
+        "../src/migrate/fixtures/litebans/2.0/typical/seed.sql"
+    ))
+    .unwrap();
 }
 
 const ALL_23: &[(&str, &str, &str)] = &[
@@ -572,13 +579,15 @@ fn plan_and_dry_run_are_semantic_and_write_nothing() {
     assert_eq!(lp["counts"]["groups"], 1);
     assert_eq!(lp["counts"]["users"], 1);
     assert_eq!(lp["counts"]["nodes"], 1);
-    assert!(
-        plan["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["code"] == "W_IMPORTER_NOT_REGISTERED")
-    );
+    let lb = importers
+        .iter()
+        .find(|item| item["importer_id"] == "litebans")
+        .unwrap();
+    assert_eq!(lb["registered"], Value::Bool(true));
+    assert_eq!(lb["status"], "planned");
+    assert_eq!(lb["schema"], "litebans:2:sqlite");
+    assert_eq!(lb["counts"]["bans"], 4);
+    assert_eq!(lb["counts"]["ipbans"], 2);
 
     let (apply_output, apply) = run_json(&[
         "migrate",

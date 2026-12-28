@@ -1,0 +1,2 @@
+expected_error = "E_IDENTITY_INVALID"
+mutation = "UPDATE litebans_kicks SET uuid = 'NotAUuid' WHERE id = 1;"

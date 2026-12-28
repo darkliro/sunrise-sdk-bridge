@@ -1,0 +1,2 @@
+expected_error = "E_IDENTITY_UNRESOLVED"
+mutation = "UPDATE litebans_kicks SET kicked_by_uuid = NULL, kicked_by_name = 'GhostStaff' WHERE id = 1;"
