@@ -1,0 +1,19 @@
+schema = "coreprotect-fixture/v1"
+importer = "coreprotect"
+plugin_version = "22.4.2"
+source_mc = "26.3"
+online_mode = true
+
+[expected]
+users = 4
+worlds = 2
+materials = 5
+blocks = 6
+containers = 3
+chat = 2
+command = 2
+sessions = 3
+rolled_back = 4
+
+[metadata]
+source_schema = "coreprotect:22:sqlite"

@@ -1,0 +1,2 @@
+expected_error = "E_UNKNOWN_TABLE"
+mutation = "CREATE TABLE co_custom (id INTEGER PRIMARY KEY, value TEXT); INSERT INTO co_custom (id, value) VALUES (1, 'data');"

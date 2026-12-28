@@ -203,9 +203,15 @@ fn certified_data_fixture(root: &Path) {
         &root.join("plugins/GriefPreventionData/ClaimData/0.yml"),
         b"id: 0\nowner: 00000000-0000-0000-0000-000000000001\nworld: world\nlesserBoundaryCorner: {x: 0, y: 0, z: 0}\ngreaterBoundaryCorner: {x: 10, y: 64, z: 10}\nclaimType: 3d\n",
     );
-    let mut sqlite = b"SQLite format 3\0".to_vec();
-    sqlite.extend_from_slice(&[0u8; 100]);
-    write_file(&root.join("plugins/CoreProtect/database.db"), &sqlite);
+    let coreprotect_db = root.join("plugins/CoreProtect/database.db");
+    fs::create_dir_all(coreprotect_db.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&coreprotect_db).unwrap();
+    conn.execute_batch(include_str!(
+        "../src/migrate/fixtures/coreprotect/22.4/typical/schema.sql"
+    ))
+    .unwrap();
+    conn.execute_batch("INSERT INTO co_version (version) VALUES (22);")
+        .unwrap();
     write_file(
         &root.join("plugins/LiteBans/config.yml"),
         b"database: mysql\n",

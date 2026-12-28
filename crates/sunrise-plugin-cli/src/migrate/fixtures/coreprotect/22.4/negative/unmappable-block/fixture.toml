@@ -1,0 +1,2 @@
+expected_error = "E_BLOCK_STATE_UNMAPPED"
+mutation = "INSERT INTO co_block (row, time, user, wid, x, y, z, type, data, meta, blockdata, action, rolled_back) VALUES (7, 1700000010, 1, 1, 5, 64, 5, 5, 0, NULL, NULL, 0, 0);"

@@ -1,0 +1,2 @@
+expected_error = "E_NBT_MALFORMED"
+mutation = "UPDATE co_block SET blockdata = X'010203' WHERE row = 3;"

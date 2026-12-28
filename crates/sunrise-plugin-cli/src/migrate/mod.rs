@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod coreprotect;
 pub mod essentials;
 pub mod griefprevention;
 pub mod importer;
@@ -14,6 +15,7 @@ use std::process::ExitCode;
 
 use serde::Serialize;
 
+use crate::migrate::coreprotect::CoreProtectImporter;
 use crate::migrate::essentials::EssentialsImporter;
 use crate::migrate::griefprevention::GriefPreventionImporter;
 use crate::migrate::importer::{
@@ -76,6 +78,7 @@ struct ParsedArgs {
     db_url_env: Option<String>,
     economy_provider: Option<String>,
     currency_scale: Option<i64>,
+    since_days: Option<i64>,
     resolve_legacy_userdata: bool,
     resume: bool,
     replace: bool,
@@ -121,6 +124,7 @@ fn parse_args(args: &[String]) -> Result<Option<ParsedArgs>, String> {
         db_url_env: None,
         economy_provider: None,
         currency_scale: None,
+        since_days: None,
         resolve_legacy_userdata: false,
         resume: false,
         replace: false,
@@ -175,6 +179,16 @@ fn parse_args(args: &[String]) -> Result<Option<ParsedArgs>, String> {
                     raw.parse::<i64>()
                         .map_err(|err| format!("invalid --currency-scale '{raw}': {err}"))?,
                 );
+            }
+            "--since" => {
+                let raw = take_value("--since")?;
+                let days = raw
+                    .parse::<i64>()
+                    .map_err(|err| format!("invalid --since '{raw}': {err}"))?;
+                if days < 0 {
+                    return Err(format!("invalid --since '{raw}': must be non-negative"));
+                }
+                parsed.since_days = Some(days);
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}'"));
@@ -308,6 +322,9 @@ fn importer_registry() -> ImporterRegistry {
         .expect("built-in importer ids are unique");
     registry
         .register(Box::new(GriefPreventionImporter))
+        .expect("built-in importer ids are unique");
+    registry
+        .register(Box::new(CoreProtectImporter))
         .expect("built-in importer ids are unique");
     registry
 }
@@ -699,6 +716,7 @@ fn build_plan(parsed: &ParsedArgs, report: &ScanReport, registry: &ImporterRegis
                 db_url_env: parsed.db_url_env.as_deref(),
                 economy_provider: parsed.economy_provider.as_deref(),
                 currency_scale: parsed.currency_scale,
+                since_days: parsed.since_days,
                 resolve_legacy_userdata: parsed.resolve_legacy_userdata,
                 flag_map: parsed.flag_map.as_deref(),
             };
@@ -1092,6 +1110,7 @@ fn stage_migration(
             db_url_env: parsed.db_url_env.as_deref(),
             economy_provider: parsed.economy_provider.as_deref(),
             currency_scale: parsed.currency_scale,
+            since_days: parsed.since_days,
             resolve_legacy_userdata: parsed.resolve_legacy_userdata,
             flag_map: parsed.flag_map.as_deref(),
         };
@@ -2231,6 +2250,7 @@ COMMON OPTIONS:\n\
     --acknowledge <key>           explicitly acknowledge a blocker key (recorded in the ledger)\n\
     --economy-provider <name>     choose the authoritative economy source when ambiguous\n\
     --currency-scale <n>          explicit decimal scale for EssentialsX balances\n\
+    --since <days>                only import CoreProtect history from the last <days> days\n\
     --resolve-legacy-userdata     resolve legacy EssentialsX name-keyed userdata via usercache.json\n\
     --no-world-copy               skip world copy (plugin data only)\n\
     --replace                     allow promoting over a non-empty target after taking a backup\n\

@@ -1,0 +1,2 @@
+expected_error = "E_ACTION_UNKNOWN"
+mutation = "UPDATE co_block SET action = 9 WHERE row = 1;"

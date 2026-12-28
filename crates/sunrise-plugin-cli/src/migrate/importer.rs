@@ -24,6 +24,7 @@ pub struct ImporterContext<'a> {
     pub db_url_env: Option<&'a str>,
     pub economy_provider: Option<&'a str>,
     pub currency_scale: Option<i64>,
+    pub since_days: Option<i64>,
     pub resolve_legacy_userdata: bool,
     pub flag_map: Option<&'a Path>,
 }

@@ -1,0 +1,2 @@
+expected_error = "E_SCHEMA_UNSUPPORTED"
+mutation = "ALTER TABLE co_block ADD COLUMN extra_state TEXT;"

@@ -1,0 +1,2 @@
+expected_error = "E_WORLD_UNRESOLVED"
+mutation = "UPDATE co_world SET world = 'ghost_world' WHERE id = 1;"
