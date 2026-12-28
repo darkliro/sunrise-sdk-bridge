@@ -1,0 +1,6 @@
+id: 1004
+owner: Admin
+world: world_nether
+lesserBoundaryCorner: {x: -100, y: 0, z: -100}
+greaterBoundaryCorner: {x: 100, y: 128, z: 100}
+claimType: 2d

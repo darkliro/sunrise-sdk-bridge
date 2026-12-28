@@ -1,0 +1,6 @@
+id: 1003
+owner: 00000000-0000-0000-0000-000000000502
+world: world
+lesserBoundaryCorner: {x: 50, y: 60, z: 50}
+greaterBoundaryCorner: {x: 60, y: 70, z: 60}
+claimType: 3d

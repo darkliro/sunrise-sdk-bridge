@@ -201,7 +201,7 @@ fn certified_data_fixture(root: &Path) {
     );
     write_file(
         &root.join("plugins/GriefPreventionData/ClaimData/0.yml"),
-        b"claims: {}\n",
+        b"id: 0\nowner: 00000000-0000-0000-0000-000000000001\nworld: world\nlesserBoundaryCorner: {x: 0, y: 0, z: 0}\ngreaterBoundaryCorner: {x: 10, y: 64, z: 10}\nclaimType: 3d\n",
     );
     let mut sqlite = b"SQLite format 3\0".to_vec();
     sqlite.extend_from_slice(&[0u8; 100]);

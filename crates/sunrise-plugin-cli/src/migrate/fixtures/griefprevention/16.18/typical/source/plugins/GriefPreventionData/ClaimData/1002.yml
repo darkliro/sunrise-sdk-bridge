@@ -1,0 +1,9 @@
+id: 1002
+owner: 00000000-0000-0000-0000-000000000501
+world: world
+lesserBoundaryCorner: {x: 10, y: 60, z: 10}
+greaterBoundaryCorner: {x: 20, y: 70, z: 20}
+claimType: 3d
+parent: 1001
+AccessTrust:
+  - Player502

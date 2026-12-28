@@ -1,0 +1,7 @@
+id: 1005
+owner: Player502
+world: world
+lesserBoundaryCorner: {x: 200, y: 64, z: 300}
+greaterBoundaryCorner: {x: 150, y: 64, z: 250}
+claimType: 2d
+spawn: {x: 175, y: 70, z: 275, yaw: 90.0, pitch: 0.0}

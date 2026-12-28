@@ -1,0 +1,19 @@
+id: 1001
+owner: 00000000-0000-0000-0000-000000000501
+world: world
+lesserBoundaryCorner: {x: 0, y: 60, z: 0}
+greaterBoundaryCorner: {x: 100, y: 80, z: 100}
+claimType: 3d
+resizable: true
+subclaims: [1003]
+AccessTrust:
+  - public
+  - Player502
+ContainerTrust:
+  - 00000000-0000-0000-0000-000000000503
+BuildTrust:
+  - 00000000-0000-0000-0000-000000000504
+PermissionTrust:
+  - Player505
+Managers:
+  - Player506

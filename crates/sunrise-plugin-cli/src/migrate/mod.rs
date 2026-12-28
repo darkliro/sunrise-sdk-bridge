@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod essentials;
+pub mod griefprevention;
 pub mod importer;
 pub mod ledger;
 pub mod luckperms;
@@ -14,6 +15,7 @@ use std::process::ExitCode;
 use serde::Serialize;
 
 use crate::migrate::essentials::EssentialsImporter;
+use crate::migrate::griefprevention::GriefPreventionImporter;
 use crate::migrate::importer::{
     BUILT_IN_IMPORTER_IDS, ImportFailure, ImporterContext, ImporterRegistry, PlannedFile,
 };
@@ -303,6 +305,9 @@ fn importer_registry() -> ImporterRegistry {
         .expect("built-in importer ids are unique");
     registry
         .register(Box::new(WorldGuardImporter))
+        .expect("built-in importer ids are unique");
+    registry
+        .register(Box::new(GriefPreventionImporter))
         .expect("built-in importer ids are unique");
     registry
 }

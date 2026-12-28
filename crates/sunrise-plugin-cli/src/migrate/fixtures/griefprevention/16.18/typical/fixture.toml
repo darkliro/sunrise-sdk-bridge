@@ -1,0 +1,20 @@
+schema = "griefprevention-fixture/v1"
+importer = "griefprevention"
+plugin_version = "16.18.x"
+source_mc = "26.3"
+online_mode = true
+
+[expected]
+worlds = 2
+claims = 5
+admin_claims = 1
+subdivision_claims = 2
+trust_grants = 7
+public_grants = 1
+players = 2
+accrued_claim_blocks = 1500
+bonus_claim_blocks = 50
+acknowledgements = 0
+
+[metadata]
+source_schema = "griefprevention:16.x:claimdata-yml+playerdata+config"
