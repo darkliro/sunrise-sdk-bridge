@@ -393,7 +393,9 @@ impl BridgeEscrowHost {
         self.next_id = 0;
         let mut valid_end = 0usize;
         for raw_line in bytes.split_inclusive(|&byte| byte == b'\n') {
-            let line_bytes = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+            let Some(line_bytes) = raw_line.strip_suffix(b"\n") else {
+                break;
+            };
             if String::from_utf8_lossy(line_bytes).is_empty() {
                 valid_end += raw_line.len();
                 continue;
@@ -788,5 +790,33 @@ mod tests {
         assert_eq!(reloaded.recovered_entries(), 2);
         assert_eq!(reloaded.escrow_state(first), Some(EscrowState::Pending));
         assert_eq!(reloaded.escrow_state(second), Some(EscrowState::Pending));
+    }
+
+    #[test]
+    fn complete_record_without_trailing_newline_is_treated_as_torn() {
+        let dir = TempDir::new("no-newline");
+        let wal_path = dir.0.join(ESCROW_JOURNAL_FILE);
+        let mut host = BridgeEscrowHost::with_data_dir(&dir.0);
+        let first = host.begin_escrow(escrow(10)).expect("first escrow");
+        let second = host.begin_escrow(escrow(20)).expect("second escrow");
+        drop(host);
+
+        let mut bytes = std::fs::read(&wal_path).expect("read wal");
+        assert_eq!(bytes.pop(), Some(b'\n'));
+        std::fs::write(&wal_path, &bytes).expect("rewrite wal without trailing newline");
+
+        let mut recovered = BridgeEscrowHost::with_data_dir(&dir.0);
+        assert_eq!(recovered.recovered_entries(), 1);
+        assert_eq!(recovered.escrow_state(first), Some(EscrowState::Pending));
+        assert_eq!(recovered.escrow_state(second), None);
+
+        let third = recovered.begin_escrow(escrow(30)).expect("third escrow");
+        drop(recovered);
+
+        let reloaded = BridgeEscrowHost::with_data_dir(&dir.0);
+        assert_eq!(reloaded.recovered_entries(), 2);
+        assert_eq!(reloaded.escrow_state(first), Some(EscrowState::Pending));
+        assert_eq!(reloaded.escrow_state(third), Some(EscrowState::Pending));
+        assert_eq!(reloaded.escrow(third).map(|tx| tx.amount), Some(30));
     }
 }
