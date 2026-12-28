@@ -21,6 +21,7 @@ mod pack;
 mod port_slice;
 mod rust_analysis;
 mod scaffold;
+mod server_build;
 mod service_graph;
 mod sim;
 mod sim_harness;
@@ -69,6 +70,7 @@ fn run() -> Result<ExitCode, String> {
         "audit-java" => cmd_audit_java(&args[1..]),
         "bench" => cmd_bench(&args[1..]),
         "port-slice" => cmd_port_slice(&args[1..]),
+        "server-build" => server_build::run_cli(&args[1..]),
         "mcp" => {
             if args.len() > 1 {
                 return Err("mcp takes no arguments".to_owned());
@@ -848,6 +850,7 @@ USAGE:\n\
     sunrise-plugin audit-java <dir> [--markdown]\n\
     sunrise-plugin bench <plugin_dir> [--ticks N] [--events-per-tick N] [--slo-p99-ms F] [--slo-max-ms F] [--release]\n\
     sunrise-plugin port-slice <java_dir> [--out-dir <dir>] [--markdown]\n\
+    sunrise-plugin server-build <manifest> [--validate-only|--plan] [--emit-project <dir>] [--no-compile] [--release] [--relock] [--lock <path>] [--artifacts <dir>]\n\
     sunrise-plugin mcp\n\
 \n\
 COMMANDS:\n\
@@ -872,6 +875,7 @@ COMMANDS:\n\
     audit-java  Audit a Java plugin directory and print JSON results, or Markdown migration plan with --markdown\n\
     bench       Boot a plugin in a temporary bench harness and report MSPT percentiles against SLOs\n\
     port-slice  Extract atomic Java port slices, optionally writing slice files and/or Markdown\n\
+    server-build Validate a strict sunrise-server.toml manifest, emit a deterministic build plan, and generate a native server-bundle project\n\
     mcp         Run the line-delimited JSON-RPC 2.0 MCP server over stdio\n\
 \n\
 CAPABILITIES:\n\
