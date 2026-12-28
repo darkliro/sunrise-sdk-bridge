@@ -1,0 +1,37 @@
+regions:
+  spawn:
+    min: {x: -10.0, y: 0.0, z: -10.0}
+    max: {x: 10.0, y: 255.0, z: 10.0}
+    priority: 10
+    owners:
+      00000000-0000-0000-0000-000000000301: Player301
+    members:
+      - Player302
+    flags:
+      pvp: deny
+      greeting: Welcome to spawn
+      heal: 5
+      deny-spawn: [zombie, skeleton]
+  spawn_shop:
+    type: cuboid
+    min: {x: -5.0, y: 0.0, z: -5.0}
+    max: {x: 5.0, y: 100.0, z: 5.0}
+    priority: 5
+    parent: spawn
+    flags:
+      build: allow
+  arena:
+    type: poly2d
+    priority: 1
+    points:
+      - {x: 100.0, z: 100.0}
+      - {x: 140.0, z: 100.0}
+      - {x: 140.0, z: 140.0}
+      - {x: 100.0, z: 140.0}
+    flags:
+      pvp: allow
+  __global__:
+    type: global
+    flags:
+      invincible: deny
+      greeting: Global greeting

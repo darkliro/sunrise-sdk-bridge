@@ -4,6 +4,7 @@ pub mod importer;
 pub mod ledger;
 pub mod luckperms;
 pub mod scan;
+pub mod worldguard;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -24,6 +25,7 @@ use crate::migrate::luckperms::LuckPermsImporter;
 use crate::migrate::scan::{
     Diagnostic, ScanOptions, ScanReport, collect_files, fingerprint_files, scan_source,
 };
+use crate::migrate::worldguard::WorldGuardImporter;
 
 const DIFF_SCHEMA: &str = "migrate.diff/v1";
 const APPLY_SCHEMA: &str = "migrate.apply/v1";
@@ -300,6 +302,9 @@ fn importer_registry() -> ImporterRegistry {
         .register(Box::new(EssentialsImporter))
         .expect("built-in importer ids are unique");
     registry
+        .register(Box::new(WorldGuardImporter))
+        .expect("built-in importer ids are unique");
+    registry
 }
 
 fn run_plan_command(parsed: ParsedArgs) -> Result<ExitCode, String> {
@@ -537,6 +542,8 @@ struct ImporterPlanEntry {
     target_files: Vec<PlannedFile>,
     blockers: Vec<Diagnostic>,
     warnings: Vec<Diagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unsupported_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -688,6 +695,7 @@ fn build_plan(parsed: &ParsedArgs, report: &ScanReport, registry: &ImporterRegis
                 economy_provider: parsed.economy_provider.as_deref(),
                 currency_scale: parsed.currency_scale,
                 resolve_legacy_userdata: parsed.resolve_legacy_userdata,
+                flag_map: parsed.flag_map.as_deref(),
             };
             match importer.analyze(&ctx) {
                 Ok(analysis) => {
@@ -704,6 +712,7 @@ fn build_plan(parsed: &ParsedArgs, report: &ScanReport, registry: &ImporterRegis
                         target_files: analysis.target_files.clone(),
                         blockers: analysis.blockers.clone(),
                         warnings: analysis.warnings.clone(),
+                        unsupported_flags: analysis.unsupported_flags.clone(),
                     }
                 }
                 Err(failure) => {
@@ -719,6 +728,7 @@ fn build_plan(parsed: &ParsedArgs, report: &ScanReport, registry: &ImporterRegis
                         target_files: Vec::new(),
                         blockers: vec![diag],
                         warnings: Vec::new(),
+                        unsupported_flags: Vec::new(),
                     }
                 }
             }
@@ -760,6 +770,7 @@ fn build_plan(parsed: &ParsedArgs, report: &ScanReport, registry: &ImporterRegis
                 target_files: Vec::new(),
                 blockers: Vec::new(),
                 warnings: vec![warning],
+                unsupported_flags: Vec::new(),
             }
         };
         importer_entries.push(entry);
@@ -1077,6 +1088,7 @@ fn stage_migration(
             economy_provider: parsed.economy_provider.as_deref(),
             currency_scale: parsed.currency_scale,
             resolve_legacy_userdata: parsed.resolve_legacy_userdata,
+            flag_map: parsed.flag_map.as_deref(),
         };
         let stage_report = importer.stage(&ctx).map_err(|failure| {
             ApplyError::new(failure_exit_code(&failure), &failure.code, failure.message)
@@ -1092,6 +1104,7 @@ fn stage_migration(
             counts: stage_report.counts.clone(),
             outputs: stage_report.outputs.clone(),
             acknowledgements: stage_report.acknowledgements.clone(),
+            unsupported_flags: stage_report.unsupported_flags.clone(),
         });
     }
 

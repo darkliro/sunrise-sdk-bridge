@@ -1,0 +1,9 @@
+regions:
+  __global__:
+    flags:
+      fire-spread: deny
+  fortress:
+    min: {x: 0.0, y: 0.0, z: 0.0}
+    max: {x: 64.0, y: 128.0, z: 64.0}
+    owners:
+      00000000-0000-0000-0000-000000000302: Player302

@@ -87,6 +87,8 @@ pub struct LedgerImporter {
     pub outputs: Vec<FileDigest>,
     #[serde(default)]
     pub acknowledgements: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]

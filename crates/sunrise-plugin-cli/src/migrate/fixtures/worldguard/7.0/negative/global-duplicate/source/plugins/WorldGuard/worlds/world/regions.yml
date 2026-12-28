@@ -1,0 +1,9 @@
+regions:
+  __global__:
+    type: global
+    flags:
+      pvp: deny
+  other_global:
+    type: global
+    flags:
+      pvp: allow

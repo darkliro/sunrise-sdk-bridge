@@ -247,6 +247,7 @@ impl CertifiedImporter for LuckPermsImporter {
                             + ir.meta.len()) as u64,
                 schema_version: Some(TARGET_SCHEMA_VERSION.to_owned()),
             }],
+            unsupported_flags: Vec::new(),
         })
     }
 
@@ -268,6 +269,7 @@ impl CertifiedImporter for LuckPermsImporter {
                 size,
             }],
             acknowledgements: Vec::new(),
+            unsupported_flags: Vec::new(),
         })
     }
 }

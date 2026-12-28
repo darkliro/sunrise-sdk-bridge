@@ -225,6 +225,7 @@ impl CertifiedImporter for EssentialsImporter {
                 estimated_bytes: ir.paper_bytes(),
                 schema_version: Some(TARGET_SCHEMA_VERSION.to_owned()),
             }],
+            unsupported_flags: Vec::new(),
         })
     }
 
@@ -246,6 +247,7 @@ impl CertifiedImporter for EssentialsImporter {
                 size,
             }],
             acknowledgements: ir.acknowledgements,
+            unsupported_flags: Vec::new(),
         })
     }
 }

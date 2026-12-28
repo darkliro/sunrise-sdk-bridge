@@ -25,6 +25,7 @@ pub struct ImporterContext<'a> {
     pub economy_provider: Option<&'a str>,
     pub currency_scale: Option<i64>,
     pub resolve_legacy_userdata: bool,
+    pub flag_map: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -50,6 +51,8 @@ pub struct ImporterAnalysis {
     pub warnings: Vec<Diagnostic>,
     #[serde(default)]
     pub target_files: Vec<PlannedFile>,
+    #[serde(default)]
+    pub unsupported_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -65,6 +68,8 @@ pub struct ImporterStageReport {
     pub outputs: Vec<FileDigest>,
     #[serde(default)]
     pub acknowledgements: Vec<String>,
+    #[serde(default)]
+    pub unsupported_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -161,6 +166,7 @@ mod tests {
                     estimated_bytes: 128,
                     schema_version: Some("1".to_owned()),
                 }],
+                unsupported_flags: Vec::new(),
             })
         }
 
@@ -177,6 +183,7 @@ mod tests {
                     size: 128,
                 }],
                 acknowledgements: Vec::new(),
+                unsupported_flags: Vec::new(),
             })
         }
     }

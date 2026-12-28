@@ -1,0 +1,6 @@
+regions:
+  spawn:
+    min: {x: 0.0, y: 0.0, z: 0.0}
+    max: {x: 5.0, y: 5.0, z: 5.0}
+    members:
+      - GhostPlayer

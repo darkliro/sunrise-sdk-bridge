@@ -1,0 +1,21 @@
+schema = "worldguard-fixture/v1"
+importer = "worldguard"
+plugin_version = "7.0.x"
+source_mc = "26.3"
+online_mode = true
+
+[expected]
+worlds = 2
+regions = 6
+cuboid_regions = 3
+poly2d_regions = 1
+global_regions = 2
+owners = 2
+members = 1
+flags = 9
+parent_links = 1
+unsupported_flags = 0
+acknowledgements = 0
+
+[metadata]
+source_schema = "worldguard:7.x:worlds-regions-yml+config"
