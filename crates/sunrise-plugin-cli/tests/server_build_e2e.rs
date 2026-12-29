@@ -274,7 +274,13 @@ fn emit_project_is_deterministic_and_verifies_manifest_hash() {
     ]);
     assert!(output_b.status.success());
 
-    for rel in ["Cargo.toml", "src/main.rs", "manifest.sha256"] {
+    for rel in [
+        "Cargo.toml",
+        "src/main.rs",
+        "manifest.sha256",
+        "server.toml",
+        "sunrise-mods.txt",
+    ] {
         let bytes_a = fs::read(project_a.join(rel)).expect("file a");
         let bytes_b = fs::read(project_b.join(rel)).expect("file b");
         assert_eq!(bytes_a, bytes_b, "emitted {rel} differs between runs");
@@ -282,6 +288,22 @@ fn emit_project_is_deterministic_and_verifies_manifest_hash() {
     let main_rs = fs::read_to_string(project_a.join("src/main.rs")).expect("main.rs");
     assert!(main_rs.contains("sunrise-perms"));
     assert!(!main_rs.contains("sunrise-essentials"));
+    let server_toml = fs::read_to_string(project_a.join("server.toml")).expect("server.toml");
+    for section in ["[server]", "[world]", "[properties]", "[engine]"] {
+        assert!(
+            server_toml.contains(section),
+            "missing {section}: {server_toml}"
+        );
+    }
+    assert!(project_a.join("sunrise-mods").is_dir());
+    let mods = fs::read_to_string(project_a.join("sunrise-mods.txt")).expect("mods txt");
+    assert!(mods.contains("mod.sunrise-perms:true"));
+    assert!(!mods.contains("sunrise-essentials"));
+    let files = json_a["emitted"]["files"]
+        .as_array()
+        .expect("emitted files");
+    assert!(files.iter().any(|file| file == "server.toml"));
+    assert!(files.iter().any(|file| file == "sunrise-mods/"));
     let manifest_sha = fs::read_to_string(project_a.join("manifest.sha256")).expect("sha");
     let digest = manifest_sha.split_whitespace().next().expect("digest");
     assert_eq!(Some(digest), json_a["manifest_sha256"].as_str());

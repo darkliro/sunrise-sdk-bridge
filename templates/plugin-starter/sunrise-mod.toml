@@ -9,4 +9,4 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-sunrise = "72f9a5b6c515ff687ef9df646bb2b897d59b4f8c"
+sunrise = "2e72a24a7af396ec5b283b727dcf5942c5398c6c"

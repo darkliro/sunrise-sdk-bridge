@@ -36,8 +36,8 @@ pub use player::{
     on_player_teleported, on_server_chat,
 };
 pub use server::{
-    on_permissions_changed, on_server_started, on_server_stopped, on_server_stopping,
-    on_server_tick, on_server_tick_phase,
+    on_console_line, on_permissions_changed, on_server_started, on_server_stopped,
+    on_server_stopping, on_server_tick, on_server_tick_phase,
 };
 pub use world::{
     on_chunk_load, on_chunk_unload, on_level_load, on_level_save, on_level_unload,

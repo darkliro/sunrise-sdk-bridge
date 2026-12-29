@@ -292,8 +292,6 @@ rust-version = "1.88"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[workspace]
-
 [dependencies]
 sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.2.0" }
 "#;

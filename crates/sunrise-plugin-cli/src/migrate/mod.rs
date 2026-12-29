@@ -521,7 +521,7 @@ pub fn server_build_manifest(plugin_ids: &[String]) -> String {
     out.push_str("schema = 1\n\n[server]\n");
     out.push_str("version = \"v0.9.0\"\n");
     out.push_str("channel = \"pinned\"\n");
-    out.push_str("commit = \"608da278572b173ce8ad16035da8e1691347cd08\"\n");
+    out.push_str("commit = \"2e72a24a7af396ec5b283b727dcf5942c5398c6c\"\n");
     out.push_str("minecraft = \"26.3\"\n");
     out.push_str("target = \"x86_64-unknown-linux-gnu\"\n");
     out.push_str("profile = \"server\"\n");

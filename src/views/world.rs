@@ -636,7 +636,7 @@ pub(crate) fn with_container_at(
             if let Some(stack) = write {
                 let resource = ItemResource::of(stack);
                 let rest = backend
-                    .container_insert(at, slot, &resource, stack.count(), tx)
+                    .container_insert(at, slot, &resource, stack.count(), None, tx)
                     .map_err(|error| stack_write_error("container insert", error))?;
                 if rest.is_some() {
                     return Err(SdkError::PluginError(format!(

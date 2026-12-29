@@ -483,6 +483,7 @@ fn cargo_checks(content: Option<&str>) -> (LauncherCheck, LauncherCheck, Launche
 
 fn sdk_pin_diagnostics(root: &toml::Value, text: &str) -> Vec<StructuredDiagnostic> {
     let mut diagnostics = Vec::new();
+    collect_forbidden_section_diagnostics(root, text, &mut diagnostics);
     collect_dependency_path_diagnostics(root, text, &mut diagnostics);
 
     let Some(table) = root.as_table() else {
@@ -551,6 +552,27 @@ fn sdk_pin_diagnostics(root: &toml::Value, text: &str) -> Vec<StructuredDiagnost
         ));
     }
     diagnostics
+}
+
+fn collect_forbidden_section_diagnostics(
+    root: &toml::Value,
+    text: &str,
+    diagnostics: &mut Vec<StructuredDiagnostic>,
+) {
+    let Some(tables) = root.as_table() else {
+        return;
+    };
+    for section in ["patch", "replace", "workspace"] {
+        if tables.contains_key(section) {
+            diagnostics.push(make_diag(
+                "E_LAUNCHER_FORBIDDEN_SECTION",
+                CARGO_TOML_FILE,
+                toml_section_line(text, section),
+                format!("Cargo.toml must not declare a [{section}] section"),
+                "Remove [patch], [replace] and [workspace] from a native mod crate; the build supplies its own workspace and patches.",
+            ));
+        }
+    }
 }
 
 fn collect_dependency_path_diagnostics(
@@ -1279,8 +1301,6 @@ rust-version = "1.88"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[workspace]
-
 [dependencies]
 sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.2.0" }
 "#;
@@ -1566,7 +1586,7 @@ pub fn on_enable() {}
             .find(|diagnostic| diagnostic.code.as_deref() == Some("E_LAUNCHER_DEPENDENCY_PATH"))
             .expect("path diagnostic");
         assert_eq!(path_diag.file.as_deref(), Some("Cargo.toml"));
-        assert_eq!(path_diag.line, Some(14));
+        assert_eq!(path_diag.line, Some(12));
 
         let mut files = valid_archive();
         replace(
@@ -1582,7 +1602,7 @@ pub fn on_enable() {}
             sdk.diagnostics[0].code.as_deref(),
             Some("E_LAUNCHER_SDK_PIN")
         );
-        assert_eq!(sdk.diagnostics[0].line, Some(13));
+        assert_eq!(sdk.diagnostics[0].line, Some(11));
     }
 
     #[test]
@@ -1619,6 +1639,26 @@ pub fn on_enable() {}
         let report = validate_archive(&files);
         assert!(!report.ok());
         assert!(!check(&report, "cargo_lock").passed);
+    }
+
+    #[test]
+    fn archive_rejects_patch_replace_and_workspace_sections() {
+        for section in ["[workspace]", "[patch.crates-io]", "[replace]"] {
+            let mut files = valid_archive();
+            let cargo = format!("{VALID_CARGO}\n{section}\n");
+            replace(&mut files, "Cargo.toml", &cargo);
+            let report = validate_archive(&files);
+            assert!(!report.ok(), "section {section} must be rejected");
+            let sdk = check(&report, "sdk_pin");
+            assert!(
+                sdk.diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code.as_deref()
+                        == Some("E_LAUNCHER_FORBIDDEN_SECTION")),
+                "missing forbidden-section diagnostic for {section}: {:?}",
+                sdk.diagnostics
+            );
+        }
     }
 
     #[test]

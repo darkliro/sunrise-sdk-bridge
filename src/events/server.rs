@@ -11,12 +11,23 @@ use sunrise_plugin_sdk::server::TickPhase;
 use crate::host::cleanup_plugin_aux;
 use crate::runtime::{ActiveBridgeContext, PluginManagerGuard};
 
+pub(crate) const CONSOLE_LINE_HISTORY: usize = 1024;
+
 pub fn on_server_tick(ctx: &mut ActiveBridgeContext<'_>, event: &mut mod_api::ServerTickEvent<'_>) {
-    let tick_end = matches!(&event.phase, mod_api::ServerTickPhase::ServerTickEnd { .. });
-    on_server_tick_phase(ctx, tick_end);
+    let (tick_end, world_running) = match &event.phase {
+        mod_api::ServerTickPhase::ServerTickStart { world_running } => (false, *world_running),
+        mod_api::ServerTickPhase::ServerTickEnd { world_running } => (true, *world_running),
+        _ => (false, true),
+    };
+    on_server_tick_phase(ctx, tick_end, world_running);
 }
 
-pub fn on_server_tick_phase(ctx: &mut ActiveBridgeContext<'_>, tick_end: bool) {
+pub fn on_server_tick_phase(
+    ctx: &mut ActiveBridgeContext<'_>,
+    tick_end: bool,
+    world_running: bool,
+) {
+    ctx.state.aux.world_running = world_running;
     if !ctx.state.booted {
         ctx.state.booted = true;
         let mut guard = PluginManagerGuard::take(ctx);
@@ -27,6 +38,9 @@ pub fn on_server_tick_phase(ctx: &mut ActiveBridgeContext<'_>, tick_end: bool) {
         if let Some(plugins) = plugins.as_mut() {
             let _ = plugins.enable_all(&mut **inner_ctx);
         }
+    }
+    if !world_running {
+        return;
     }
     let tick = ctx.state.aux.folia.current_tick().saturating_add(1);
     if !tick_end {
@@ -109,10 +123,8 @@ fn process_fault_governance(ctx: &mut ActiveBridgeContext<'_>) {
     }
 }
 
-pub fn on_server_started(
-    ctx: &mut ActiveBridgeContext<'_>,
-    _event: &mut mod_api::ServerStartedEvent,
-) {
+pub fn on_server_started(ctx: &mut ActiveBridgeContext<'_>, dedicated: bool) {
+    ctx.state.aux.dedicated = dedicated;
     if let Err(error) = ctx.state.aux.escrow.recover_on_startup() {
         let message = format!("escrow WAL recovery failed: {error}");
         ctx.state.aux.logger.error("sunrise-sdk-bridge", &message);
@@ -143,7 +155,26 @@ pub fn on_permissions_changed(
     }
 }
 
-pub fn on_server_stopping(ctx: &mut ActiveBridgeContext<'_>) {
+pub fn on_console_line(
+    ctx: &mut ActiveBridgeContext<'_>,
+    event: &mut mod_api::ConsoleLineEvent<'_>,
+) {
+    if ctx.state.aux.console_lines.len() >= CONSOLE_LINE_HISTORY {
+        ctx.state.aux.console_lines.pop_front();
+    }
+    let dropped = if event.dropped > 0 {
+        format!(" ({} dropped)", event.dropped)
+    } else {
+        String::new()
+    };
+    ctx.state.aux.console_lines.push_back(format!(
+        "[{}] [{}] {}{dropped}",
+        event.level, event.thread, event.message
+    ));
+}
+
+pub fn on_server_stopping(ctx: &mut ActiveBridgeContext<'_>, dedicated: bool) {
+    ctx.state.aux.dedicated = dedicated;
     disable_plugins_on_stop(ctx);
     ctx.state.aux.faults.begin_drain();
     if let Some(host) = ctx.host.as_server_mut() {
@@ -160,10 +191,8 @@ pub fn on_server_stopping(ctx: &mut ActiveBridgeContext<'_>) {
     ctx.state.aux.faults.complete_drain();
 }
 
-pub fn on_server_stopped(
-    ctx: &mut ActiveBridgeContext<'_>,
-    _event: &mut mod_api::ServerStoppedEvent,
-) {
+pub fn on_server_stopped(ctx: &mut ActiveBridgeContext<'_>, dedicated: bool) {
+    ctx.state.aux.dedicated = dedicated;
     ctx.state.aux.snapshot.server_stopped();
     ctx.state.aux.faults.stop();
     if let Some(host) = ctx.host.as_server_mut() {
@@ -199,5 +228,56 @@ pub(crate) fn disable_plugins_on_stop(ctx: &mut ActiveBridgeContext<'_>) {
                 let _ = plugins.disable_plugin(&name, &mut **inner_ctx);
             }
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mod_api::testing::FakeHost;
+
+    use super::*;
+    use crate::{BridgeMod, BridgeState};
+
+    struct TestHost;
+
+    impl mod_api::Host for TestHost {}
+    impl mod_api::ServerHost for TestHost {}
+    mod_api::impl_host_areas!(TestHost);
+    mod_api::impl_server_host_areas!(TestHost);
+
+    #[test]
+    fn frozen_tick_keeps_payload_and_skips_tick_work() {
+        let mut state = BridgeState::default();
+        let mut host = TestHost;
+        let mut ctx = ActiveBridgeContext::new(&mut host, &mut state);
+
+        on_server_tick_phase(&mut ctx, false, false);
+        assert!(ctx.state.booted);
+        assert!(!ctx.state.aux.world_running);
+        assert_eq!(ctx.state.aux.folia.current_tick(), 0);
+
+        on_server_tick_phase(&mut ctx, true, true);
+        assert!(ctx.state.aux.world_running);
+        assert!(ctx.state.aux.folia.current_tick() > 0);
+    }
+
+    #[test]
+    fn lifecycle_and_console_line_payloads_are_recorded() {
+        let bridge = BridgeMod::new();
+        let handle = bridge.clone();
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new("bridge", Box::new(bridge))].into();
+        mod_api::testing::with_mods(mods, || {
+            let mut host = FakeHost::new();
+            mod_api::dispatch_server_started(&mut host, true);
+            mod_api::dispatch_console_line(&mut host, "WARN", "main", "disk almost full", 2);
+            mod_api::dispatch_server_stopping(&mut host, true);
+            mod_api::dispatch_server_stopped(&mut host, true);
+
+            let state = handle.state();
+            assert!(state.aux.dedicated);
+            assert_eq!(state.aux.console_lines.len(), 1);
+            assert!(state.aux.console_lines[0].contains("disk almost full"));
+            assert!(state.aux.console_lines[0].contains("2 dropped"));
+        });
     }
 }

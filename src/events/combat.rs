@@ -198,7 +198,7 @@ pub fn dispatch_projectile_launch(
     sdk_event.cancelled
 }
 
-// mod_api@608da278 has no native projectile_launch hook; this mirrors its historical shape.
+// mod_api@2e72a24a has no native projectile_launch hook; this mirrors its historical shape.
 pub fn on_projectile_launch(
     ctx: &mut ActiveBridgeContext<'_>,
     player: Option<u128>,

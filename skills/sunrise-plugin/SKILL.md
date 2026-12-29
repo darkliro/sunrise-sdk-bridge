@@ -121,8 +121,6 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[workspace]
-
 [dependencies]
 sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2" }
 ```
@@ -141,7 +139,7 @@ capabilities = ["registries"]
 
 [native]
 game = "26.3"
-sunrise = "72f9a5b6c515ff687ef9df646bb2b897d59b4f8c"
+sunrise = "2e72a24a7af396ec5b283b727dcf5942c5398c6c"
 ```
 
 Run `cargo generate-lockfile` after creating the crate so `Cargo.lock` pins the SDK.

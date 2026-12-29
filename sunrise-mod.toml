@@ -1,10 +1,10 @@
 id = "sunrise_sdk_bridge"
 name = "Sunrise SDK Bridge"
-version = "0.8.0"
+version = "0.9.3"
 api = "0.2"
 side = "server"
 capabilities = ["registries"]
 
 [native]
 game = "26.3"
-sunrise = "608da278572b173ce8ad16035da8e1691347cd08"
+sunrise = "2e72a24a7af396ec5b283b727dcf5942c5398c6c"

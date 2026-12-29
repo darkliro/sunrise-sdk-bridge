@@ -1,5 +1,6 @@
 //! Persistent bridge state and scoped auxiliary sub-states.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -225,6 +226,9 @@ pub(crate) struct AuxState {
     pub(crate) snapshot: BridgeWorldSnapshotHost,
     pub(crate) harvested_event_faults: Vec<FaultRecord>,
     pub(crate) dispatch_depth: usize,
+    pub(crate) dedicated: bool,
+    pub(crate) world_running: bool,
+    pub(crate) console_lines: VecDeque<String>,
 }
 
 impl AuxState {
@@ -263,6 +267,9 @@ impl AuxState {
             snapshot: BridgeWorldSnapshotHost::with_root(data_dir.join("snapshots")),
             harvested_event_faults: Vec::new(),
             dispatch_depth: 0,
+            dedicated: false,
+            world_running: true,
+            console_lines: VecDeque::new(),
         }
     }
 

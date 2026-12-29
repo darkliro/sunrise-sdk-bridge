@@ -1,10 +1,10 @@
 # Sunrise SDK Bridge
 
-A native `side = "server"` bridge mod for vanilla Sunrise built on `sunrise-mod-api`. It targets upstream `sunrise-org/sunrise` `main` (`608da278`, post-#8317 core-triad merge) and ships the `sunrise-plugin` v0.8.0 CLI and MCP server plus a portable `SKILL.md` agent toolkit for building, checking, simulating, benchmarking, verifying, installing, and packaging Sunrise SDK `v8.1.3` plugins as `.smod` artifacts.
+A native `side = "server"` bridge mod for vanilla Sunrise built on `sunrise-mod-api`. It targets upstream `sunrise-org/sunrise` `2e72a24a` and ships the `sunrise-plugin` v0.9.3 CLI and MCP server plus a portable `SKILL.md` agent toolkit for building, checking, simulating, benchmarking, verifying, installing, and packaging Sunrise SDK `v8.2.0` plugins as `.smod` artifacts.
 
 ## What's new in v0.8.0
 
-- **Upstream Sunrise `main` (`608da278`, post-#8317)** — full adaptation to the merged core-triad engine (`PlayerBodyRef`, `EntityId`/`Incarnation`, `LevelWriteError::Unsettled`/`InvalidStack`), **51/51 bridge tests passing** (33 unit + 18 integration, including 12-plugin simultaneous SMP soak at p50 0.293 ms / p99 0.393 ms MSPT), 0 clippy warnings.
+- **Upstream Sunrise `main` (`2e72a24a`)** — full adaptation to the merged core-triad engine (`PlayerBodyRef`, `EntityId`/`Incarnation`, `LevelWriteError::Unsettled`/`InvalidStack`), **51/51 bridge tests passing** (33 unit + 18 integration, including 12-plugin simultaneous SMP soak at p50 0.293 ms / p99 0.393 ms MSPT), 0 clippy warnings.
 - **Catalog installer (`sunrise-plugin install`)** — `sunrise-plugin install <name>` and `sunrise-plugin install --list` pull verified `.smod` releases from the 18-plugin [`darkliro/sunrise-plugins`](https://github.com/darkliro/sunrise-plugins) catalog (SHA-256 + `verify_smod` check).
 - **Registry v2 scaffolding** — `sunrise-plugin scaffold` now emits `page.toml` and `.github/workflows/sunrise-release.yml` (`sunrise-org/sunrise-mods/.github/workflows/release.yml@release-v1`) out of the box for [`https://playsunrise.net/mods`](https://playsunrise.net/mods) and Sunrise Launcher Discover.
 - **217/217 CLI tests passing** on `+1.88.0` (`fmt` + `clippy -D warnings` clean).
@@ -159,7 +159,7 @@ The bridge mod now wires the full server runtime surface (see [docs/SEAM-MAP.md]
 
 ### Round 2 hardening (verified)
 
-- **51/51 bridge tests pass** (`cargo test --all-targets` on `main`, pinned to `sunrise-org/sunrise` `608da278`).
+- **51/51 bridge tests pass** (`cargo test --all-targets` on `main`, pinned to `sunrise-org/sunrise` `2e72a24a`).
 - **Folia handle drain + in-place tick** — `FoliaSchedulerHandle` submissions are drained on each tick; due tick/async/retired tasks run through `take_due_tasks`/`due.run(ctx)`/`finish_due` against the live bridge state without moving the scheduler out, with in-flight cancellation tracked and the retired-entity set bounded (`MAX_RETIRED_ENTITIES = 10_000`).
 - **Non-op permissioned commands** — SDK `CommandSpec`s with permissions are exported at native permission level 0 (`mod_api::Command::new`) so the bridge permission provider decides access; the invoking player's native op level is read at dispatch time and restored afterwards. A non-op is denied unless an explicit permission override grants access.
 - **Drop-on-panic suppression** — `PlayerView` and `EntityView` `Drop` implementations skip pending inventory/menu/attribute flushes while `std::thread::panicking()`, so a panicked callback cannot commit partial state. Runtime state/plugin-manager/command guards restore or clean up on unwind.
@@ -173,6 +173,14 @@ The bridge mod now wires the full server runtime surface (see [docs/SEAM-MAP.md]
 - **Client-side SDK surface** — the bridge is server-side only (`side = "server"`); no client capability host is exposed.
 - **Partial capability details** — `AdvancementHost` criteria/custom registration, `NetworkHost` player transfer, `HologramHost` per-player visibility, and `ChunkWorldHost` engine-backed world UUID lookups (not synchronized with native levels) remain partial, as reflected by `bridge_status: "partial"` in the CLI compat matrix. Chunk-load flushing, bounded pregen ticking, and network message flushing are now driven from `ServerTickEnd`.
 
+## Native-mod contract (Sunrise `2e72a24a`)
+
+- A native code mod names the pinned SDK by path: `sunrise-mod-api = { path = ".sunrise/sdk/api/crates/sunrise-mod-api" }`. Git, version, alternate registry and other path forms are refused by the native build.
+- `#[mod_api::sunrise_mod] impl Hooks` must stay at the crate root (`src/lib.rs`): `sunrise-native-build` generates an entry module that replaces `mod_0::` with `crate::` and calls `crate::hooks`.
+- `src/lib.rs` uses `#![deny(unsafe_code)]` instead of `forbid` because the generated native entry carries `#[allow(unsafe_code)]` around upstream's `#[unsafe(no_mangle)]` exports. First-party bridge, CLI and template code still has zero `unsafe` blocks and zero `#[allow(unsafe_code)]` attributes, enforced by `crates/sunrise-plugin-cli/tests/zero_unsafe_guard.rs`.
+- Native mod `Cargo.toml` files must not declare `[patch]`, `[replace]` or `[workspace]`; `sunrise-plugin check` and the launcher reject them.
+- `sunrise-plugin server-build --emit-project` writes a `2e72a24a` server layout: sectioned `server.toml` (`[server]`, `[world]`, `[properties]`, `[engine]`), a `sunrise-mods/` directory and `sunrise-mods.txt` with `mod.<id>:true` enable lines.
+
 ## Build note
 
-Building the bridge crate itself requires a local upstream `sunrise` checkout, because its dependencies (`sunrise-mod-api` and the dev-dependencies) are configured as local path references. CI therefore validates the standalone `sunrise-plugin-cli` crate, including a launcher-readiness smoke test that scaffolds a temporary plugin and runs `doctor` + `check` on it.
+Building the bridge crate itself fetches `sunrise-mod-api` from the pinned `sunrise-org/sunrise` git revision (`2e72a24a7af396ec5b283b727dcf5942c5398c6c`); its dev-dependencies use local sibling checkouts. CI validates the standalone `sunrise-plugin-cli` crate, including a launcher-readiness smoke test that scaffolds a temporary plugin and runs `doctor` + `check` on it.

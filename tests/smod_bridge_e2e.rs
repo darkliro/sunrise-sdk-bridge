@@ -505,7 +505,7 @@ fn smod_loader_validates_perms_directory_and_prepares_source_harness() {
     assert!(cargo_toml.contains("name = \"sunrise-sdk-bridge-source-harness\""));
     assert!(cargo_toml.contains("sunrise_perms = { package = \"sunrise-perms\""));
     assert!(cargo_toml.contains("sunrise-sdk-bridge = { path = "));
-    assert!(cargo_toml.contains("sunrise-mod-api = { git = \"https://github.com/sunrise-org/sunrise\", rev = \"608da278572b173ce8ad16035da8e1691347cd08\", features = [\"testing\"] }"));
+    assert!(cargo_toml.contains("sunrise-mod-api = { git = \"https://github.com/sunrise-org/sunrise\", rev = \"2e72a24a7af396ec5b283b727dcf5942c5398c6c\", features = [\"testing\"] }"));
 
     let main_rs = std::fs::read_to_string(&plan.harness_main).expect("read harness main");
     assert!(main_rs.contains("use sunrise_perms::SunrisePermsPlugin as PluginType;"));

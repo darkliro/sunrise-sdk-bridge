@@ -4,7 +4,7 @@ Turnkey native build template for a self-hosted Sunrise Minecraft server. It com
 
 ## Files
 
-- `sunrise-server.toml` — starter bundle manifest pinned to Sunrise `v0.9.0` (`608da278572b173ce8ad16035da8e1691347cd08`), SDK `8.2.0`, bridge `0.9.1`, and the `sunrise-perms` `0.1.0` catalog plugin.
+- `sunrise-server.toml` — starter bundle manifest pinned to Sunrise `v0.9.0` (`2e72a24a7af396ec5b283b727dcf5942c5398c6c`), SDK `8.2.0`, bridge `0.9.1`, and the `sunrise-perms` `0.1.0` catalog plugin.
 - `.github/workflows/sunrise-build.yml` — reusable pinned workflow: validates the manifest, emits the native project, builds with Cargo cache keys, writes `SHA256SUMS` + `sunrise-server.manifest.json`, rejects WASM, uploads the release bundle, and creates a GitHub build-provenance attestation.
 - `Dockerfile` — multi-stage BuildKit image: `--validate-only` + `--emit-project` in the builder, non-root `sunrise` user (`10001:10001`) on a slim Debian runtime.
 - `.dockerignore` — keeps git metadata, caches, secrets, game files, and WASM out of the build context.

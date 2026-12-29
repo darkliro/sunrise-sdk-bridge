@@ -362,8 +362,6 @@ publish = false\n\
 [lib]\n\
 crate-type = [\"cdylib\", \"rlib\"]\n\
 \n\
-[workspace]\n\
-\n\
 [dependencies]\n\
 {deps_block}\n\
 \n\
@@ -1156,7 +1154,7 @@ mod tests {
         let cargo = fs::read_to_string(target.join("Cargo.toml")).unwrap_or_default();
         assert!(cargo.contains("name = \"test-plugin\""));
         assert!(cargo.contains("crate-type = [\"cdylib\", \"rlib\"]"));
-        assert!(cargo.contains("[workspace]"));
+        assert!(!cargo.contains("[workspace]"));
         assert!(cargo.contains("tag = \"v8.2.0\""));
         assert!(cargo.contains("rust-version = \"1.88\""));
         assert!(cargo.contains("license = \"MIT\""));

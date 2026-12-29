@@ -2090,9 +2090,9 @@ mod tests {
                 "outer",
                 "bridge",
                 |ctx| {
-                    crate::events::on_server_tick_phase(ctx, true);
+                    crate::events::on_server_tick_phase(ctx, true, true);
                     mod_api::dispatch_world_saved(ctx.host(), true);
-                    crate::events::on_server_tick_phase(ctx, true);
+                    crate::events::on_server_tick_phase(ctx, true, true);
                 },
                 || Box::new(|_| {}),
             );

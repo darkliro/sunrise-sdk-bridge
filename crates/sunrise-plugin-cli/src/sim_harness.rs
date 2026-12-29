@@ -459,7 +459,7 @@ fn dispatch_command(
     command_results: &mut Vec<String>,
 ) {
     let mut sink = VecMessageSink::new();
-    let mut dispatcher = std::mem::take(host.commands_mut());
+    let dispatcher = std::mem::take(host.commands_mut());
     let outcome = dispatcher.dispatch(actor, host, command, &mut sink);
     *host.commands_mut() = dispatcher;
     let (ok, result, hint) = match outcome {
@@ -1574,6 +1574,7 @@ fn main() {
                                     entity_id,
                                     entity_type: entity_key,
                                     location,
+                                    loaded_from_disk: false,
                                     cancelled: false,
                                 };
                                 match dispatch_event(&mut host, &mut event) {

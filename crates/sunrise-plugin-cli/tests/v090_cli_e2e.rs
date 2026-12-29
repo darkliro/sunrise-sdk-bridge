@@ -239,7 +239,7 @@ fn dev_plugin_fixture(root: &Path) {
     write_plugin(root, "dev_probe", "");
     fs::write(
         root.join("Cargo.toml"),
-        "[package]\nname = \"dev_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"rlib\"]\n\n[workspace]\n",
+        "[package]\nname = \"dev_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"rlib\"]\n",
     )
     .unwrap_or_default();
     fs::write(
@@ -325,7 +325,7 @@ fn conformance_plugin_fixture(root: &Path, usage: &str) {
     fs::write(
         root.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"conf_plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n\n[workspace]\n\n[dependencies]\nsunrise-plugin-sdk = {}\n",
+            "[package]\nname = \"conf_plugin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n\n[dependencies]\nsunrise-plugin-sdk = {}\n",
             sdk_spec()
         ),
     )
