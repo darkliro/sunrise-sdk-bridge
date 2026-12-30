@@ -24,6 +24,36 @@ sunrise-multiverse = { path = "../sunrise-multiverse" }
 sunrise-menus = { path = "../sunrise-menus" }
 sunrise-papi = { path = "../sunrise-papi" }
 sunrise-chunky = { path = "../sunrise-chunky" }
+sunrise-spark = { path = "../sunrise-spark" }
+sunrise-banitem = { path = "../sunrise-banitem" }
+sunrise-clearlag = { path = "../sunrise-clearlag" }
+sunrise-backups = { path = "../sunrise-backups" }
+sunrise-chat = { path = "../sunrise-chat" }
+sunrise-watchtower = { path = "../sunrise-watchtower" }
+sunrise-market = { path = "../sunrise-market" }
+sunrise-combatlog = { path = "../sunrise-combatlog" }
+sunrise-miningworlds = { path = "../sunrise-miningworlds" }
+sunrise-discord = { path = "../sunrise-plugins/sunrise-discord" }
+sunrise-clans = { path = "../sunrise-plugins/sunrise-clans" }
+sunrise-friends = { path = "../sunrise-plugins/sunrise-friends" }
+sunrise-mail = { path = "../sunrise-plugins/sunrise-mail" }
+sunrise-voting = { path = "../sunrise-plugins/sunrise-voting" }
+sunrise-skills = { path = "../sunrise-plugins/sunrise-skills" }
+sunrise-jobs = { path = "../sunrise-plugins/sunrise-jobs" }
+sunrise-crates = { path = "../sunrise-plugins/sunrise-crates" }
+sunrise-quests = { path = "../sunrise-plugins/sunrise-quests" }
+sunrise-chestshop = { path = "../sunrise-plugins/sunrise-chestshop" }
+sunrise-rtp = { path = "../sunrise-plugins/sunrise-rtp" }
+sunrise-graves = { path = "../sunrise-plugins/sunrise-graves" }
+sunrise-backpacks = { path = "../sunrise-plugins/sunrise-backpacks" }
+sunrise-sleep = { path = "../sunrise-plugins/sunrise-sleep" }
+sunrise-holograms = { path = "../sunrise-plugins/sunrise-holograms" }
+sunrise-npcs = { path = "../sunrise-plugins/sunrise-npcs" }
+sunrise-tickets = { path = "../sunrise-plugins/sunrise-tickets" }
+sunrise-webmap = { path = "../sunrise-plugins/sunrise-webmap" }
+sunrise-anticheat = { path = "../sunrise-plugins/sunrise-anticheat" }
+sunrise-customitems = { path = "../sunrise-plugins/sunrise-customitems" }
+sunrise-chunkloaders = { path = "../sunrise-plugins/sunrise-chunkloaders" }
 sunrise-mod-api = { git = "https://github.com/sunrise-org/sunrise", rev = "2e72a24a7af396ec5b283b727dcf5942c5398c6c", features = ["testing"] }
 sunrise-mod-package = { git = "https://github.com/sunrise-org/sunrise", rev = "2e72a24a7af396ec5b283b727dcf5942c5398c6c", default-features = false }
 sunrise-mod-runtime = { git = "https://github.com/sunrise-org/sunrise", rev = "2e72a24a7af396ec5b283b727dcf5942c5398c6c" }

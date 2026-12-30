@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use sunrise_plugin_sdk::admin::{BanList, BanType, OperatorList, Whitelist};
 use sunrise_plugin_sdk::command::{CommandDispatcher, CommandSpec};
+use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::event::{EventBus, FaultRecord};
 use sunrise_plugin_sdk::manager::PluginManager;
 use sunrise_plugin_sdk::ops::FaultKind;
@@ -38,6 +39,24 @@ use crate::host::profile::BridgePlayerProfileHost;
 use crate::host::provenance::BridgeActorProvenanceHost;
 use crate::host::snapshot::BridgeWorldSnapshotHost;
 use crate::scheduler::BridgeFoliaScheduler;
+
+/// Policy applied when a plugin registers a command or alias already owned by another plugin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommandConflictPolicy {
+    /// Fail plugin enablement on the first duplicate command or alias (default SDK behavior).
+    #[default]
+    Reject,
+    /// Record the duplicate as non-blocking and keep enabling the rest of the plugin.
+    SkipDuplicates,
+}
+
+/// A command or alias registration skipped under [`CommandConflictPolicy::SkipDuplicates`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandConflict {
+    pub command: String,
+    pub aliases: Vec<String>,
+    pub message: String,
+}
 
 /// Persistent bridge state shared across every native hook callback.
 pub struct BridgeState {
@@ -154,6 +173,43 @@ impl BridgeState {
         &mut self.aux.escrow
     }
 
+    pub fn set_command_conflict_policy(&mut self, policy: CommandConflictPolicy) {
+        self.aux.command_conflict_policy = policy;
+    }
+
+    pub fn command_conflict_policy(&self) -> CommandConflictPolicy {
+        self.aux.command_conflict_policy
+    }
+
+    pub fn command_conflicts(&self) -> &[CommandConflict] {
+        &self.aux.command_conflicts
+    }
+
+    pub(crate) fn resolve_command_conflict(
+        &mut self,
+        command: String,
+        aliases: Vec<String>,
+        result: SdkResult<()>,
+    ) -> SdkResult<()> {
+        let error = match result {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        let is_duplicate =
+            message.contains("command '") && message.contains("' is already owned by plugin '");
+        if self.aux.command_conflict_policy == CommandConflictPolicy::SkipDuplicates && is_duplicate
+        {
+            self.aux.command_conflicts.push(CommandConflict {
+                command,
+                aliases,
+                message,
+            });
+            return Ok(());
+        }
+        Err(error)
+    }
+
     pub(crate) fn harvest_event_faults(&mut self) {
         let current = self.event_bus.faults();
         let previous = &self.aux.harvested_event_faults;
@@ -229,6 +285,8 @@ pub(crate) struct AuxState {
     pub(crate) dedicated: bool,
     pub(crate) world_running: bool,
     pub(crate) console_lines: VecDeque<String>,
+    pub(crate) command_conflict_policy: CommandConflictPolicy,
+    pub(crate) command_conflicts: Vec<CommandConflict>,
 }
 
 impl AuxState {
@@ -270,6 +328,8 @@ impl AuxState {
             dedicated: false,
             world_running: true,
             console_lines: VecDeque::new(),
+            command_conflict_policy: CommandConflictPolicy::Reject,
+            command_conflicts: Vec::new(),
         }
     }
 

@@ -14,7 +14,7 @@ pub mod state;
 pub mod views;
 
 pub use runtime::{ActiveBridgeContext, BridgeMod};
-pub use state::BridgeState;
+pub use state::{BridgeState, CommandConflict, CommandConflictPolicy};
 
 use mod_api::{Flow, Hooks, HostSide, ServerHost};
 

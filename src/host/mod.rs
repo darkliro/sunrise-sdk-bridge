@@ -396,7 +396,11 @@ impl ServerContext for ActiveBridgeContext<'_> {
         spec: CommandSpec,
         handler: CommandHandler,
     ) -> SdkResult<()> {
-        self.state.commands.register(owner, spec, handler)
+        let command = spec.name.clone();
+        let aliases = spec.aliases.clone();
+        let result = self.state.commands.register(owner, spec, handler);
+        self.state
+            .resolve_command_conflict(command, aliases, result)
     }
 
     fn register_command_with_completer(
@@ -406,9 +410,14 @@ impl ServerContext for ActiveBridgeContext<'_> {
         handler: CommandHandler,
         completer: TabCompleter,
     ) -> SdkResult<()> {
-        self.state
+        let command = spec.name.clone();
+        let aliases = spec.aliases.clone();
+        let result = self
+            .state
             .commands
-            .register_with_completer(owner, spec, handler, completer)
+            .register_with_completer(owner, spec, handler, completer);
+        self.state
+            .resolve_command_conflict(command, aliases, result)
     }
 
     fn recipes_mut(&mut self) -> &mut RecipeRegistry {

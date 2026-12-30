@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use mod_api::prelude::{
     BlockStatesHost, Commands, EntitiesBackend, EntitiesHost, EntityIdentityBackend,
     EntityPositionBackend, EntityStanceBackend, LevelBlocksBackend, LevelBlocksBackendMut, Levels,
     LivingHost, Messages, PlayerExperienceBackend, PlayerExperienceBackendMut, PlayerFoodBackend,
     PlayerFoodBackendMut, PlayerInventoryBackend, PlayerMessagesBackendMut, PlayerModesBackend,
-    PlayerProgressBackend, PlayerProgressBackendMut, PlayerSessionBackend, PlayerWorldBackend,
-    Players, PlayersHost, ScoreboardServerHost, ServicesServerHost, WorldEditBackendMut,
+    PlayerProgressBackend, PlayerProgressBackendMut, PlayerSessionBackend, PlayerSessionBackendMut,
+    PlayerWorldBackend, Players, PlayersHost, ScoreboardServerHost, ServicesServerHost,
+    WorldEditBackendMut,
 };
 use mod_api::{
     AdvancementError, AdvancementProgress, Backend, BackendMut, BackendMutRef, BackendRef,
@@ -44,6 +46,7 @@ struct NativePlayer {
     uuid: u128,
     entity_id: u32,
     name: String,
+    profile: mod_api::testing::GameProfileFixture,
     level: LevelRef,
     permission_level: u8,
     position: [f64; 3],
@@ -54,6 +57,8 @@ pub struct NativeHost {
     levels: HostLevels,
     messages: HostMessages,
     commands: HostCommands,
+    runtime_levels: HostRuntimeLevels,
+    profiles: HostProfiles,
     online: Vec<NativePlayer>,
     acting: Option<u128>,
     blocks: BTreeMap<[i32; 3], BlockState>,
@@ -72,6 +77,8 @@ impl NativeHost {
             commands: HostCommands {
                 executed: Vec::new(),
             },
+            runtime_levels: HostRuntimeLevels,
+            profiles: HostProfiles,
             online: Vec::new(),
             acting: None,
             blocks: BTreeMap::new(),
@@ -93,6 +100,11 @@ impl NativeHost {
             uuid,
             entity_id,
             name: name.to_owned(),
+            profile: mod_api::testing::GameProfileFixture::new(
+                uuid,
+                name,
+                Vec::<(String, String, Option<String>)>::new(),
+            ),
             level: self.level,
             permission_level,
             position: [0.0, 64.0, 0.0],
@@ -222,6 +234,7 @@ mod_api::impl_backend_mut_areas!(
         player_food,
         player_messages,
         player_progress,
+        player_session,
         world_edit
     )
 );
@@ -464,14 +477,65 @@ impl PlayerModesBackend for NativeHost {
 }
 
 impl PlayerSessionBackend for NativeHost {
+    fn player_address(&self, player: PlayerRef) -> Option<&str> {
+        self.find_player_by_ref(player).map(|_| "127.0.0.1")
+    }
+
     fn player_name(&self, player: PlayerRef) -> Option<&str> {
         self.find_player_by_ref(player)
             .map(|player| player.name.as_str())
     }
 
+    fn player_profile(&self, player: PlayerRef) -> Option<mod_api::GameProfile<'_>> {
+        self.find_player_by_ref(player)
+            .map(|player| player.profile.profile())
+    }
+
     fn player_permission_level(&self, player: PlayerRef) -> Option<u8> {
         self.find_player_by_ref(player)
             .map(|player| player.permission_level)
+    }
+
+    fn player_is_singleplayer_owner(&self, _player: PlayerRef) -> bool {
+        false
+    }
+
+    fn player_text_filtering(&self, player: PlayerRef) -> Option<bool> {
+        self.find_player_by_ref(player).map(|_| false)
+    }
+
+    fn player_language(&self, player: PlayerRef) -> Option<&str> {
+        self.find_player_by_ref(player).map(|_| "en_us")
+    }
+
+    fn player_persistent_data(&self, player: PlayerRef) -> Option<&mod_api::Compound> {
+        let _ = self.find_player_by_ref(player)?;
+        None
+    }
+
+    fn player_client_brand(&self, player: PlayerRef) -> Option<&str> {
+        self.find_player_by_ref(player).map(|_| "vanilla")
+    }
+
+    fn player_connection_type(&self, player: PlayerRef) -> Option<mod_api::ConnectionType> {
+        self.find_player_by_ref(player)
+            .map(|_| mod_api::ConnectionType::Other)
+    }
+
+    fn player_announced_channels(&self, player: PlayerRef) -> Option<Arc<[String]>> {
+        self.find_player_by_ref(player);
+        Some(Arc::from(Vec::<String>::new()))
+    }
+
+    fn player_sees(
+        &self,
+        viewer: PlayerRef,
+        target: PlayerRef,
+    ) -> Result<bool, PlayerWorldRefusal> {
+        if self.find_player_by_ref(viewer).is_none() || self.find_player_by_ref(target).is_none() {
+            return Err(PlayerWorldRefusal::Stale);
+        }
+        Ok(true)
     }
 
     fn player_latency(&self, player: PlayerRef) -> Result<i32, PlayerWorldRefusal> {
@@ -482,8 +546,106 @@ impl PlayerSessionBackend for NativeHost {
         }
     }
 
-    fn player_language(&self, player: PlayerRef) -> Option<&str> {
-        self.find_player_by_ref(player).map(|_| "en_us")
+    fn player_hidden(&self, player: PlayerRef) -> Result<Option<u8>, PlayerWorldRefusal> {
+        if self.find_player_by_ref(player).is_some() {
+            Ok(None)
+        } else {
+            Err(PlayerWorldRefusal::Stale)
+        }
+    }
+
+    fn player_nickname(&self, player: PlayerRef) -> Result<Option<&str>, PlayerWorldRefusal> {
+        if self.find_player_by_ref(player).is_some() {
+            Ok(None)
+        } else {
+            Err(PlayerWorldRefusal::Stale)
+        }
+    }
+
+    fn player_post_effects(
+        &self,
+        player: PlayerRef,
+    ) -> Result<Vec<mod_api::Identifier>, PlayerWorldRefusal> {
+        if self.find_player_by_ref(player).is_some() {
+            Ok(Vec::new())
+        } else {
+            Err(PlayerWorldRefusal::Stale)
+        }
+    }
+}
+
+impl PlayerSessionBackendMut for NativeHost {
+    fn player_send_ping(
+        &mut self,
+        player: PlayerRef,
+        _id: i32,
+    ) -> Result<(), mod_api::PlayerPingRefusal> {
+        if self.find_player_by_ref(player).is_some() {
+            Ok(())
+        } else {
+            Err(mod_api::PlayerPingRefusal::Stale)
+        }
+    }
+
+    fn player_disconnect(
+        &mut self,
+        _player: PlayerRef,
+        _reason: Text,
+    ) -> Result<bool, TextFormError> {
+        Ok(false)
+    }
+
+    fn player_set_nickname(&mut self, player: PlayerRef, _nickname: Option<&str>) -> bool {
+        self.find_player_by_ref(player).is_some()
+    }
+
+    fn player_hide(&mut self, player: PlayerRef, _level: Option<u8>) -> bool {
+        self.find_player_by_ref(player).is_some()
+    }
+
+    fn player_set_persistent_data_key(
+        &mut self,
+        player: PlayerRef,
+        _key: &mod_api::JavaString,
+        _value: Option<&mod_api::Tag>,
+    ) -> Result<(), mod_api::PlayerPersistentDataError> {
+        if self.find_player_by_ref(player).is_some() {
+            Ok(())
+        } else {
+            Err(mod_api::PlayerPersistentDataError::Stale)
+        }
+    }
+
+    fn player_add_post_effect(
+        &mut self,
+        player: PlayerRef,
+        _effect: &Identifier,
+    ) -> Result<bool, PlayerWorldRefusal> {
+        if self.find_player_by_ref(player).is_some() {
+            Ok(false)
+        } else {
+            Err(PlayerWorldRefusal::Stale)
+        }
+    }
+
+    fn player_remove_post_effect(
+        &mut self,
+        player: PlayerRef,
+        _effect: &Identifier,
+    ) -> Result<bool, PlayerWorldRefusal> {
+        if self.find_player_by_ref(player).is_some() {
+            Ok(false)
+        } else {
+            Err(PlayerWorldRefusal::Stale)
+        }
+    }
+
+    fn player_clear_post_effects(&mut self, player: PlayerRef) -> Result<bool, PlayerWorldRefusal> {
+        if self.find_player_by_ref(player).is_some() {
+            Ok(false)
+        } else {
+            Err(PlayerWorldRefusal::Stale)
+        }
     }
 }
 
@@ -804,6 +966,50 @@ impl ServicesServerHost for NativeHost {
 
     fn players(&self) -> &dyn Players {
         self
+    }
+
+    fn runtime_levels(&mut self) -> &mut dyn mod_api::RuntimeLevels {
+        &mut self.runtime_levels
+    }
+
+    fn profiles(&self) -> &dyn mod_api::Profiles {
+        &self.profiles
+    }
+}
+
+struct HostRuntimeLevels;
+
+impl mod_api::RuntimeLevels for HostRuntimeLevels {
+    fn open(
+        &mut self,
+        _id: &str,
+        _level: mod_api::RuntimeLevel,
+    ) -> Result<LevelRef, mod_api::RuntimeLevelError> {
+        Err(mod_api::RuntimeLevelError::Unavailable)
+    }
+
+    fn unload(&mut self, _id: &str) -> Result<(), mod_api::RuntimeLevelError> {
+        Err(mod_api::RuntimeLevelError::NotOpen)
+    }
+
+    fn delete(&mut self, _id: &str) -> Result<(), mod_api::RuntimeLevelError> {
+        Ok(())
+    }
+
+    fn is_open(&mut self, _id: &str) -> bool {
+        false
+    }
+}
+
+struct HostProfiles;
+
+impl mod_api::Profiles for HostProfiles {
+    fn resolve_name(&self, _name: &str) -> mod_api::ProfileResolution {
+        mod_api::ProfileResolution::Done(None)
+    }
+
+    fn resolve_id(&self, _uuid: u128) -> mod_api::ProfileResolution {
+        mod_api::ProfileResolution::Done(None)
     }
 }
 
