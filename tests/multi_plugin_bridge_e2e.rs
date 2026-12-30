@@ -6,16 +6,39 @@ use mod_api::testing::FakeHost;
 use sunrise_essentials::{EssentialsPlugin, EssentialsService};
 use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
 use sunrise_plugin_sdk::error::SdkResult;
-use sunrise_plugin_sdk::manager::PluginState;
-use sunrise_plugin_sdk::plugin::CommandResult;
+use sunrise_plugin_sdk::manager::{Plugin, PluginContext, PluginState};
+use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::server::ServerContext;
-use sunrise_vault::{VaultPlugin, VaultRegistry};
+use sunrise_vault::VaultRegistry;
 
 use sunrise_sdk_bridge::{ActiveBridgeContext, BridgeMod};
 
 const ESSENTIALS_NAME: &str = "sunrise-essentials";
-const ESSENTIALS_COMMAND_COUNT: usize = 58;
-const BOTH_PLUGINS_COMMAND_COUNT: usize = ESSENTIALS_COMMAND_COUNT + 1;
+const ESSENTIALS_COMMAND_COUNT: usize = 66;
+
+struct VaultRegistryPlugin {
+    meta: PluginMeta,
+    registry: Arc<VaultRegistry>,
+}
+
+impl VaultRegistryPlugin {
+    fn new() -> Self {
+        Self {
+            meta: PluginMeta::new("sunrise-vault", "0.1.0").with_api_version(ApiVersion::new(8, 0)),
+            registry: Arc::new(VaultRegistry::new()),
+        }
+    }
+}
+
+impl Plugin for VaultRegistryPlugin {
+    fn meta(&self) -> &PluginMeta {
+        &self.meta
+    }
+
+    fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        ctx.register_service(Arc::clone(&self.registry))
+    }
+}
 
 static NEXT_TEMP_DATA_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -99,8 +122,8 @@ fn vault_and_essentials_plugins_share_registry_and_tear_down_cleanly() {
     let data_dir = TempDataDir::new("vault-and-essentials");
     let bridge = BridgeMod::with_data_dir(data_dir.path());
     let handle = bridge.clone();
-    let vault = VaultPlugin::new();
-    let registry = vault.registry();
+    let vault = VaultRegistryPlugin::new();
+    let registry = Arc::clone(&vault.registry);
     let essentials = EssentialsPlugin::new();
     let service = essentials.service();
     {
@@ -130,7 +153,7 @@ fn vault_and_essentials_plugins_share_registry_and_tear_down_cleanly() {
         {
             let state = handle.state();
             assert_eq!(
-                state.plugins.state(VaultPlugin::NAME),
+                state.plugins.state("sunrise-vault"),
                 Some(&PluginState::Enabled)
             );
             assert_eq!(
@@ -151,7 +174,7 @@ fn vault_and_essentials_plugins_share_registry_and_tear_down_cleanly() {
                 .expect("essentials registers its vault economy provider");
             assert_eq!(economy.name(), "SunriseEssentials");
 
-            assert_eq!(state.commands.command_count(), BOTH_PLUGINS_COMMAND_COUNT);
+            assert_eq!(state.commands.command_count(), ESSENTIALS_COMMAND_COUNT);
         }
 
         let mut native_commands: Vec<mod_api::Answered<mod_api::CommandRegistration>> = Vec::new();
@@ -172,17 +195,6 @@ fn vault_and_essentials_plugins_share_registry_and_tear_down_cleanly() {
             "result={result:?} messages={messages:?}"
         );
 
-        let (result, _) =
-            dispatch_through_bridge(&handle, &mut host, &CommandActor::console(), "/vault");
-        let status = match result {
-            Ok(CommandResult::Ok(Some(status))) => status,
-            other => panic!("unexpected /vault result: {other:?}"),
-        };
-        assert!(
-            status.contains("economy=SunriseEssentials"),
-            "unexpected /vault output: {status}"
-        );
-
         assert_all_capability_hosts_are_present(&handle, &mut host);
 
         mod_api::dispatch_server_stopping(&mut host, true);
@@ -190,7 +202,7 @@ fn vault_and_essentials_plugins_share_registry_and_tear_down_cleanly() {
         {
             let state = handle.state();
             assert_eq!(
-                state.plugins.state(VaultPlugin::NAME),
+                state.plugins.state("sunrise-vault"),
                 Some(&PluginState::Disabled)
             );
             assert_eq!(

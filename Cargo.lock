@@ -1392,6 +1392,7 @@ dependencies = [
 name = "sunrise-moderation"
 version = "0.1.0"
 dependencies = [
+ "rusqlite",
  "sunrise-plugin-sdk",
 ]
 
@@ -1409,6 +1410,7 @@ name = "sunrise-papi"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "sunrise-plugin-sdk",
  "thiserror",
  "toml 1.2.3+spec-1.1.0",

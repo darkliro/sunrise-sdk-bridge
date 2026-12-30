@@ -270,7 +270,7 @@ fn moderation_plugin_runs_through_bridge_and_persists_history() {
     run_with_bridge(bridge, |handle, host| {
         let lifecycle = host_lifecycle();
         drive_boot(host, &lifecycle);
-        assert_booted(handle, MODERATION_NAME, 9);
+        assert_booted(handle, MODERATION_NAME, 14);
 
         {
             let state = handle.state();
@@ -317,10 +317,19 @@ fn moderation_plugin_runs_through_bridge_and_persists_history() {
         assert_clean_shutdown(handle, MODERATION_NAME);
     });
 
-    let state_path = data_dir.path().join(MODERATION_NAME).join("state.dat");
-    let persisted = std::fs::read_to_string(&state_path).expect("read persisted moderation state");
-    assert!(persisted.contains("Griefer"), "persisted={persisted}");
-    assert!(persisted.contains("griefing"), "persisted={persisted}");
+    let plugin_dir = data_dir.path().join(MODERATION_NAME);
+    let state_path = plugin_dir.join("moderation.db");
+    let persisted = std::fs::read(&state_path).expect("read persisted moderation database");
+    assert!(
+        !persisted.is_empty(),
+        "persisted moderation database is empty"
+    );
+    let reopened = ModerationService::new();
+    reopened
+        .load_from_dir(&plugin_dir)
+        .expect("reopen persisted moderation database");
+    assert!(reopened.is_banned("Griefer"));
+    assert_eq!(reopened.history("Griefer").len(), 3);
 }
 
 #[test]
@@ -603,12 +612,7 @@ fn sdk_command_with_permission_is_exported_at_level_zero_and_uses_provider() {
             }
             let (command, executor) =
                 mod_api::__private::split_command_registration(answered.answer);
-            let root = command
-                .usage
-                .split_whitespace()
-                .next()?
-                .trim_start_matches('/');
-            (root == "lp").then_some((command, executor))
+            command.usage.contains("/lp").then_some((command, executor))
         });
         let (command, executor) = exported.take().expect("perms command exported to native");
         assert_eq!(

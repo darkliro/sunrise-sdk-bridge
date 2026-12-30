@@ -76,6 +76,7 @@ pub fn on_server_tick_phase(
     let Some(host) = ctx.host.as_server_mut() else {
         return;
     };
+    ctx.state.aux.chunk_world.sync_native_worlds(&*host);
     let aux = &mut ctx.state.aux;
     if aux.batch.pending_batch_count() > 0 {
         let _ = aux.batch.flush_to(host);
@@ -125,6 +126,9 @@ fn process_fault_governance(ctx: &mut ActiveBridgeContext<'_>) {
 
 pub fn on_server_started(ctx: &mut ActiveBridgeContext<'_>, dedicated: bool) {
     ctx.state.aux.dedicated = dedicated;
+    if let Some(host) = ctx.host.as_server_mut() {
+        ctx.state.aux.chunk_world.sync_native_worlds(&*host);
+    }
     if let Err(error) = ctx.state.aux.escrow.recover_on_startup() {
         let message = format!("escrow WAL recovery failed: {error}");
         ctx.state.aux.logger.error("sunrise-sdk-bridge", &message);

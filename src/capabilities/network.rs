@@ -6,7 +6,9 @@ use mod_api::ServerHost;
 use sunrise_plugin_sdk::capabilities::HostTeardownToken;
 use sunrise_plugin_sdk::error::{ScheduleError, SdkError, SdkResult};
 use sunrise_plugin_sdk::identity::PlayerId;
-use sunrise_plugin_sdk::network::{NetworkEngine, NetworkHost, NetworkOwner, PluginMessage};
+use sunrise_plugin_sdk::network::{
+    NetworkEngine, NetworkHost, NetworkOwner, PlayerTransfer, PluginMessage,
+};
 use sunrise_plugin_sdk::plugin::owner_generation_ceiling;
 
 pub struct BridgeNetworkHost {
@@ -62,7 +64,16 @@ impl BridgeNetworkHost {
         self.engine.take_sent_messages()
     }
 
-    /// Forwards queued plugin messages to online players through the native payload API.
+    pub fn transfers(&self) -> &[PlayerTransfer] {
+        self.engine.transfers()
+    }
+
+    pub fn take_transfers(&mut self) -> Vec<PlayerTransfer> {
+        self.engine.take_transfers()
+    }
+
+    /// Forwards queued plugin messages to online players through the native payload API and
+    /// applies queued player transfers through the native `/transfer` command.
     pub fn flush_to(&mut self, host: &mut dyn ServerHost) -> usize {
         let messages = self.take_sent_messages();
         let mut forwarded = 0;
@@ -75,6 +86,12 @@ impl BridgeNetworkHost {
             )
             .is_ok()
             {
+                forwarded += 1;
+            }
+        }
+        let transfers = self.take_transfers();
+        for transfer in transfers {
+            if apply_transfer(host, &transfer) {
                 forwarded += 1;
             }
         }
@@ -140,16 +157,69 @@ impl NetworkHost for BridgeNetworkHost {
     fn transfer_player(
         &mut self,
         owner: &NetworkOwner,
-        _player: PlayerId,
-        _host: &str,
+        player: PlayerId,
+        host: &str,
     ) -> SdkResult<()> {
         self.ensure_owner(owner)?;
-        Err(SdkError::Unsupported(
-            "player transfer is not supported by this host".to_owned(),
-        ))
+        self.engine.transfer_player(owner, player, host)
     }
 
     fn unregister_plugin_channels(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
         self.cleanup_plugin(plugin)
     }
+}
+
+fn resolve_player(host: &dyn ServerHost, player: PlayerId) -> Option<mod_api::PlayerRef> {
+    host.player(player.as_u128()).or_else(|| {
+        host.players()
+            .server_players()
+            .into_iter()
+            .find(|candidate| candidate.uuid() == player.as_u128())
+    })
+}
+
+fn parse_transfer_target(target: &str) -> Option<(&str, u16)> {
+    let target = target.trim();
+    if target.is_empty() || target.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if let Some(rest) = target.strip_prefix('[') {
+        let (hostname, suffix) = rest.split_once("]:")?;
+        let port = suffix.parse::<u16>().ok()?;
+        if hostname.is_empty() || port == 0 {
+            return None;
+        }
+        return Some((hostname, port));
+    }
+    if let Some((hostname, port)) = target.rsplit_once(':')
+        && !hostname.contains(':')
+    {
+        let port = port.parse::<u16>().ok()?;
+        if hostname.is_empty() || port == 0 {
+            return None;
+        }
+        return Some((hostname, port));
+    }
+    Some((target, 25565))
+}
+
+fn command_safe(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|c| !c.is_whitespace() && !c.is_control())
+}
+
+fn apply_transfer(host: &mut dyn ServerHost, transfer: &PlayerTransfer) -> bool {
+    let Some(native_player) = resolve_player(&*host, transfer.player) else {
+        return false;
+    };
+    let Some(name) = native_player.name(&*host).map(str::to_owned) else {
+        return false;
+    };
+    let Some((hostname, port)) = parse_transfer_target(&transfer.host) else {
+        return false;
+    };
+    if !command_safe(hostname) || !command_safe(&name) {
+        return false;
+    }
+    let command = format!("transfer {hostname} {port} {name}");
+    host.commands().run_command(&command)
 }

@@ -2048,7 +2048,7 @@ mod tests {
         let capability: Value =
             serde_json::from_str(text).unwrap_or_else(|err| panic!("invalid resource JSON: {err}"));
         assert_eq!(capability["id"], "world_uuid_guard");
-        assert_eq!(capability["bridge_status"], "partial");
+        assert_eq!(capability["bridge_status"], "supported");
 
         let missing = request(json!({
             "jsonrpc": "2.0",
@@ -2218,14 +2218,7 @@ mod tests {
         assert_eq!(rows.len(), 18);
         for row in &rows {
             let id = row["id"].as_str().unwrap_or_default();
-            if matches!(
-                id,
-                "advancement" | "chunk_world" | "hologram" | "network" | "world_uuid_guard"
-            ) {
-                assert_eq!(row["sunrise_sdk_bridge"], "partial", "id {id}");
-            } else {
-                assert_eq!(row["sunrise_sdk_bridge"], "supported", "id {id}");
-            }
+            assert_eq!(row["sunrise_sdk_bridge"], "supported", "id {id}");
             assert_eq!(row["live_server_host"], "supported", "id {id}");
         }
     }

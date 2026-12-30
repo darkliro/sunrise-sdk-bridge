@@ -1,6 +1,7 @@
 //! Bridge host adapter for worlds, chunk tickets and bounded pre-generation.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use mod_api::{RuntimeGenerator, RuntimeLevel, RuntimeLevelError, ServerHost};
 use sunrise_plugin_sdk::capabilities::HostTeardownToken;
@@ -37,6 +38,7 @@ pub struct BridgeChunkWorldHost {
     pending_loads: VecDeque<PendingLoad>,
     pending_world_ops: VecDeque<PendingWorldOp>,
     lifecycle_worlds: BTreeMap<WorldId, LifecycleWorld>,
+    native_worlds: BTreeMap<WorldId, WorldUuid>,
     lifecycle_errors: Vec<String>,
     last_owner: Option<ChunkTicketOwner>,
 }
@@ -94,6 +96,7 @@ impl BridgeChunkWorldHost {
             pending_loads: VecDeque::new(),
             pending_world_ops: VecDeque::new(),
             lifecycle_worlds: BTreeMap::new(),
+            native_worlds: BTreeMap::new(),
             lifecycle_errors: Vec::new(),
             last_owner: None,
         }
@@ -121,6 +124,27 @@ impl BridgeChunkWorldHost {
                 .lifecycle_worlds
                 .get(world_id)
                 .is_some_and(|world| world.loaded)
+            || self.native_worlds.contains_key(world_id)
+    }
+
+    /// Synchronizes the WorldId to WorldUuid mapping with the server's open native levels.
+    pub fn sync_native_worlds(&mut self, host: &dyn ServerHost) {
+        let Ok(ids) = catch_unwind(AssertUnwindSafe(|| crate::host::worlds::world_ids(host)))
+        else {
+            return;
+        };
+        let mut synced = BTreeMap::new();
+        for id in ids {
+            let uuid = <ChunkWorldEngine as ChunkWorldHost>::world_uuid(&self.engine, &id)
+                .or_else(|| self.lifecycle_worlds.get(&id).map(|world| world.uuid))
+                .unwrap_or_else(|| WorldUuid::for_world_id(&id));
+            synced.insert(id, uuid);
+        }
+        self.native_worlds = synced;
+    }
+
+    pub fn native_world_uuids(&self) -> &BTreeMap<WorldId, WorldUuid> {
+        &self.native_worlds
     }
 
     pub fn pending_world_op_count(&self) -> usize {
@@ -140,6 +164,7 @@ impl BridgeChunkWorldHost {
 
     fn world_is_known(&self, world_id: &WorldId) -> bool {
         self.lifecycle_worlds.contains_key(world_id)
+            || self.native_worlds.contains_key(world_id)
             || self.engine.world_ids().contains(world_id)
             || self.engine.stored_world_ids().contains(world_id)
     }
@@ -198,6 +223,11 @@ impl BridgeChunkWorldHost {
                 ids.push(world.clone());
             }
         }
+        for world in self.native_worlds.keys() {
+            if !ids.contains(world) {
+                ids.push(world.clone());
+            }
+        }
         ids
     }
 
@@ -247,6 +277,7 @@ impl BridgeChunkWorldHost {
         let prefix = format!("{}/", world_id.key());
         self.lifecycle_worlds
             .keys()
+            .chain(self.native_worlds.keys())
             .any(|other| other.key().starts_with(&prefix))
             || self
                 .engine
@@ -600,6 +631,7 @@ impl ChunkWorldHost for BridgeChunkWorldHost {
             self.last_owner = Some(owner.clone());
             self.pending_loads.retain(|load| load.world != *world_id);
             self.lifecycle_worlds.remove(world_id);
+            self.native_worlds.remove(world_id);
             self.queue_world_delete(world_id.as_str());
         }
         Ok(deleted)
@@ -608,15 +640,23 @@ impl ChunkWorldHost for BridgeChunkWorldHost {
     fn world_uuid(&self, world_id: &WorldId) -> Option<WorldUuid> {
         <ChunkWorldEngine as ChunkWorldHost>::world_uuid(&self.engine, world_id)
             .or_else(|| self.lifecycle_worlds.get(world_id).map(|world| world.uuid))
+            .or_else(|| self.native_worlds.get(world_id).copied())
     }
 
     fn world_id_by_uuid(&self, uuid: &WorldUuid) -> Option<WorldId> {
-        <ChunkWorldEngine as ChunkWorldHost>::world_id_by_uuid(&self.engine, uuid).or_else(|| {
-            self.lifecycle_worlds
-                .iter()
-                .find(|(_, world)| world.uuid == *uuid)
-                .map(|(id, _)| id.clone())
-        })
+        <ChunkWorldEngine as ChunkWorldHost>::world_id_by_uuid(&self.engine, uuid)
+            .or_else(|| {
+                self.lifecycle_worlds
+                    .iter()
+                    .find(|(_, world)| world.uuid == *uuid)
+                    .map(|(id, _)| id.clone())
+            })
+            .or_else(|| {
+                self.native_worlds
+                    .iter()
+                    .find(|(_, world_uuid)| *world_uuid == uuid)
+                    .map(|(id, _)| id.clone())
+            })
     }
 
     fn with_world_by_uuid(&mut self, uuid: &WorldUuid, f: &mut dyn FnMut(&mut dyn World)) -> bool {

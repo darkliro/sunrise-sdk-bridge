@@ -51,9 +51,9 @@ fn fill_region(server: &mut dyn ServerContext, owner: &BatchOwner, world: &World
     },
     Capability {
         id: "chunk_world",
-        bridge_status: "partial",
+        bridge_status: "supported",
         title: "Chunk tickets and world lifecycle",
-        description: "Create, load, unload, and delete worlds; hold owner-bound chunk tickets; and run bounded pre-generation jobs.",
+        description: "Create, load, unload, and delete worlds; sync WorldId/WorldUuid lookups with native levels; hold owner-bound chunk tickets; and run bounded pre-generation jobs.",
         api_stability: "8.0 core",
         host_trait: "ChunkWorldHost",
         trait_path: "sunrise_plugin_sdk::chunk_world::ChunkWorldHost",
@@ -138,9 +138,9 @@ fn move_item(
     },
     Capability {
         id: "network",
-        bridge_status: "partial",
+        bridge_status: "supported",
         title: "Plugin channels and player transfer",
-        description: "Register owner-bound plugin messaging channels, send plugin messages to players, and request cross-server player transfers.",
+        description: "Register owner-bound plugin messaging channels, send plugin messages to players, and queue cross-server player transfers flushed through the native /transfer command.",
         api_stability: "8.0 core",
         host_trait: "NetworkHost",
         trait_path: "sunrise_plugin_sdk::network::NetworkHost",
@@ -167,9 +167,9 @@ fn notify(
     },
     Capability {
         id: "hologram",
-        bridge_status: "partial",
+        bridge_status: "supported",
         title: "TextDisplay holograms",
-        description: "Spawn, update, and remove owner-bound holograms rendered through the host's packet budget.",
+        description: "Spawn, update, and remove owner-bound holograms rendered through the host's packet budget, including per-player visibility overrides.",
         api_stability: "8.0 core",
         host_trait: "HologramHost",
         trait_path: "sunrise_plugin_sdk::hologram::HologramHost",
@@ -254,9 +254,9 @@ fn spawn_marker(
     },
     Capability {
         id: "advancement",
-        bridge_status: "partial",
+        bridge_status: "supported",
         title: "Advancements and criteria",
-        description: "Award and revoke advancements, track player progress, and optionally register custom advancements and criteria on the 8.1 additive host seam.",
+        description: "Register custom advancements and criteria, award and revoke advancements or criteria, and track player progress and awards through the host seam.",
         api_stability: "8.1 additive",
         host_trait: "AdvancementHost",
         trait_path: "sunrise_plugin_sdk::advancement::AdvancementHost",
@@ -399,9 +399,9 @@ fn on_disable(ctx: &mut PluginContext<'_>, store: &mut Store) -> SdkResult<()> {
     },
     Capability {
         id: "world_uuid_guard",
-        bridge_status: "partial",
+        bridge_status: "supported",
         title: "WorldUuid write guard",
-        description: "Resolve a WorldUuid from ChunkWorldHost::world_uuid with a WorldUuid::for_world_id fallback, pre-validate it before world writes, and clear the guard in on_disable.",
+        description: "Resolve a WorldUuid from ChunkWorldHost::world_uuid (synced with native levels) with a WorldUuid::for_world_id fallback, pre-validate it before world writes, and clear the guard in on_disable.",
         api_stability: "recipe",
         host_trait: "ChunkWorldHost",
         trait_path: "sunrise_plugin_sdk::chunk_world::ChunkWorldHost",
@@ -861,7 +861,7 @@ mod tests {
             find("world_uuid_guard")
                 .unwrap_or_else(|| panic!("missing recipe"))
                 .bridge_status,
-            "partial"
+            "supported"
         );
         assert_eq!(
             find("multitick_scheduler")
@@ -938,16 +938,12 @@ mod tests {
                 .bridge_status,
             "supported"
         );
-        let partial_hosts = ["advancement", "chunk_world", "hologram", "network"];
         for capability in all() {
-            if capability.api_stability != "recipe" {
-                let expected = if partial_hosts.contains(&capability.id) {
-                    "partial"
-                } else {
-                    "supported"
-                };
-                assert_eq!(capability.bridge_status, expected, "id {}", capability.id);
-            }
+            assert_eq!(
+                capability.bridge_status, "supported",
+                "id {}",
+                capability.id
+            );
         }
     }
 

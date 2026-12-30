@@ -248,13 +248,17 @@ impl AdvancementHost for BridgeAdvancementHost {
 
     fn register_advancement(
         &mut self,
-        _owner: &AdvancementOwner,
-        _advancement: NamespacedKey,
-        _criteria: &[&str],
+        owner: &AdvancementOwner,
+        advancement: NamespacedKey,
+        criteria: &[&str],
     ) -> SdkResult<()> {
-        Err(SdkError::Unsupported(
-            "custom advancement registration is not supported by this host".to_owned(),
-        ))
+        self.ensure_owner(owner)?;
+        self.engine
+            .register_advancement(owner, advancement.clone(), criteria)?;
+        let plugin = owner.plugin_name();
+        self.progress_cache
+            .retain(|(cache_plugin, _, key), _| !(cache_plugin == plugin && key == &advancement));
+        Ok(())
     }
 
     fn grant_criterion(
@@ -265,18 +269,20 @@ impl AdvancementHost for BridgeAdvancementHost {
         criterion: &str,
     ) -> SdkResult<bool> {
         self.ensure_owner(owner)?;
-        let _ = self
+        let changed = self
             .engine
             .grant_criterion(owner, player, advancement, criterion)?;
-        self.enqueue(
-            owner,
-            player,
-            advancement,
-            NativeAdvancementAction::GrantCriterion {
-                criterion: criterion.to_owned(),
-            },
-        );
-        Ok(true)
+        if changed {
+            self.enqueue(
+                owner,
+                player,
+                advancement,
+                NativeAdvancementAction::GrantCriterion {
+                    criterion: criterion.to_owned(),
+                },
+            );
+        }
+        Ok(changed)
     }
 
     fn revoke_criterion(
@@ -287,18 +293,20 @@ impl AdvancementHost for BridgeAdvancementHost {
         criterion: &str,
     ) -> SdkResult<bool> {
         self.ensure_owner(owner)?;
-        let _ = self
+        let changed = self
             .engine
             .revoke_criterion(owner, player, advancement, criterion)?;
-        self.enqueue(
-            owner,
-            player,
-            advancement,
-            NativeAdvancementAction::RevokeCriterion {
-                criterion: criterion.to_owned(),
-            },
-        );
-        Ok(true)
+        if changed {
+            self.enqueue(
+                owner,
+                player,
+                advancement,
+                NativeAdvancementAction::RevokeCriterion {
+                    criterion: criterion.to_owned(),
+                },
+            );
+        }
+        Ok(changed)
     }
 
     fn cleanup_plugin(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {

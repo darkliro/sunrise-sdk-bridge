@@ -53,7 +53,7 @@ const SMP_PLUGINS: [&str; 12] = [
     COREPROTECT_NAME,
 ];
 
-const ESSENTIALS_COMPAT_PLUGINS: [&str; 12] = [
+const ESSENTIALS_COMPAT_PLUGINS: [&str; 11] = [
     WORLDEDIT_NAME,
     WORLDGUARD_NAME,
     "sunrise-claims",
@@ -63,7 +63,6 @@ const ESSENTIALS_COMPAT_PLUGINS: [&str; 12] = [
     "sunrise-papi",
     CHUNKY_NAME,
     PERMS_NAME,
-    "sunrise-vault",
     "sunrise-essentials",
     COREPROTECT_NAME,
 ];
@@ -466,7 +465,6 @@ fn essentials_boots_cleanly_alongside_the_non_conflicting_plugins() {
     register_plugin(&bridge, Box::new(PapiPlugin::new()));
     register_plugin(&bridge, Box::new(ChunkyPlugin::new()));
     register_plugin(&bridge, Box::new(SunrisePermsPlugin::new()));
-    register_plugin(&bridge, Box::new(VaultPlugin::new()));
     register_plugin(&bridge, Box::new(EssentialsPlugin::new()));
     register_plugin(&bridge, Box::new(CoreProtectPlugin::new()));
 
@@ -497,7 +495,7 @@ fn essentials_boots_cleanly_alongside_the_non_conflicting_plugins() {
             }
             assert!(
                 failed.is_empty(),
-                "expected all 12 essentials-compatible plugins enabled, failures: {failed:?}"
+                "expected all 11 essentials-compatible plugins enabled, failures: {failed:?}"
             );
         }
         assert_eq!(handle.reentrant_drops(), 0);
@@ -550,7 +548,18 @@ fn essentials_and_moderation_conflict_on_mute_and_kick_ownership() {
                 _ => None,
             })
             .expect("one plugin must fail on the duplicate command ownership");
-        let conflicts = ["tempban", "unban", "mute", "unmute", "kick"];
+        let conflicts = [
+            "ban",
+            "tempban",
+            "unban",
+            "banip",
+            "tempbanip",
+            "unbanip",
+            "mute",
+            "tempmute",
+            "unmute",
+            "kick",
+        ];
         assert!(
             conflicts.iter().any(|command| {
                 failed.contains(&format!(

@@ -126,7 +126,7 @@ fn vault_plugin_runs_and_tears_down_under_bridge_hooks() {
             assert!(registered.economy().is_some());
             assert!(registered.permission().is_some());
             assert!(registered.chat().is_some());
-            assert_eq!(state.commands.command_count(), 1);
+            assert_eq!(state.commands.command_count(), 4);
         }
 
         let mut native_commands: Vec<mod_api::Answered<mod_api::CommandRegistration>> = Vec::new();

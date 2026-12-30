@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
 use mod_api::prelude::{
@@ -6,16 +6,17 @@ use mod_api::prelude::{
     EntityPositionBackend, EntityStanceBackend, LevelBlocksBackend, LevelBlocksBackendMut, Levels,
     LivingHost, Messages, PlayerExperienceBackend, PlayerExperienceBackendMut, PlayerFoodBackend,
     PlayerFoodBackendMut, PlayerInventoryBackend, PlayerMessagesBackendMut, PlayerModesBackend,
-    PlayerSessionBackend, PlayerWorldBackend, Players, PlayersHost, ScoreboardServerHost,
-    ServicesServerHost, WorldEditBackendMut,
+    PlayerProgressBackend, PlayerProgressBackendMut, PlayerSessionBackend, PlayerWorldBackend,
+    Players, PlayersHost, ScoreboardServerHost, ServicesServerHost, WorldEditBackendMut,
 };
 use mod_api::{
-    Backend, BackendMut, BackendMutRef, BackendRef, BlockEdit, BlockEditError, BlockKey,
-    BlockState, BlockUpdateFlags, DimensionKey, EntityId, EntityRef, FluidKey, GameMode, Host,
-    Identifier, Incarnation, InventoryView, LevelRef, LevelWriteError, ObjectiveError,
-    PlayerAbilities, PlayerBodyRef, PlayerExperience, PlayerFood, PlayerRecord, PlayerRef,
-    PlayerWorldRefusal, ServerHost, ServerReadError, Sidebar, SoundSource, TeamError, Text,
-    TextFormError, TransactionContext, TransactionScopeError, WorldEpoch,
+    AdvancementError, AdvancementProgress, Backend, BackendMut, BackendMutRef, BackendRef,
+    BlockEdit, BlockEditError, BlockKey, BlockState, BlockUpdateFlags, CriterionProgress,
+    DimensionKey, EntityId, EntityRef, FluidKey, GameMode, Host, Identifier, Incarnation,
+    InventoryView, LevelRef, LevelWriteError, ObjectiveError, PlayerAbilities, PlayerBodyRef,
+    PlayerExperience, PlayerFood, PlayerRecord, PlayerRef, PlayerWorldRefusal, ServerHost,
+    ServerReadError, Sidebar, SoundSource, TeamError, Text, TextFormError, TransactionContext,
+    TransactionScopeError, WorldEpoch,
 };
 
 fn ensure_block_keys() {
@@ -56,6 +57,7 @@ pub struct NativeHost {
     online: Vec<NativePlayer>,
     acting: Option<u128>,
     blocks: BTreeMap<[i32; 3], BlockState>,
+    advancements: BTreeMap<(u128, String), BTreeSet<String>>,
     air: BlockState,
 }
 
@@ -67,10 +69,13 @@ impl NativeHost {
             level,
             levels: HostLevels { level },
             messages: HostMessages,
-            commands: HostCommands,
+            commands: HostCommands {
+                executed: Vec::new(),
+            },
             online: Vec::new(),
             acting: None,
             blocks: BTreeMap::new(),
+            advancements: BTreeMap::new(),
             air: block_state_named("minecraft:air"),
         }
     }
@@ -95,12 +100,18 @@ impl NativeHost {
         self.player_ref_for(uuid).expect("joined player resolves")
     }
 
+    #[allow(dead_code)]
     pub fn set_acting_player(&mut self, uuid: Option<u128>) {
         self.acting = uuid;
     }
 
     pub fn block_state_at(&self, pos: [i32; 3]) -> BlockState {
         self.blocks.get(&pos).copied().unwrap_or(self.air)
+    }
+
+    #[allow(dead_code)]
+    pub fn executed_commands(&self) -> &[String] {
+        &self.commands.executed
     }
 
     fn find_player_by_uuid(&self, uuid: u128) -> Option<&NativePlayer> {
@@ -197,6 +208,7 @@ mod_api::impl_backend_areas!(
         player_experience,
         player_food,
         player_modes,
+        player_progress,
         player_session,
         player_world
     )
@@ -209,6 +221,7 @@ mod_api::impl_backend_mut_areas!(
         player_experience,
         player_food,
         player_messages,
+        player_progress,
         world_edit
     )
 );
@@ -703,6 +716,79 @@ impl BlockStatesHost for NativeHost {
     }
 }
 
+impl PlayerProgressBackend for NativeHost {
+    fn player_advancement_progress(
+        &self,
+        player: PlayerRef,
+        id: &Identifier,
+    ) -> Option<AdvancementProgress> {
+        let criteria = self
+            .advancements
+            .get(&(player.uuid(), id.to_string()))?
+            .iter()
+            .map(|name| {
+                CriterionProgress::new(name.clone(), Some("2026-01-01 00:00:00 Z".to_owned()))
+            })
+            .collect::<Vec<_>>();
+        let requirements = criteria
+            .iter()
+            .map(|criterion| vec![criterion.name.clone()])
+            .collect::<Vec<_>>();
+        let done = !criteria.is_empty();
+        let completed_requirements = if done { requirements.len() as u32 } else { 0 };
+        Some(AdvancementProgress::new(
+            criteria,
+            requirements,
+            completed_requirements,
+            done,
+        ))
+    }
+}
+
+impl PlayerProgressBackendMut for NativeHost {
+    fn player_award_advancement(
+        &mut self,
+        player: PlayerRef,
+        id: &Identifier,
+        criterion: Option<&str>,
+    ) -> Result<bool, AdvancementError> {
+        if self.find_player_by_ref(player).is_none() {
+            return Err(AdvancementError::PlayerUnavailable);
+        }
+        let entry = self
+            .advancements
+            .entry((player.uuid(), id.to_string()))
+            .or_default();
+        match criterion {
+            Some(name) => Ok(entry.insert(name.to_owned())),
+            None => {
+                let changed = entry.is_empty();
+                entry.insert("*".to_owned());
+                Ok(changed)
+            }
+        }
+    }
+
+    fn player_revoke_advancement(
+        &mut self,
+        player: PlayerRef,
+        id: &Identifier,
+        criterion: Option<&str>,
+    ) -> Result<bool, AdvancementError> {
+        if self.find_player_by_ref(player).is_none() {
+            return Err(AdvancementError::PlayerUnavailable);
+        }
+        let key = (player.uuid(), id.to_string());
+        match criterion {
+            Some(name) => Ok(self
+                .advancements
+                .get_mut(&key)
+                .is_some_and(|entry| entry.remove(name))),
+            None => Ok(self.advancements.remove(&key).is_some()),
+        }
+    }
+}
+
 impl ServicesServerHost for NativeHost {
     fn commands(&mut self) -> &mut dyn Commands {
         &mut self.commands
@@ -742,6 +828,13 @@ impl Messages for HostMessages {
     }
 }
 
-struct HostCommands;
+struct HostCommands {
+    executed: Vec<String>,
+}
 
-impl Commands for HostCommands {}
+impl Commands for HostCommands {
+    fn run_command(&mut self, line: &str) -> bool {
+        self.executed.push(line.to_owned());
+        true
+    }
+}

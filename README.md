@@ -2,14 +2,16 @@
 
 A native `side = "server"` bridge mod for vanilla Sunrise built on `sunrise-mod-api`. It targets upstream `sunrise-org/sunrise` `2e72a24a` and ships the `sunrise-plugin` v0.9.3 CLI and MCP server plus a portable `SKILL.md` agent toolkit for building, checking, simulating, benchmarking, verifying, installing, and packaging Sunrise SDK `v8.2.0` plugins as `.smod` artifacts.
 
-## What's new in v0.8.0
+## What's new in v0.9.3
 
-- **Upstream Sunrise `main` (`2e72a24a`)** — full adaptation to the merged core-triad engine (`PlayerBodyRef`, `EntityId`/`Incarnation`, `LevelWriteError::Unsettled`/`InvalidStack`), **51/51 bridge tests passing** (33 unit + 18 integration, including 12-plugin simultaneous SMP soak at p50 0.293 ms / p99 0.393 ms MSPT), 0 clippy warnings.
+- **Completed capability hosts** — `advancement` (custom registration and criterion grant/revoke with native flush), `chunk_world` (native level `WorldId`/`WorldUuid` sync), `hologram` (per-player visibility tracking and flush), and `network` (queued player transfers flushed through the native `/transfer` command) are fully wired; all 11 capability hosts and 7 production recipes report `bridge_status: "supported"`.
+
+- **Upstream Sunrise `main` (`2e72a24a`)** — full adaptation to the merged core-triad engine (`PlayerBodyRef`, `EntityId`/`Incarnation`, `LevelWriteError::Unsettled`/`InvalidStack`), **69/69 bridge tests passing** (47 unit + 22 integration, including 12-plugin simultaneous SMP soak at p50 0.293 ms / p99 0.393 ms MSPT), 0 clippy warnings.
 - **Catalog installer (`sunrise-plugin install`)** — `sunrise-plugin install <name>` and `sunrise-plugin install --list` pull verified `.smod` releases from the 18-plugin [`darkliro/sunrise-plugins`](https://github.com/darkliro/sunrise-plugins) catalog (SHA-256 + `verify_smod` check).
 - **Registry v2 scaffolding** — `sunrise-plugin scaffold` now emits `page.toml` and `.github/workflows/sunrise-release.yml` (`sunrise-org/sunrise-mods/.github/workflows/release.yml@release-v1`) out of the box for [`https://playsunrise.net/mods`](https://playsunrise.net/mods) and Sunrise Launcher Discover.
-- **217/217 CLI tests passing** on `+1.88.0` (`fmt` + `clippy -D warnings` clean).
+- **313/313 CLI tests passing** on `+1.88.0` (`fmt` + `clippy -D warnings` clean).
 
-## What's new in v0.7.0
+## Earlier highlights (v0.7.0)
 
 - **Performance benchmark (`bench`)** — generates and runs a temporary 20 TPS (50 ms cadence) harness that dispatches real EventBus events and commands, then reports MSPT p50/p95/p99/max, `vm_hwm_mib`, dispatch/drop counters, and strict `<` SLO assertions (`--slo-p99-ms`, `--slo-max-ms`).
 - **Java port slicing (`port-slice`)** — extracts atomic scheduled-task, command, and event-handler slices with exact Java source lines, imports, config keys, SQL tables, permissions, Sunrise SDK targets, dependency order, and optional `--out-dir`/`--markdown` artifacts.
@@ -20,9 +22,9 @@ A native `side = "server"` bridge mod for vanilla Sunrise built on `sunrise-mod-
 
 ## What it includes
 
-- **Bridge mod** — adapts 67 `sunrise-mod-api` server `Hooks` methods across six event domains (`player`, `server`, `block`, `entity`, `inventory`, `world`) to the Sunrise Plugin SDK 8.x host traits, with a reentrancy-safe `BridgeRuntime`, persistent `FileConfigStore`, `BridgePermissionProvider`, `BridgeFoliaScheduler`, all 11 SDK capability hosts, typed bidirectional commands, and a `.smod` archive validator/source-build loader. The wired surface and remaining gaps are documented in [docs/SEAM-MAP.md](docs/SEAM-MAP.md).
+- **Bridge mod** — adapts 77 `sunrise-mod-api` server `Hooks` methods across seven event domains (`player`, `server`, `block`, `entity`, `inventory`, `world`, `combat`) to the Sunrise Plugin SDK 8.x host traits, with a reentrancy-safe `BridgeRuntime`, persistent `FileConfigStore`, `BridgePermissionProvider`, `BridgeFoliaScheduler`, all 11 SDK capability hosts, typed bidirectional commands, and a `.smod` archive validator/source-build loader. The wired surface and remaining gaps are documented in [docs/SEAM-MAP.md](docs/SEAM-MAP.md).
 - **`.smod` starter** — a turnkey plugin template and packaging/verification flow.
-- **Agent toolkit** — `sunrise-plugin` v0.8.0 with `doctor`, `install`, `scaffold` (`--variant`, `--from-audit`, `--java-dir`), `lookup` (including `--search`), `check` (`--cargo`), `sim` (Sim v3, `--host live|bridge-strict`, inline actions and declarative `.sim.toml` scenarios with `[[cases]]`), `bench`, `port-slice`, `verify`, `pack`, `audit-java` (`--markdown`), `compat`, and `mcp` (protocol `2025-06-18`).
+- **Agent toolkit** — `sunrise-plugin` v0.9.3 with `doctor`, `install`, `scaffold` (`--variant`, `--from-audit`, `--java-dir`), `lookup` (including `--search`), `check` (`--cargo`), `sim` (Sim v3, `--host live|bridge-strict`, inline actions and declarative `.sim.toml` scenarios with `[[cases]]`), `bench`, `port-slice`, `verify`, `pack`, `audit-java` (`--markdown`), `compat`, and `mcp` (protocol `2025-06-18`).
 - **Portable skill** — [skills/sunrise-plugin/SKILL.md](skills/sunrise-plugin/SKILL.md).
 
 ## Quickstart
@@ -49,7 +51,7 @@ Generate `Cargo.lock` with `cargo generate-lockfile` before running `check`, `ve
 A plugin is launcher-ready and packable only when all of these hold (`doctor <plugin_dir>`, `check`, `pack`, `verify`, and `.smod` archive inspection enforce them):
 
 - **Manifest (`sunrise-mod.toml`)** — strict API 0.2 schema with no unknown fields: `id` matches `[a-z0-9_]{1,64}` and is not a reserved Windows device name, non-empty `name`, `version`, and `license` (for example `license = "MIT"`), `api = "0.2"`, `side = "server"`, `capabilities = ["registries"]` exactly (no other values), and a non-empty `[native]` table with non-empty `game` (for example `"26.3"`) and an exact 40-character lowercase hex `sunrise` revision. Optional `mixins` must also be a 40-hex lowercase revision.
-- **Cargo pin** — `Cargo.toml` must use `sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2" }` with a non-empty `git` URL and exact `tag = "v8.1.2"`. Zero `path =` dependencies are allowed in `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, target-specific tables, or `[workspace.dependencies]`. Require `rust-version = "1.88"` or newer and `[lib] crate-type` including `cdylib` (scaffolds use `["cdylib", "rlib"]`).
+- **Cargo pin** — `Cargo.toml` must use `sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.2.0" }` with a non-empty `git` URL and exact `tag = "v8.2.0"`. Zero `path =` dependencies are allowed in `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, target-specific tables, or `[workspace.dependencies]`. Require `rust-version = "1.88"` or newer and `[lib] crate-type` including `cdylib` (scaffolds use `["cdylib", "rlib"]`).
 - **Lockfile** — `Cargo.lock` is present, valid TOML, and contains a `sunrise-plugin-sdk` package entry. Generate it with `cargo generate-lockfile` or `cargo build --lib` before `check`/`pack`/`verify`.
 - **License** — a root `LICENSE` file exists, contains at least 32 non-whitespace characters, and carries no placeholder markers (`todo`, `tbd`, `placeholder`). Alternative filenames such as `LICENSE.md` do not satisfy the launcher check.
 - **Clean-room README** — a root `README.md` exists and states that the implementation is `Clean-room` or `clean room` and includes the exact phrase `zero upstream Java code`.
@@ -58,9 +60,9 @@ A plugin is launcher-ready and packable only when all of these hold (`doctor <pl
 
 ## Clean-room policy
 
-Plugins and ports are independent Rust implementations for Sunrise SDK 8.1.2. Never copy, translate, link, or depend on upstream Java plugin code or Bukkit/Paper/CraftBukkit classes. Scaffolded plugins ship a `LICENSE` and clean-room README notice; `audit-java` maps Java concepts to SDK equivalents and flags NMS/CraftBukkit internals as unsupported blockers rather than translating them.
+Plugins and ports are independent Rust implementations for Sunrise SDK 8.2.0. Never copy, translate, link, or depend on upstream Java plugin code or Bukkit/Paper/CraftBukkit classes. Scaffolded plugins ship a `LICENSE` and clean-room README notice; `audit-java` maps Java concepts to SDK equivalents and flags NMS/CraftBukkit internals as unsupported blockers rather than translating them.
 
-## CLI commands (v0.7.0)
+## CLI commands (v0.9.3)
 
 - `sunrise-plugin doctor [path]` — check the local toolchain (rustc >= 1.88 and cargo) and, when given a plugin directory, its launcher readiness.
 - `sunrise-plugin scaffold [name] [--out <dir>] [--capabilities <csv>] [--variant minimal|standard|storage] [--from-audit <audit.json> | --java-dir <java_dir>]` — create a plugin crate. `--variant` selects the starter (`minimal`, `standard`, or `storage` with dirty-tracked `ConfigStore` persistence using temp-file + rename atomic writes, without `sync_all`/directory fsync); `--from-audit` derives the name, capabilities, and variant from an `audit-java` JSON report (override with `--variant`/`--capabilities`); `--java-dir` audits a Java plugin inline and generates the migration crate (mutually exclusive with `--from-audit`). `name` is optional with `--from-audit`/`--java-dir`.
@@ -84,7 +86,7 @@ Plugins and ports are independent Rust implementations for Sunrise SDK 8.1.2. Ne
 
 Findings are target-split with separate `live_status` and `bridge_status` (`supported`, `recipe`, `bridge-gap`, or `unsupported`), `occurrences`/`total_occurrences`, and at most 20 recorded `locations` (`location_limit = 20`); when more occur, `locations_truncated = true` and `omitted_locations` records the remainder (the Markdown plan prints a truncation line).
 
-The Bukkit/Paper/Folia → Sunrise SDK 8.1.2 mapping table lives in [skills/sunrise-plugin/SKILL.md](skills/sunrise-plugin/SKILL.md#bukkitpaperfolia--sunrise-sdk-812-migration-cookbook). In particular, Bukkit `PersistentDataContainer` / `NamespacedKey` / `PersistentDataType` maps to `sunrise_plugin_sdk::pdc::{PersistentDataContainer, NamespacedKey, PdcValue}` via `Entity::pdc` / `Player::pdc` with typed `PdcValue` entries — not to `NbtCompound` (raw NBT containers map to `NbtCompound` + `crash_safe_persistence`).
+The Bukkit/Paper/Folia → Sunrise SDK 8.2.0 mapping table lives in [skills/sunrise-plugin/SKILL.md](skills/sunrise-plugin/SKILL.md#bukkitpaperfolia--sunrise-sdk-820-migration-cookbook). In particular, Bukkit `PersistentDataContainer` / `NamespacedKey` / `PersistentDataType` maps to `sunrise_plugin_sdk::pdc::{PersistentDataContainer, NamespacedKey, PdcValue}` via `Entity::pdc` / `Player::pdc` with typed `PdcValue` entries — not to `NbtCompound` (raw NBT containers map to `NbtCompound` + `crash_safe_persistence`).
 
 Audit-driven scaffolds (`--from-audit` or `--java-dir`) generate typed Rust modules from the report:
 
@@ -104,7 +106,7 @@ Audit-driven scaffolds (`--from-audit` or `--java-dir`) generate typed Rust modu
 
 ## Production recipes and simulation
 
-Alongside the 11 SDK 8.1.2 host capabilities, `lookup` and MCP `lookup_capability` expose 7 production recipes (18 catalog entries total):
+Alongside the 11 SDK 8.2.0 host capabilities, `lookup` and MCP `lookup_capability` expose 7 production recipes (18 catalog entries total):
 
 - `sunrise-plugin lookup multitick_scheduler` — store `FoliaOwner` + `FoliaTaskId` and cancel repeating tasks in `on_disable`.
 - `sunrise-plugin lookup crash_safe_persistence` — `ConfigStore::load_raw`/`save_raw` with dirty tracking, `PlayerQuitEvent` flush, and `on_disable` flush. `FileConfigStore` writes atomically via a temporary file + `rename()` without `sync_all` or directory fsync, so it avoids torn writes on process crash but does not provide power-loss durability.
@@ -139,19 +141,19 @@ The MCP server (protocol `2025-06-18`, also negotiating `2024-11-05`; **MCP v2.1
 
 Tool responses are bounded by `mcp_budget`: modern `2025-06-18` responses return a concise text summary plus a byte-bounded `structuredContent` object (32 KiB cap, with `_truncation` metadata and protected `ok`/`errors`/`checks`/`diagnostics` keys), avoiding duplication of the full payload in both text and structured content. Legacy `2024-11-05` responses omit `structuredContent` and return bounded JSON text (32 KiB). The server serves **21 resources** (`3 + 18`): `sunrise://skill`, `sunrise://llms.txt`, `sunrise://compat`, and `sunrise://capability/{id}` for each of the 18 catalog entries (answering `resources/list`, `resources/templates/list`, and `resources/read`), plus **4 prompts**: `build-plugin`, `port-java-plugin`, `port-business-logic` (slice-by-slice porting with oracle simulation and benchmark), and `fix-diagnostics`. Also point the agent at [skills/sunrise-plugin/SKILL.md](skills/sunrise-plugin/SKILL.md) and [llms.txt](llms.txt).
 
-## Lookup catalog (v0.7.0)
+## Lookup catalog (v0.9.3)
 
 - Capabilities (11): `batch`, `chunk_world`, `display`, `inventory_tx`, `network`, `hologram`, `effect`, `custom_entity`, `advancement`, `loot`, `enchantment`.
 - Production recipes (7): `multitick_scheduler`, `crash_safe_persistence`, `world_uuid_guard`, `async_off_tick_planning`, `tick_budget_slicing`, `dedicated_sqlite_wal_conn`, `chunked_purge` (query each with `sunrise-plugin lookup <name>` or MCP `lookup_capability`).
 - Catalog total: 11 host capabilities + 7 production recipes = 18 entries.
 - Search any catalog entry with `sunrise-plugin lookup --search <query>`.
-- `compat`/`compat_matrix` report `live_server_host: supported` for every capability and the honest `sunrise_sdk_bridge` status (`supported` or `partial` where explicit host methods or native hooks are still incomplete; see [docs/SEAM-MAP.md](docs/SEAM-MAP.md)).
+- `compat`/`compat_matrix` report `live_server_host: supported` for every capability and the `sunrise_sdk_bridge` status (all 11 capability hosts and 7 production recipes are `supported`; see [docs/SEAM-MAP.md](docs/SEAM-MAP.md)).
 
 ## Bridge runtime
 
 The bridge mod now wires the full server runtime surface (see [docs/SEAM-MAP.md](docs/SEAM-MAP.md) for the detailed seam map):
 
-- **Native hooks** — 67 `Hooks` methods implemented across six event domains: `player`, `server`, `block`, `entity`, `inventory`, and `world`. Native events are dispatched into the SDK event bus with panic isolation. Every Flow-returning cancellable hook now returns `Flow::Cancel` when the SDK event is cancelled and `Flow::Continue` otherwise, with the cancellation field written back to the native event. Observational/post-hoc native hooks (`level_unload`, `portal_create`, `player_teleported`, `entity_teleport`, `player_kicked`, `player_respawned`) do not return `Flow` and therefore cannot cancel or mutate native state. `menu_clicked` and `on_dropped_by_player` are Part hooks (`MenuPart`/`ItemPart`), not `mod_api::Hooks` trait methods; the bridge exposes them as conversion adapters in `events::inventory` (`on_menu_clicked`, `on_dropped_by_player`).
+- **Native hooks** — 77 `Hooks` methods implemented across seven event domains: `player`, `server`, `block`, `entity`, `inventory`, `world`, and `combat`. Native events are dispatched into the SDK event bus with panic isolation. Every Flow-returning cancellable hook now returns `Flow::Cancel` when the SDK event is cancelled and `Flow::Continue` otherwise, with the cancellation field written back to the native event. Observational/post-hoc native hooks (`level_unload`, `portal_create`, `player_teleported`, `entity_teleport`, `player_kicked`, `player_respawned`) do not return `Flow` and therefore cannot cancel or mutate native state. `menu_clicked` and `on_dropped_by_player` are Part hooks (`MenuPart`/`ItemPart`), not `mod_api::Hooks` trait methods; the bridge exposes them as conversion adapters in `events::inventory` (`on_menu_clicked`, `on_dropped_by_player`).
 - **Capability hosts** — all 11 SDK capability hosts are wired on `ActiveBridgeContext`: `BatchHost`, `ChunkWorldHost`, `EffectHost`, `DisplayHost`, `HologramHost`, `InventoryTxHost`, `NetworkHost`, `CustomEntityHost`, `AdvancementHost`, `LootHost`, and `EnchantmentHost`. Each tracks owner generations and runs per-plugin cleanup during teardown.
 - **Runtime and host services** — `BridgeRuntime` stages exclusive state ownership per callback (no global `Mutex` held across plugin callbacks), defers nested reentrant hook work with bounded depth and drop accounting, and restores state via RAII guards on unwind. `FileConfigStore` persists plugin files under the data dir with atomic temp-file + `rename()` writes using no `sync_all` or directory fsync (process-crash atomic, not power-loss durable). Admin registries (`BanList`, `Whitelist`, `OperatorList`) are bridge-local state and are not synchronized to native host lists; `BridgePermissionProvider` combines the native op level synced from `PermissionsChangedEvent` with plugin overrides; `BridgeFoliaScheduler` implements the global, region, entity, and async scheduler traits over the bridge tick clock; commands are adapted bidirectionally between native registrations and SDK `CommandSpec` handlers.
 - **`.smod` pipeline** — pure-Rust archive validation (manifest schema, required files, path-traversal/symlink/zip checks, size caps) and a source-build harness loader (`prepare_source_harness`) that wires a validated plugin source tree into a standalone harness around `BridgeMod`. Archive extraction refuses symlinked destination/parent components and existing paths (no overwrite).
@@ -159,7 +161,7 @@ The bridge mod now wires the full server runtime surface (see [docs/SEAM-MAP.md]
 
 ### Round 2 hardening (verified)
 
-- **51/51 bridge tests pass** (`cargo test --all-targets` on `main`, pinned to `sunrise-org/sunrise` `2e72a24a`).
+- **69/69 bridge tests pass** (`cargo test --all-targets` on `main`, pinned to `sunrise-org/sunrise` `2e72a24a`).
 - **Folia handle drain + in-place tick** — `FoliaSchedulerHandle` submissions are drained on each tick; due tick/async/retired tasks run through `take_due_tasks`/`due.run(ctx)`/`finish_due` against the live bridge state without moving the scheduler out, with in-flight cancellation tracked and the retired-entity set bounded (`MAX_RETIRED_ENTITIES = 10_000`).
 - **Non-op permissioned commands** — SDK `CommandSpec`s with permissions are exported at native permission level 0 (`mod_api::Command::new`) so the bridge permission provider decides access; the invoking player's native op level is read at dispatch time and restored afterwards. A non-op is denied unless an explicit permission override grants access.
 - **Drop-on-panic suppression** — `PlayerView` and `EntityView` `Drop` implementations skip pending inventory/menu/attribute flushes while `std::thread::panicking()`, so a panicked callback cannot commit partial state. Runtime state/plugin-manager/command guards restore or clean up on unwind.
@@ -171,7 +173,7 @@ The bridge mod now wires the full server runtime surface (see [docs/SEAM-MAP.md]
 
 - **Dynamic prebuilt `cdylib` drop-in loading** — not implemented; the `.smod` loader validates archives and uses the source-build harness path (`prepare_source_harness`) rather than dlopening prebuilt libraries.
 - **Client-side SDK surface** — the bridge is server-side only (`side = "server"`); no client capability host is exposed.
-- **Partial capability details** — `AdvancementHost` criteria/custom registration, `NetworkHost` player transfer, `HologramHost` per-player visibility, and `ChunkWorldHost` engine-backed world UUID lookups (not synchronized with native levels) remain partial, as reflected by `bridge_status: "partial"` in the CLI compat matrix. Chunk-load flushing, bounded pregen ticking, and network message flushing are now driven from `ServerTickEnd`.
+- **Completed capability details** — `AdvancementHost` registers custom advancements and criteria and flushes criterion grants/revokes to native award/revoke calls; `ChunkWorldHost` synchronizes native level `WorldId`/`WorldUuid` lookups on server start and `ServerTickEnd`; `HologramHost` validates, tracks, exposes, and flushes per-player visibility overrides; `NetworkHost` queues transfer requests and flushes them through the native `/transfer` command. Chunk-load flushing, bounded pregen ticking, network message/transfer flushing, and advancement/progress buffers are driven from `ServerTickEnd`.
 
 ## Native-mod contract (Sunrise `2e72a24a`)
 

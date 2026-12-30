@@ -1,6 +1,6 @@
 //! Bridge host adapter for owner-bound TextDisplay holograms.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mod_api::ServerHost;
 use sunrise_plugin_sdk::capabilities::HostTeardownToken;
@@ -16,7 +16,9 @@ use sunrise_plugin_sdk::spatial::{ChunkPos, Location};
 
 pub struct BridgeHologramHost {
     engine: HologramEngine,
+    owners: BTreeMap<TextDisplayHandle, HologramOwner>,
     spawned: BTreeMap<TextDisplayHandle, mod_api::EntityRef>,
+    visibility: BTreeMap<(TextDisplayHandle, PlayerId), bool>,
     pending_native_removals: Vec<mod_api::EntityRef>,
 }
 
@@ -30,7 +32,9 @@ impl BridgeHologramHost {
     pub fn new() -> Self {
         Self {
             engine: HologramEngine::new(),
+            owners: BTreeMap::new(),
             spawned: BTreeMap::new(),
+            visibility: BTreeMap::new(),
             pending_native_removals: Vec::new(),
         }
     }
@@ -38,7 +42,9 @@ impl BridgeHologramHost {
     pub fn with_budget(budget: PacketBudget) -> Self {
         Self {
             engine: HologramEngine::with_budget(budget),
+            owners: BTreeMap::new(),
             spawned: BTreeMap::new(),
+            visibility: BTreeMap::new(),
             pending_native_removals: Vec::new(),
         }
     }
@@ -69,14 +75,22 @@ impl BridgeHologramHost {
 
     /// Removes every hologram owned by `plugin` and revokes its generation.
     pub fn cleanup_plugin(&mut self, plugin: &str) -> usize {
-        let handles: Vec<TextDisplayHandle> = self
-            .spawned
-            .keys()
-            .copied()
-            .filter(|handle| self.engine.text_display_owner(*handle) == Some(plugin))
+        let mut handles: BTreeSet<TextDisplayHandle> = self
+            .owners
+            .iter()
+            .filter(|(_, owner)| owner.plugin_name() == plugin)
+            .map(|(handle, _)| *handle)
             .collect();
+        for handle in self.spawned.keys().copied() {
+            if self.engine.text_display_owner(handle) == Some(plugin) {
+                handles.insert(handle);
+            }
+        }
         let removed = self.engine.cleanup_plugin_direct(plugin);
         for handle in handles {
+            self.owners.remove(&handle);
+            self.visibility
+                .retain(|(visible_handle, _), _| *visible_handle != handle);
             if let Some(entity) = self.spawned.remove(&handle) {
                 self.pending_native_removals.push(entity);
             }
@@ -90,17 +104,70 @@ impl BridgeHologramHost {
         player: PlayerId,
         visible: bool,
     ) -> SdkResult<()> {
-        let _ = (handle, player, visible);
-        Err(SdkError::Unsupported(
-            "per-player hologram visibility is not supported by this host".to_owned(),
-        ))
+        if let Some(owner) = self.owners.get(&handle).cloned() {
+            self.engine
+                .update_player_visibility(&owner, handle, player, visible)?;
+        } else if self.engine.text_display(handle).is_none() {
+            return Err(SdkError::InvalidArgument(format!(
+                "unknown text display handle {}",
+                handle.0
+            )));
+        }
+        self.visibility.insert((handle, player), visible);
+        Ok(())
+    }
+
+    fn apply_player_visibility(
+        &mut self,
+        handle: TextDisplayHandle,
+        player: PlayerId,
+        visible: bool,
+    ) -> SdkResult<()> {
+        if self.engine.text_display(handle).is_none() {
+            return Err(SdkError::InvalidArgument(format!(
+                "unknown text display handle {}",
+                handle.0
+            )));
+        }
+        self.visibility.insert((handle, player), visible);
+        Ok(())
+    }
+
+    pub fn player_visibility(&self, handle: TextDisplayHandle, player: PlayerId) -> Option<bool> {
+        self.visibility
+            .get(&(handle, player))
+            .copied()
+            .or_else(|| self.engine.player_visibility(handle, player))
+    }
+
+    pub fn visibility_overrides(&self) -> &BTreeMap<(TextDisplayHandle, PlayerId), bool> {
+        &self.visibility
     }
 
     pub fn cleanup_player(&mut self, player: PlayerId) -> usize {
+        self.visibility
+            .retain(|(_, visible_player), _| *visible_player != player);
         self.engine.cleanup_player_direct(player)
     }
 
     pub fn cleanup_chunk(&mut self, world: &WorldId, chunk: ChunkPos) -> usize {
+        let mut candidates = BTreeSet::new();
+        candidates.extend(self.owners.keys().copied());
+        candidates.extend(self.spawned.keys().copied());
+        candidates.extend(self.visibility.keys().map(|(handle, _)| *handle));
+        let handles: Vec<TextDisplayHandle> = candidates
+            .into_iter()
+            .filter(|handle| {
+                self.engine.text_display(*handle).is_some_and(|snapshot| {
+                    &snapshot.world == world && snapshot.location.chunk_pos() == chunk
+                })
+            })
+            .collect();
+        for handle in handles {
+            self.owners.remove(&handle);
+            self.visibility
+                .retain(|(visible_handle, _), _| *visible_handle != handle);
+        }
         self.engine.cleanup_chunk_direct(world, chunk)
     }
 
@@ -140,6 +207,9 @@ impl BridgeHologramHost {
                     applied += 1;
                 }
                 HologramPacket::RemoveTextDisplay { handle } => {
+                    self.owners.remove(&handle);
+                    self.visibility
+                        .retain(|(visible_handle, _), _| *visible_handle != handle);
                     if let Some(entity) = self.spawned.remove(&handle) {
                         let _ = entity.remove(&mut *host, mod_api::RemovalReason::Discarded);
                         applied += 1;
@@ -149,8 +219,11 @@ impl BridgeHologramHost {
                     handle,
                     player,
                     visible,
-                } => {
-                    let _ = self.set_player_visibility(handle, player, visible);
+                } if self
+                    .apply_player_visibility(handle, player, visible)
+                    .is_ok() =>
+                {
+                    applied += 1;
                 }
                 _ => {}
             }
@@ -235,13 +308,15 @@ impl HologramHost for BridgeHologramHost {
         location: &Location,
         lines: &[Component],
     ) -> SdkResult<TextDisplayHandle> {
-        <HologramEngine as HologramHost>::spawn_text_display(
+        let handle = <HologramEngine as HologramHost>::spawn_text_display(
             &mut self.engine,
             owner,
             world,
             location,
             lines,
-        )
+        )?;
+        self.owners.insert(handle, owner.clone());
+        Ok(handle)
     }
 
     fn update_text_display(
@@ -263,7 +338,14 @@ impl HologramHost for BridgeHologramHost {
         owner: &HologramOwner,
         handle: TextDisplayHandle,
     ) -> SdkResult<()> {
-        <HologramEngine as HologramHost>::remove_text_display(&mut self.engine, owner, handle)
+        let result =
+            <HologramEngine as HologramHost>::remove_text_display(&mut self.engine, owner, handle);
+        if result.is_ok() {
+            self.owners.remove(&handle);
+            self.visibility
+                .retain(|(visible_handle, _), _| *visible_handle != handle);
+        }
+        result
     }
 
     fn cleanup_plugin(&mut self, _token: &HostTeardownToken, plugin: &str) -> usize {
